@@ -177,13 +177,13 @@ param LAI_CAP: u64 = 2;    // lease applied indexes 1..LAI_CAP (abstraction A3)
 param ROUNDS: u64 = 2;     // publish rounds per sender; bounds in-flight messages
 
 model { NODES = 2; RANGES = 1; ROUNDS = 1; TS_CAP = 2; LAI_CAP = 1;
-    constraint NODES < 4; constraint RANGES < 3;
+    constraint NODES < 4; constraint RANGES < 3; constraint NODES >= RANGES;
     constraint TS_CAP < 5; constraint LAI_CAP < 3; constraint ROUNDS < 4; }
 model full { NODES = 2; RANGES = 2; ROUNDS = 2; TS_CAP = 3; LAI_CAP = 2;
-    constraint NODES < 4; constraint RANGES < 3;
+    constraint NODES < 4; constraint RANGES < 3; constraint NODES >= RANGES;
     constraint TS_CAP < 5; constraint LAI_CAP < 3; constraint ROUNDS < 4; }
 model three { NODES = 3; RANGES = 2; ROUNDS = 2; TS_CAP = 3; LAI_CAP = 2;
-    constraint NODES < 4; constraint RANGES < 3;
+    constraint NODES < 4; constraint RANGES < 3; constraint NODES >= RANGES;
     constraint TS_CAP < 5; constraint LAI_CAP < 3; constraint ROUNDS < 4; }
 
 // ---- indexes ------------------------------------------------------------------------------
@@ -191,11 +191,12 @@ model three { NODES = 3; RANGES = 2; ROUNDS = 2; TS_CAP = 3; LAI_CAP = 2;
 fn cidx(r: usize, n: usize) -> usize { r * 3 + n }              // container of (range, node)
 fn rsi(n: usize, s: usize) -> usize { n * 3 + s }               // receiver n's stream from s
 fn pidx(s: usize, n: usize, r: usize) -> usize { (s * 3 + n) * 2 + r } // in-flight counts
-fn sidx(s: usize, r: usize) -> usize { s * 2 + r }              // sender s's published (range)
 
 // ---- the wire -----------------------------------------------------------------------------
 
-// ctpb.Update (ctpb/service.proto:82-140); arrays are range-indexed at the model cap,
+// ctpb.Update (ctpb/service.proto:82-140); fields are range-indexed at the model cap
+// and flattened to scalars — the prover declines array-typed message fields (findings
+// hand-off F4 in port/findings.md); the receive arm rebuilds them into local arrays.
 // added_present encodes membership in the AddedOrUpdated list (abstraction A3).
 #[derive(Clone, Copy)]
 enum Wire {
@@ -203,11 +204,16 @@ enum Wire {
         from_id: usize,
         seq: u64,
         snapshot: bool,
-        removed: [bool; 2],
-        added_present: [bool; 2],
-        added_lai: [u64; 2],
-        added_pol: [u64; 2],
-        closed: [u64; 2],       // lastClosed per policy bucket (LAG, LEAD)
+        removed0: bool,
+        removed1: bool,
+        added_present0: bool,
+        added_present1: bool,
+        added_lai0: u64,
+        added_lai1: u64,
+        added_pol0: u64,
+        added_pol1: u64,
+        closed0: u64,           // lastClosed per policy bucket (LAG, LEAD)
+        closed1: u64,
     },
 }
 
@@ -278,12 +284,13 @@ shared rstream: [Mutex<RStream>; 9] =
 
 // ---- ghosts (never read by transitions) -----------------------------------------------------
 
-// the sender-book values as of the last SENT update per (sender, range): claims
-// compare receiver state against what was published, not against mid-publish
-// sender state (publish updates its books before the send, sender.go:432-503)
-aux pub_tracked: [bool; 6] = [false; 6];
-aux pub_lai: [u64; 6] = [0; 6];
-aux pub_pol: [u64; 6] = [0; 6];
+// the sender-book values as of the last update SENT TO THAT PEER, per (sender,
+// receiver, range): claims compare receiver state against what was published to
+// it, not against mid-publish sender state (publish updates its books before the
+// fan-out, sender.go:432-503, and peers are sent to one at a time, :944-1020)
+aux pub_tracked: [bool; 18] = [false; 18];
+aux pub_lai: [u64; 18] = [0; 18];
+aux pub_pol: [u64; 18] = [0; 18];
 // in-flight message counts per (sender, receiver, range), for the L5 disjuncts
 aux removed_pend: [u64; 18] = [0; 18];
 aux added_pend: [u64; 18] = [0; 18];
@@ -490,32 +497,73 @@ proc sender[n in 0..NODES] {
                     // Push -> per-conn fan-out (sender.go:503, :856-1020; abstraction A4).
                     // A node that leaseholds no range has no followers and no conns
                     // (sender.go:468-496; abstraction A10c): its update is never delivered.
-                    for k in 0..NODES {
-                        if k != n && n < RANGES {
-                            send to receiver[k]: Wire::Update {
-                                from_id: n,
-                                seq,
-                                snapshot,
-                                removed: m_removed,
-                                added_present: m_added_present,
-                                added_lai: m_added_lai,
-                                added_pol: m_added_pol,
-                                closed: [tgt_lag, tgt_lead],
-                            };
-                            aux {
-                                for r in 0..RANGES {
-                                    if r % NODES == n {
-                                        pub_tracked[sidx(n, r)] = post_tracked[r];
-                                        if m_added_present[r] {
-                                            pub_lai[sidx(n, r)] = m_added_lai[r];
-                                            pub_pol[sidx(n, r)] = m_added_pol[r];
-                                            added_pend[pidx(n, k, r)] += 1;
-                                        }
-                                        if m_removed[r] {
-                                            removed_pend[pidx(n, k, r)] += 1;
-                                        }
-                                    }
-                                }
+                    // The peers are unrolled (NODES < 4): the prover declines loops whose
+                    // iteration can lack an interleaving point, and the per-(sender,
+                    // receiver, range) pub_* ghosts are written at the peer's own send
+                    // step, so a mid-fanout state can never falsify stream_consistent.
+                    if n < RANGES && n != 0 {
+                        send to receiver[0]: Wire::Update {
+                            from_id: n, seq, snapshot,
+                            removed0: m_removed[0], removed1: m_removed[1],
+                            added_present0: m_added_present[0],
+                            added_present1: m_added_present[1],
+                            added_lai0: m_added_lai[0], added_lai1: m_added_lai[1],
+                            added_pol0: m_added_pol[0], added_pol1: m_added_pol[1],
+                            closed0: tgt_lag, closed1: tgt_lead,
+                        };
+                        aux {
+                            pub_tracked[pidx(n, 0, n)] = post_tracked[n];
+                            if m_added_present[n] {
+                                pub_lai[pidx(n, 0, n)] = m_added_lai[n];
+                                pub_pol[pidx(n, 0, n)] = m_added_pol[n];
+                                added_pend[pidx(n, 0, n)] += 1;
+                            }
+                            if m_removed[n] {
+                                removed_pend[pidx(n, 0, n)] += 1;
+                            }
+                        }
+                    }
+                    if n < RANGES && n != 1 && NODES > 1 {
+                        send to receiver[1]: Wire::Update {
+                            from_id: n, seq, snapshot,
+                            removed0: m_removed[0], removed1: m_removed[1],
+                            added_present0: m_added_present[0],
+                            added_present1: m_added_present[1],
+                            added_lai0: m_added_lai[0], added_lai1: m_added_lai[1],
+                            added_pol0: m_added_pol[0], added_pol1: m_added_pol[1],
+                            closed0: tgt_lag, closed1: tgt_lead,
+                        };
+                        aux {
+                            pub_tracked[pidx(n, 1, n)] = post_tracked[n];
+                            if m_added_present[n] {
+                                pub_lai[pidx(n, 1, n)] = m_added_lai[n];
+                                pub_pol[pidx(n, 1, n)] = m_added_pol[n];
+                                added_pend[pidx(n, 1, n)] += 1;
+                            }
+                            if m_removed[n] {
+                                removed_pend[pidx(n, 1, n)] += 1;
+                            }
+                        }
+                    }
+                    if n < RANGES && n != 2 && NODES > 2 {
+                        send to receiver[2]: Wire::Update {
+                            from_id: n, seq, snapshot,
+                            removed0: m_removed[0], removed1: m_removed[1],
+                            added_present0: m_added_present[0],
+                            added_present1: m_added_present[1],
+                            added_lai0: m_added_lai[0], added_lai1: m_added_lai[1],
+                            added_pol0: m_added_pol[0], added_pol1: m_added_pol[1],
+                            closed0: tgt_lag, closed1: tgt_lead,
+                        };
+                        aux {
+                            pub_tracked[pidx(n, 2, n)] = post_tracked[n];
+                            if m_added_present[n] {
+                                pub_lai[pidx(n, 2, n)] = m_added_lai[n];
+                                pub_pol[pidx(n, 2, n)] = m_added_pol[n];
+                                added_pend[pidx(n, 2, n)] += 1;
+                            }
+                            if m_removed[n] {
+                                removed_pend[pidx(n, 2, n)] += 1;
                             }
                         }
                     }
@@ -527,9 +575,16 @@ proc sender[n in 0..NODES] {
 proc receiver[n in 0..NODES] daemon mailbox<Wire> {
     loop {
         receive {
-            Wire::Update { from_id: s, seq, snapshot, removed, added_present,
-                           added_lai, added_pol, closed } => {
-                // processUpdate (receiver.go:235-303)
+            Wire::Update { from_id: s, seq, snapshot, removed0, removed1,
+                           added_present0, added_present1, added_lai0, added_lai1,
+                           added_pol0, added_pol1, closed0, closed1 } => {
+                // processUpdate (receiver.go:235-303); the flattened wire fields come
+                // back together as range-indexed locals
+                let removed: [bool; 2] = [removed0, removed1];
+                let added_present: [bool; 2] = [added_present0, added_present1];
+                let added_lai: [u64; 2] = [added_lai0, added_lai1];
+                let added_pol: [u64; 2] = [added_pol0, added_pol1];
+                let closed: [u64; 2] = [closed0, closed1];
                 let mut fwd_ts: [u64; 2] = [0; 2];
                 let mut fwd_lai: [u64; 2] = [0; 2];
                 let any_removed: bool = removed[0] || removed[1];
@@ -541,22 +596,27 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
                 // the stream's only writer, so the values are stable).
                 if any_removed {
                     lock rs = rstream[rsi(n, s)] {
-                        for r in 0..RANGES {
-                            if removed[r] {
-                                // the Go Fatalf of receiver.go:259-261: a removed range
-                                // must be tracked — recon claim 3 in crash form
-                                assert!(rs.tracked_present[r], "removed range was not tracked");
-                                fwd_ts[r] = rs.last_closed[rs.tracked_pol[r] as usize];
-                                fwd_lai[r] = rs.tracked_lai[r];
-                            }
+                        if removed[0] {
+                            // the Go Fatalf of receiver.go:259-261: a removed range
+                            // must be tracked — recon claim 3 in crash form
+                            assert!(rs.tracked_present[0], "removed range was not tracked");
+                            fwd_ts[0] = rs.last_closed[rs.tracked_pol[0] as usize];
+                            fwd_lai[0] = rs.tracked_lai[0];
+                        }
+                        if 1 < RANGES && removed[1] {
+                            assert!(rs.tracked_present[1], "removed range was not tracked");
+                            fwd_ts[1] = rs.last_closed[rs.tracked_pol[1] as usize];
+                            fwd_lai[1] = rs.tracked_lai[1];
                         }
                     }
-                    for r in 0..RANGES {
-                        if removed[r] {
-                            // ForwardSideTransportClosedTimestamp, knownApplied = false
-                            // (receiver.go:264 -> stores.go:124-136 -> replica_closedts.go:166-172)
-                            ctforward(cidx(r, n), fwd_ts[r], fwd_lai[r], false);
-                        }
+                    // ForwardSideTransportClosedTimestamp, knownApplied = false
+                    // (receiver.go:264 -> stores.go:124-136 -> replica_closedts.go:166-172);
+                    // ranges unrolled (RANGES < 3) for the prover's loop discipline
+                    if removed[0] {
+                        ctforward(cidx(0, n), fwd_ts[0], fwd_lai[0], false);
+                    }
+                    if 1 < RANGES && removed[1] {
+                        ctforward(cidx(1, n), fwd_ts[1], fwd_lai[1], false);
                     }
                 }
                 // T7's read of the post-consume stream state is folded into the consume
@@ -579,43 +639,57 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
                     }
                     rs2.last_seq = seq;
                     // apply added/removed/closedTimestamps (receiver.go:291-303)
-                    for r in 0..RANGES {
-                        if added_present[r] {
-                            rs2.tracked_present[r] = true;
-                            rs2.tracked_lai[r] = added_lai[r];
-                            rs2.tracked_pol[r] = added_pol[r];
-                        }
-                        if removed[r] {
-                            rs2.tracked_present[r] = false;
-                        }
+                    if added_present[0] {
+                        rs2.tracked_present[0] = true;
+                        rs2.tracked_lai[0] = added_lai[0];
+                        rs2.tracked_pol[0] = added_pol[0];
+                    }
+                    if removed[0] {
+                        rs2.tracked_present[0] = false;
+                    }
+                    if 1 < RANGES && added_present[1] {
+                        rs2.tracked_present[1] = true;
+                        rs2.tracked_lai[1] = added_lai[1];
+                        rs2.tracked_pol[1] = added_pol[1];
+                    }
+                    if 1 < RANGES && removed[1] {
+                        rs2.tracked_present[1] = false;
                     }
                     rs2.last_closed[0] = closed[0];
                     rs2.last_closed[1] = closed[1];
                     aux {
-                        for r in 0..RANGES {
-                            if removed[r] {
-                                removed_pend[pidx(s, n, r)] -= 1;
-                            }
-                            if added_present[r] {
-                                added_pend[pidx(s, n, r)] -= 1;
-                            }
+                        if removed[0] {
+                            removed_pend[pidx(s, n, 0)] -= 1;
+                        }
+                        if added_present[0] {
+                            added_pend[pidx(s, n, 0)] -= 1;
+                        }
+                        if 1 < RANGES && removed[1] {
+                            removed_pend[pidx(s, n, 1)] -= 1;
+                        }
+                        if 1 < RANGES && added_present[1] {
+                            added_pend[pidx(s, n, 1)] -= 1;
                         }
                     }
                     // T7 follower_apply: every tracked range's closed ts goes to the
                     // local container, knownApplied = false (receiver.go:201-207 ->
                     // stores.go:124-136 -> replica_closedts.go:166-172)
-                    for r in 0..RANGES {
-                        if rs2.tracked_present[r] {
-                            t7_on[r] = true;
-                            t7_ts[r] = rs2.last_closed[rs2.tracked_pol[r] as usize];
-                            t7_lai[r] = rs2.tracked_lai[r];
-                        }
+                    if rs2.tracked_present[0] {
+                        t7_on[0] = true;
+                        t7_ts[0] = rs2.last_closed[rs2.tracked_pol[0] as usize];
+                        t7_lai[0] = rs2.tracked_lai[0];
+                    }
+                    if 1 < RANGES && rs2.tracked_present[1] {
+                        t7_on[1] = true;
+                        t7_ts[1] = rs2.last_closed[rs2.tracked_pol[1] as usize];
+                        t7_lai[1] = rs2.tracked_lai[1];
                     }
                 }
-                for r in 0..RANGES {
-                    if t7_on[r] {
-                        ctforward(cidx(r, n), t7_ts[r], t7_lai[r], false);
-                    }
+                if t7_on[0] {
+                    ctforward(cidx(0, n), t7_ts[0], t7_lai[0], false);
+                }
+                if 1 < RANGES && t7_on[1] {
+                    ctforward(cidx(1, n), t7_ts[1], t7_lai[1], false);
                 }
             }
         }
@@ -780,11 +854,11 @@ invariant stream_consistent:
         forall s in 0..NODES {
             forall r in 0..RANGES {
                 (!rstream[rsi(n, s)].tracked_present[r]
-                    || pub_tracked[sidx(s, r)]
+                    || pub_tracked[pidx(s, n, r)]
                     || removed_pend[pidx(s, n, r)] > 0)
                     && (!rstream[rsi(n, s)].tracked_present[r]
-                        || (rstream[rsi(n, s)].tracked_lai[r] == pub_lai[sidx(s, r)]
-                            && rstream[rsi(n, s)].tracked_pol[r] == pub_pol[sidx(s, r)])
+                        || (rstream[rsi(n, s)].tracked_lai[r] == pub_lai[pidx(s, n, r)]
+                            && rstream[rsi(n, s)].tracked_pol[r] == pub_pol[pidx(s, n, r)])
                         || added_pend[pidx(s, n, r)] > 0)
             }
         }

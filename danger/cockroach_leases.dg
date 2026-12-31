@@ -89,9 +89,16 @@
 //   - Liveness heartbeats: liveness_exp is fixed (a const, not state); epoch death is modeled
 //     by the `suspect` environment branch (IncrementEpoch, recon §1.4; epoch leases die with
 //     the epoch, status.go:120-140).
-//   - Post-apply clock-forward (replica_proposal.go:404-412): folded into the tick action so
-//     the skew bound (MaxOffset) stays exact; the forward only advances a clock, which ticking
-//     reaches anyway.
+//   - Post-apply clock-forward (replica_proposal.go:404-412): folded into the REVOKE, not the
+//     tick action — an earlier draft folded it into ticking, but ticking is skew-bounded and a
+//     peer-minted ProposedTS can lie outside the local skew window, which let a transfer
+//     round-trip (0→1 at tick 0, 1→0 at tick 0) leave the twice-transferred lease
+//     unproscribed: one_valid_holder caught two valid holders at tick 0. What C guarantees
+//     (RevokeLease sets minLeaseProposedTS = Clock().NowAsClockTimestamp(),
+//     replica_range_lease.go:1112-1115; PROSCRIBED needs ProposedTS < minProposedTS STRICTLY,
+//     status.go:205-209; the revoking node observed its held lease's ProposedTS by applying
+//     it, and HLC Now() strictly exceeds every observed timestamp via the logical counter) is
+//     folded into the revoke as min_proposed = max(now, held.ProposedTS) + 1.
 //   - pendingLeaseRequest singleflight (replica_range_lease.go:259-356): one proc per replica,
 //     because repl.mu serializes proposal construction on a replica (recon §1.5, §6 S3).
 //   - Lease duration: fixed at DUR=2 ticks, the smallest interval that still admits a VALID
@@ -124,11 +131,10 @@
 //     now+3 in C, so a build there never sees the fixed deadline already inside the window;
 //     with our fixed LIVENESS_EXP the latest tick would admit born-dead epoch leases — an
 //     artifact, and one that strands the range against the sequence cap.
-//   - min_proposed is set to clock+1 at revoke and builds take pts = max(clock, min_proposed):
-//     HLC reads are monotone per node, so any lease proposed after the revoke reads past it
-//     (status.go:205-209's `ProposedTS < minProposedTS` test), while the revoked lease's own
-//     ProposedTS (read no later than the revoke) is strictly below — the revoke is decisive
-//     and recovery is never self-proscribed.
+//   - Builds mint ProposedTS strictly above the proposer's min_proposed (HLC Now() strictly
+//     increases per node): any lease proposed after a revoke reads past it (status.go:205-209),
+//     so a fresh lease is never born self-proscribed, and the revoked lease's own ProposedTS
+//     (observed no later than the revoke) is strictly below — the revoke is decisive.
 //
 // Sizing (design §7's ~1k/12k projections were 3-4 orders of magnitude low: the design priced
 // one lease VALUE per sequence slot, but the explorer keeps every reachable timestamp
@@ -149,13 +155,16 @@ param TICKS: u64 = 6;    // discrete clock ticks per node
 param SKEW: u64 = 1;     // max inter-node clock skew in ticks == MaxOffset (status.go:61-99)
 param KINDS: u64 = 2;    // lease kinds modeled: Expiration | Epoch
 
-model { N = 2; SEQ = 2; TICKS = 2; }   // smoke: smallest horizon with the full lifecycle
+model { N = 2; SEQ = 3; TICKS = 2; }   // smoke: smallest horizon with the full lifecycle
                                        // (bootstrap valid@0, expires@2, transfer@0, successor
-                                       // built@2 and still born VALID). The design's TICKS=4
-                                       // smoke was sized on a state projection that measured
-                                       // 3-4 orders low; each extra tick costs ~3x states
-                                       // (more build-time choices per chain link) and no new
-                                       // interleave shape. Measured: 21.9M states at TICKS=3.
+                                       // built@2 and still born VALID). SEQ=3 so a seq-1 lease
+                                       // is itself transferable (seq+1 < SEQ,
+                                       // cmd_lease_transfer.go:81-85) — at SEQ=2 only the
+                                       // bootstrap can transfer and transfer_never_strands[1]
+                                       // is vacuous. The design's TICKS=4 smoke was sized on a
+                                       // state projection that measured 3-4 orders low; each
+                                       // extra tick costs ~3x states and no new interleave
+                                       // shape. Measured: 21.9M states at TICKS=3 SEQ=2.
 model growth { N = 3; SEQ = 3; TICKS = 6; }                // growth (design §7)
 
 // ---- variants (design §6) ----------------------------------------------------------------------
@@ -367,11 +376,15 @@ proc replica[r in 0..N] daemon {
                 if st == ST_VALID && h == r as u64 && t != r as u64
                     && !w.draining[t as usize] && lease_seq(lw) + 1 < SEQ {
                     if !no_revoke_before_transfer {
-                        w.min_proposed[r] = now + 1;
+                        // RevokeLease (replica_range_lease.go:1112-1115; header: the node's HLC
+                        // observed the lease it holds, so its fresh timestamp strictly exceeds
+                        // the held lease's ProposedTS — status.go:205-209's test is strict)
+                        w.min_proposed[r] = maxu(now, lease_proposed_ts(lw)) + 1;
                     }
                     revoked = true;
-                    let pts: u64 = now + 1;   // revoke moved min_proposed past `now` (or the
-                                              // lease was not revoked; pts fresh either way)
+                    let pts: u64 = maxu(now, w.min_proposed[r]) + 1;   // fresh above any revoke
+                                                                      // (HLC Now() strictly
+                                                                      // increases per node)
                     let new: u64 = lease_pack(t, K_EXPIRATION, now, now + DUR, 0, 0,
                                               lease_seq(lw) + 1, pts, 0);
                     if no_sequence_cas || w.committed == lw {
@@ -444,24 +457,51 @@ proc environment daemon {
                 }
             }
         }
-        replicate => {
-            // follower apply of the committed lease command, in any interleaving consistent
-            // with raft (recon §3; install :465-469 via SetLeaseBlind cmd_lease.go:103-105;
-            // leader→leaseholder collocation for epoch leases, replica_proposal.go:505-510)
-            let k: usize = choose(0..N);
-            lock w = world {
-                let c: u64 = w.committed;
-                if lease_seq(c) > lease_seq(w.applied[k]) {
-                    w.applied[k] = c;
-                    if lease_kind(c) == K_EPOCH && lease_holder(c) == k as u64 {
-                        w.raft_leader = k as i64;
-                    }
-                }
-            }
-        }
         }
     }
 }
+
+// ---- per-replica raft apply ---------------------------------------------------------------------
+// Follower apply of the committed lease command, in any interleaving consistent with raft
+// (recon §3; install :465-469 via SetLeaseBlind cmd_lease.go:103-105; leader→leaseholder
+// collocation for epoch leases, replica_proposal.go:505-510). One proc PER REPLICA, because in
+// C each replica's raft apply is its own thread of progress — a single apply daemon with a
+// choose over replicas let a fair cycle starve one replica's apply forever (the choose is
+// invisible to fairness), which transfer_never_strands caught: the transferer's recovery
+// acquisition committed, but no fair run ever installed it on the transferer.
+
+proc replicator[k in 0..N] daemon {
+    loop {
+        lock w = world {
+            let c: u64 = w.committed;
+            if lease_seq(c) > lease_seq(w.applied[k]) {
+                w.applied[k] = c;
+                if lease_kind(c) == K_EPOCH && lease_holder(c) == k as u64 {
+                    w.raft_leader = k as i64;
+                }
+            }
+        }
+    }
+}
+
+// ---- fairness --------------------------------------------------------------------------------
+// Raft application, clock ticks, liveness and elections progress independently of the lease
+// protocol's scheduling (raftMu-serialized apply, recon §3; the tick path
+// replica_raft.go:1470-1479) — the lease mechanism's liveness ASSUMES the raft group applies
+// committed entries eventually. Weak fairness cannot express that here: every action is a
+// Mutex acquisition, and in a cycle of replica lock acquisitions the environment is able only
+// in the lock-free states, never continuously — the explorer produced exactly that starvation
+// cycle against transfer_never_strands (replicas spin on CAS failures their lagging applied
+// views doom, while the replicate that would unstick them never runs). Strong fairness on the
+// environment is the intended assumption: able infinitely often ⇒ eventually moves.
+fair strong environment;
+fair strong replicator;   // each replica's raft apply progresses on its own (header above)
+fair strong replica;      // the leaseholder's request/tick path is a LOCAL timer and slow
+                          // path (replica_raft.go:1470-1479, replica_range_lease.go:1325-1440):
+                          // no peer can starve it in C. The single-Mutex granularity makes its
+                          // enabledness flicker with the lock holder (the WAITS analysis on
+                          // transfer_never_strands's second counterexample), which weak
+                          // fairness cannot settle — strong is the intended assumption.
 
 // ---- the claim ladder (design §5; declaration order = lemma consumption order) -----------------
 
