@@ -208,11 +208,16 @@ param TICKS: u64 = 6;    // discrete clock ticks per node
 param SKEW: u64 = 1;     // max inter-node clock skew in ticks == MaxOffset (status.go:61-99)
 param KINDS: u64 = 2;    // lease kinds modeled: Expiration | Epoch
 
-model { N = 2; SEQ = 3; TICKS = 2; EPOCH = 1; }   // smoke: smallest horizon with the full
+model { N = 2; SEQ = 3; TICKS = 2; EPOCH = 1;   // smoke: smallest horizon with the full
                                                   // lifecycle (header, sizing note). EPOCH=1
                                                   // keeps the suspect bump growth-tier.
+        constraint N <= 8; }                      // the prover unrolls param-bounded loops
+                                                  // only under a constraint (formal-induction
+                                                  // "loop without an interleaving point"); the
+                                                  // clock-min and elect-guard loops bind at N.
+                                                  // N itself stays free below the cap.
 
-model growth { N = 3; SEQ = 3; TICKS = 6; EPOCH = 2; }           // growth (design §7)
+model growth { N = 3; SEQ = 3; TICKS = 6; EPOCH = 2; constraint N <= 8; }   // growth (design §7)
 
 // ---- variants (design §6) ----------------------------------------------------------------------
 
