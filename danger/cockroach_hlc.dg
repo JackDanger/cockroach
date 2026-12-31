@@ -363,7 +363,12 @@ proc updater[j in 0..NODES] mailbox<Msg> {
 
 // ---- the invariant ladder (declaration order = consumption order) ----------------------------
 
-// phys_in_horizon: the oracle's own bound; hygiene for the steps above it.
+// phys_in_horizon: the oracle's own bound; hygiene for the steps above it. Its proof
+// needs the folded-oracle choose locals bounded (F2-fold hygiene: induction
+// pre-states place arbitrary values in process locals, so without that fact the
+// `store phys_i = nxt` step is stuck at an unreachable state with nxt havoc'd above
+// WALL_MAX). Declared claims cannot read those inlined-fn locals, so the fact lives
+// in cockroach_hlc.proof as a seed (proved there from the program on every run).
 lemma phys_in_horizon by (): phys0 <= WALL_MAX && phys1 <= WALL_MAX;
 
 // update_floor: the three Update arms (hlc.go:484, 489-493) each leave the clock at or
