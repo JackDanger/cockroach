@@ -155,10 +155,18 @@ shared draining: [bool; N] = |k| false;
 shared raft_leader: i64 = NONE;
 shared min_proposed: [u64; N] = |k| 0;     // minLeaseProposedTS; RevokeLease raises it
                                            // (replica_range_lease.go:1112-1115, status.go:205-209)
+shared elects_left: u64 = 3;               // bounded raft term counter (state-space bound; the
+                                           // collocation claim needs at most NONE→L, L→M)
 
 aux ghost_applied_per_seq: [u64; 4] = [0; 4];   // winning applies per sequence (CAS witness;
                                                 // SEQ <= 3, design §2)
 aux win_was_acq: bool = false;                        // last winning apply was an acquisition
+aux epoch_handoff: bool = false;                      // an epoch lease is committed but its holder
+                                                // has not applied it yet — the collocation
+                                                // migration (replica_proposal.go:505-510) is in
+                                                // flight; leader_when_epoch exempts the window
+                                                // (the window-marker idiom of
+                                                // postgres_releaseprocess.dg)
 
 // ---- the status calculus (pure; status.go:100-215 mirrored) ------------------------------------
 
@@ -265,6 +273,7 @@ proc replica[r in 0..N] daemon {
                         aux {
                             ghost_applied_per_seq[(lease_seq(l) + 1) as usize] += 1;
                             win_was_acq = true;
+                            if kind == K_EPOCH { epoch_handoff = true; }
                         }
                     }
                 }
@@ -347,8 +356,10 @@ proc environment daemon {
         elect => {
             // raft election; lease-agnostic in C — guarded while an epoch lease is owned-live so
             // leader_when_epoch stays about the collocation mechanism (header; the
-            // no_epoch_liveness variant drops the guard with the coupling).
+            // no_epoch_liveness variant drops the guard with the coupling). Elections are
+            // bounded (leadership changes are rare; elects_left stands for the term counter).
             let old: i64 = load raft_leader;
+            let el: u64 = load elects_left;
             let mut live_epoch: bool = false;
             if !no_epoch_liveness {
                 for k in 0..N {
@@ -364,10 +375,11 @@ proc environment daemon {
                     }
                 }
             }
-            if !live_epoch {
+            if el > 0 && !live_epoch {
                 let nl: i64 = choose(0..(N as i64 + 1)) - 1;   // NONE or a replica
                 if nl != old {
                     store raft_leader = nl;
+                    store elects_left = el - 1;
                 }
             }
         }
@@ -382,6 +394,7 @@ proc environment daemon {
                 // leader→leaseholder collocation for epoch leases (replica_proposal.go:505-510)
                 if lease_kind(c) == K_EPOCH && lease_holder(c) == k as u64 {
                     store raft_leader = k as i64;
+                    aux { epoch_handoff = false; }
                 }
             }
         }
@@ -434,6 +447,7 @@ invariant leader_when_epoch:
                         liveness_exp[lease_holder(applied[r]) as usize])
           && lease_kind(applied[r]) == K_EPOCH)
             || raft_leader == r as i64 || raft_leader == NONE
+            || epoch_handoff
     };
 
 // a transferer that revoked never strands the range (cmd_lease_transfer.go:63-72 + recovery

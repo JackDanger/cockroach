@@ -1,0 +1,485 @@
+// CockroachDB Raft: leader election + quorum commit, modeled in Danger.
+//
+// Sources: crdb/pkg/raft @ pinned 11147ab57483aac4cbd8bf18193ff0492f409db6
+// Design:  docs/design/raft.md (DESIGN-COMPLETE) · Recon: docs/recon/raft.md (RECON-COMPLETE)
+//
+// Modeled: leader election (campaign, vote grant, tally), log append with
+// match-guarded truncation, quorum commit with the current-term gate, follower
+// commit via leader hints, per-node crash+restart, unreliable network.
+//
+// Transitions and their citations (recon §10 verified each against the tree):
+//   campaign         raft.go:1486-1528 campaign; raft.go:1289-1303 becomeCandidate
+//   grant/reject     raft.go:1706-1717 vote grant; log.go:508-512 isUpToDate;
+//                    raft.go:1090-1095 setVote (durable, once per term);
+//                    raft.go:1080-1088 setTerm (Vote reset only on term increase)
+//   tally            raft.go:1530-1539 poll/TallyVotes; tracker/electiontracker.go:30-59;
+//                    quorum/majority.go:165-192 (q = n/2 + 1); raft.go:2204-2211 VoteWon
+//   becomeLeader     raft.go:1326-1375; empty entry at term start raft.go:1368-1375
+//   send_app         raft.go:698-780 maybeSendAppend; heartbeats fold into empty MsgApp
+//   handleAppend     raft.go:2346-2388 handleAppendEntries; log.go:151-154 maybeAppend
+//                    match guard; raft.go:2367-2375 forward(commit); log_unstable.go:267-310
+//                    truncateAndAppend; raft.go:2380-2385 commitTo(min(m.Commit, lastIndex))
+//   handleAppResp    raft.go:1906-1911 stepLeader MsgAppResp; tracker/progress.go:231-238
+//                    MaybeUpdate; tracker/progress.go:253-283 MaybeDecrTo
+//   maybeCommit      raft.go:1014-1040 (regression guard 1018-1022, current-term gate
+//                    1030-1040 via termCache); quorum/majority.go:116-162 median of Match
+//   crash+restart    rawnode.go:50-63 reconstruct from HardState + log; recon §6
+//
+// Named abstractions (deviations from source, each with its reason):
+//  A1 PreVote folded. CRDB always runs PreVote (base/config.go:309-334); it changes no
+//     durable state and only filters spurious candidacies — liveness, not safety.
+//  A2 Single-entry MsgApp. Batches decompose into repeated single-entry appends;
+//     probe-mode catchup already sends one entry at a time (tracker/progress.go:253-283).
+//  A3 Reject hint = follower lastIndex; MaybeDecrTo handles it identically for safety.
+//     Model backs next[p] off by one per reject (same reachability, fewer messages).
+//  A4 Durability gating folded. Model node state IS the durable state; sends happen in
+//     the same handler step as the state mutation (raft.go:1153-1160, 1510-1514 ordering).
+//  A5 Heartbeats fold into empty MsgApp (entry_term == 0).
+//  A6 No `restarts N` (danger prove refuses it, docs/cli.md:597-604): crash+restart is an
+//     explicit per-node transition, bounded by CRASH_CAP. Durable across it: term, vote,
+//     committed, lead, log (HardState raftpb/raft.proto:117-123 + entries). Volatile
+//     (reset): role, vote_got, matched, next.
+//     *** Design-doc fix *** design/raft.md §3.9 lists `vote = 0` among the crash-reset
+//     fields. That contradicts recon §1 ("votedFor (persisted)", raft.go:1090-1095) and
+//     §6 ("keep HardState + log"): setVote is durable and resets only via setTerm on term
+//     increase (raft.go:1080-1088). Resetting vote on crash would let one node vote twice
+//     in one term and break ElectionSafe. The model keeps vote durable.
+//  A7 Sender id as payload. `from` is rejected on unordered mailboxes (syntax.md:192);
+//     every message carries from_id (peer id = index + 1).
+//  A8 Identical-resend throttle: a leader sends App to p only when the message content
+//     (term, next[p], has-entry, committed) changed since the last send. Identical
+//     re-sends add waiting copies but no new sent/received facts beyond what the
+//     duplicating discipline already explores; loss is subsumed by the lossy discipline.
+//     With A9's single-entry sends this is stop-and-wait per follower: at most one
+//     unacknowledged MsgApp per (leader, follower) pair, re-armed by any same-term
+//     MsgAppResp. The real code pipelines in replicate state; with LOG_CAP entries of
+//     one term and an unordered mailbox, a pipelined App that overtakes its predecessor
+//     is rejected on the match guard exactly as a delayed one is, so the throttle drops
+//     no safety-relevant interleaving (probe mode, tracker/progress.go:253-283, is
+//     already stop-and-wait in the source).
+//  A9 The term-start empty entry (raft.go:1368-1375) is skipped when the log is at
+//     LOG_CAP. With a capped log its absence only removes behaviors (no commits in the
+//     final term), never adds one.
+// A10 maybeCommit's current-term gate is stated as log_term[median] == term instead of
+//     median >= termCache.last().index (raft.go:1030-1040): equivalent, since only this
+//     term's leader appends entries of this term (ElectionSafe).
+// A11 `applied` cursor not modeled; StateMachineSafety is over the committed prefix.
+//
+// Claims (all safety, over every interleaving):
+//   ElectionSafe          at most one leader per term
+//   LogMatching           same (index, term) in two logs => identical prefix
+//   LeaderCompleteness    an entry committed at any node is in every leader of a
+//                         term >= the entry's term
+//   StateMachineSafety    committed prefixes of any two nodes are identical
+//   CommitIndexMonotonic  committed never retreats (transition claim on an aux mirror)
+//
+// Verify (bounded exhaust, smoke config NODES=3 LOG_CAP=2 TERM_CAP=2 CRASH_CAP=0):
+//   cd ~/danger && nice -n 10 DANGER_CHECK_THREADS=4 ./target/release/danger check \
+//     /home/jdanger/termag/projects/cockroachdb/danger/cockroach_raft.dg -- --max-states 250000
+// With one crash per node:
+//   cd ~/danger && nice -n 10 DANGER_CHECK_THREADS=4 ./target/release/danger check \
+//     /home/jdanger/termag/projects/cockroachdb/danger/cockroach_raft.dg --model smoke_crash \
+//     -- --max-states 250000
+// Prove tier (follow-up; induction over runs of every length, needs z3):
+//   cd ~/danger && nice -n 10 DANGER_CHECK_THREADS=4 DANGER_STATE_MEMORY_MB=8192 \
+//     DANGER_PROVE_WORK=1000000000 ./target/release/danger prove \
+//     /home/jdanger/termag/projects/cockroachdb/danger/cockroach_raft.dg
+//
+// Verdict rows (this box, danger @ 72435143b):
+//   (filled in by the author lane — see the report at the bottom of the file)
+
+param NODES: usize = 3;      // voters; q = NODES/2 + 1 (quorum/majority.go:165-192)
+param LOG_CAP: u64 = 2;      // max entries per log; grow only per design §6 projection
+param TERM_CAP: u64 = 2;     // max term any node may reach; campaigns bounded by it
+param CRASH_CAP: u64 = 0;    // crashes per node; the smoke default runs crash-free
+
+model { NODES = 3; LOG_CAP = 2; TERM_CAP = 2; CRASH_CAP = 0;
+    constraint NODES == 3; constraint LOG_CAP <= 5; constraint TERM_CAP <= 5; constraint CRASH_CAP <= 2; }
+model smoke_crash { NODES = 3; LOG_CAP = 2; TERM_CAP = 2; CRASH_CAP = 1;
+    constraint NODES == 3; constraint LOG_CAP <= 5; constraint TERM_CAP <= 5; constraint CRASH_CAP <= 2; }
+model mid { NODES = 3; LOG_CAP = 3; TERM_CAP = 3; CRASH_CAP = 1;
+    constraint NODES == 3; constraint LOG_CAP <= 5; constraint TERM_CAP <= 5; constraint CRASH_CAP <= 2; }
+model audit { NODES = 3; LOG_CAP = 2; TERM_CAP = 2; CRASH_CAP = 1;
+    constraint NODES == 3; constraint LOG_CAP <= 5; constraint TERM_CAP <= 5; constraint CRASH_CAP <= 2; }
+
+const FOLLOWER: u64 = 0;
+const CANDIDATE: u64 = 1;
+const LEADER: u64 = 2;
+
+// NODES is pinned to 3 in every model block, so per-peer tables are fixed-size and the
+// quorum median is the median of three (quorum/majority.go:116-162 at n = 3, q = 2).
+// The log keeps LOG_CAP <= 5 slots plus the term-0 sentinel: [u64; 6].
+
+#[derive(Clone, Copy)]
+enum Msg {
+    VoteReq  { term: u64, from_id: u64, last_index: u64, last_term: u64 }, // raft.go:1486-1527
+    VoteResp { term: u64, from_id: u64, granted: bool },                   // voteRespMsgType
+    App      { term: u64, from_id: u64, prev_index: u64, prev_term: u64,
+               entry_term: u64, leader_commit: u64 },  // raft.go:1124-1161; entry_term == 0 = heartbeat
+    AppResp  { term: u64, from_id: u64, match_index: u64, reject: bool },  // raft.go:2384-2385
+}
+
+// Aux mirror of each node's committed, so the transition claim can see it
+// (a `transition` reads only shared and aux state, never proc/machine locals).
+aux committed_mirror: [u64; 3] = [0; 3];
+
+// Median of three match indexes: the quorum-committed candidate at NODES = 3, q = 2
+// (quorum/majority.go:116-162 Committed()).
+fn median3(a: u64, b: u64, c: u64) -> u64 {
+    let lo: u64 = if a < b { a } else { b };
+    let hi: u64 = if a < b { b } else { a };
+    if hi < c { hi } else if c < lo { lo } else { c }
+}
+
+machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
+    // ---- durable (HardState + entries; survives crash) --------------------------------
+    var term: u64 = 0;                     // HardState.Term (raftpb/raft.proto:117)
+    var vote: u64 = 0;                     // HardState.Vote; 0 = None, else peer id (raft.proto:118)
+    var committed: u64 = 0;                // HardState.Commit (raft.proto:119)
+    var lead: u64 = 0;                     // HardState.Lead, persisted in CRDB (raft.proto:120)
+    var log_term: [u64; 6] = [0; 6];       // slot 0 = sentinel term 0; entries 1..=LOG_CAP
+    var log_len: u64 = 0;
+
+    // ---- volatile (reset on crash) -----------------------------------------------------
+    var role: u64 = 0;                     // FOLLOWER / CANDIDATE / LEADER (raft.go:526)
+    var vote_got: [u64; 4] = [0; 4];       // electionTracker, by peer id (raft.go:1530-1539)
+    var matched: [u64; 3] = [0; 3];        // tracker.Progress.Match (tracker/progress.go:231-238)
+    var next: [u64; 3] = [0; 3];           // tracker.Progress.Next (tracker/progress.go:253-283)
+    var crashes: u64 = 0;
+
+    // ---- model-only send throttle (abstraction A8) --------------------------------------
+    var app_sent: [u64; 3] = [0; 3];       // digest of the last App sent to each peer
+    var awaiting: [bool; 3] = [false; 3];  // an App to this peer is unacknowledged
+
+    start state Run {
+        on Msg::VoteReq { term: vterm, from_id, last_index, last_term } => {
+            if from_id >= 1 && from_id <= NODES as u64 {
+                if vterm < term {
+                    // stale candidacy: reject with our term (raft.go:1630-1671)
+                    send to node[(from_id - 1) as usize]: Msg::VoteResp {
+                        term, from_id: (n + 1) as u64, granted: false,
+                    };
+                } else {
+                    if vterm > term {
+                        // Step: m.Term > r.Term (raft.go:1546-1627);
+                        // setTerm resets Vote (raft.go:1080-1088)
+                        term = vterm;
+                        vote = 0;
+                        role = FOLLOWER;
+                        lead = 0;
+                    }
+                    // grant test (raft.go:1706-1717): (Vote == None && lead == None) ||
+                    // Vote == from, and the candidate's log isUpToDate (log.go:508-512)
+                    let my_last_term: u64 = log_term[log_len as usize];
+                    let up_to_date: bool = last_term > my_last_term
+                        || (last_term == my_last_term && last_index >= log_len);
+                    if ((vote == 0 && lead == 0) || vote == from_id) && up_to_date {
+                        vote = from_id;   // setVote, durable (raft.go:1090-1095)
+                        send to node[(from_id - 1) as usize]: Msg::VoteResp {
+                            term, from_id: (n + 1) as u64, granted: true,
+                        };
+                    } else {
+                        send to node[(from_id - 1) as usize]: Msg::VoteResp {
+                            term, from_id: (n + 1) as u64, granted: false,
+                        };
+                    }
+                }
+            }
+        }
+
+        on Msg::VoteResp { term: vterm, from_id, granted } => {
+            if from_id >= 1 && from_id <= NODES as u64 {
+                if vterm > term {
+                    // higher term: concede (raft.go:1546-1627)
+                    term = vterm;
+                    vote = 0;
+                    role = FOLLOWER;
+                    lead = 0;
+                } else if vterm == term && role == CANDIDATE && granted
+                    && vote_got[from_id as usize] == 0
+                {
+                    // poll/RecordVote (raft.go:1530-1539); the bitmap makes a duplicated
+                    // response idempotent (RecordVote, tracker/electiontracker.go:30-59)
+                    vote_got[from_id as usize] = 1;
+                    let mut count: u64 = 0;
+                    for p in 1..(NODES + 1) {
+                        count += vote_got[p];
+                    }
+                    if count >= (NODES as u64) / 2 + 1 {
+                        // VoteWon -> becomeLeader (raft.go:2204-2211, 1326-1375)
+                        role = LEADER;
+                        lead = (n + 1) as u64;
+                        for p in 0..NODES {
+                            matched[p] = 0;
+                            next[p] = log_len + 1;
+                            awaiting[p] = false;
+                        }
+                        matched[n] = log_len;
+                        if log_len < LOG_CAP {
+                            // empty entry at the term's start (raft.go:1368-1375);
+                            // skipped at LOG_CAP (abstraction A9)
+                            log_len += 1;
+                            log_term[log_len as usize] = term;
+                            matched[n] = log_len;
+                            next[n] = log_len + 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        on Msg::App { term: aterm, from_id, prev_index, prev_term, entry_term, leader_commit } => {
+            if from_id >= 1 && from_id <= NODES as u64 {
+                if aterm < term {
+                    // a stale leader: reject with our term (raft.go:2352-2358)
+                    send to node[(from_id - 1) as usize]: Msg::AppResp {
+                        term, from_id: (n + 1) as u64, match_index: log_len, reject: true,
+                    };
+                } else {
+                    if aterm > term {
+                        term = aterm;
+                        vote = 0;
+                    }
+                    role = FOLLOWER;   // candidates concede (raft.go:2173-2180)
+                    lead = from_id;    // setLead on leader messages (raft.go:2224-2230)
+                    if prev_index > log_len
+                        || (prev_index > 0 && log_term[prev_index as usize] != prev_term)
+                    {
+                        // maybeAppend match guard fails (log.go:151-154);
+                        // reject with lastIndex as the hint (abstraction A3)
+                        send to node[(from_id - 1) as usize]: Msg::AppResp {
+                            term, from_id: (n + 1) as u64, match_index: log_len, reject: true,
+                        };
+                    } else {
+                        let first_new: u64 = prev_index + 1;
+                        let mut matched_to: u64 = prev_index;
+                        if entry_term > 0 && first_new <= LOG_CAP {
+                            matched_to = first_new;
+                            if first_new > committed {
+                                // the committed prefix is never rewritten
+                                // (a.forward(commit), raft.go:2367-2375; log.go:180-183)
+                                if first_new > log_len {
+                                    log_term[first_new as usize] = entry_term;
+                                    log_len = first_new;
+                                } else if log_term[first_new as usize] != entry_term {
+                                    // conflict: truncateAndAppend drops the divergent
+                                    // suffix (log_unstable.go:267-310)
+                                    log_term[first_new as usize] = entry_term;
+                                    log_len = first_new;
+                                }
+                            }
+                        }
+                        // commitTo(min(m.Commit, lastIndex)), never regressing
+                        // (raft.go:2380-2385; log.go:394-407)
+                        let new_commit: u64 = if leader_commit < log_len { leader_commit } else { log_len };
+                        if new_commit > committed {
+                            committed = new_commit;
+                            aux { committed_mirror[n] = committed; }
+                        }
+                        send to node[(from_id - 1) as usize]: Msg::AppResp {
+                            term, from_id: (n + 1) as u64, match_index: matched_to, reject: false,
+                        };
+                    }
+                }
+            }
+        }
+
+        on Msg::AppResp { term: rterm, from_id, match_index, reject } => {
+            if from_id >= 1 && from_id <= NODES as u64 {
+                if rterm > term {
+                    term = rterm;
+                    vote = 0;
+                    role = FOLLOWER;
+                    lead = 0;
+                } else if rterm == term && role == LEADER {
+                    let p: usize = (from_id - 1) as usize;
+                    awaiting[p] = false;   // any same-term response re-arms the throttle
+                    if reject {
+                        // MaybeDecrTo, one-entry probe backoff
+                        // (tracker/progress.go:253-283; abstraction A3)
+                        if next[p] > 1 {
+                            next[p] -= 1;
+                        }
+                    } else if match_index > matched[p] && match_index <= log_len {
+                        // MaybeUpdate (tracker/progress.go:231-238)
+                        matched[p] = match_index;
+                        next[p] = match_index + 1;
+                    }
+                    // maybeCommit (raft.go:1014-1040): the quorum median of Match, gated to
+                    // an entry of the leader's own term (raft.go:1030-1040; abstraction A10)
+                    let median: u64 = median3(matched[0], matched[1], matched[2]);
+                    if median > committed && median >= 1 && median <= log_len
+                        && log_term[median as usize] == term
+                    {
+                        committed = median;
+                        aux { committed_mirror[n] = committed; }
+                    }
+                }
+            }
+        }
+
+        // The election/heartbeat timers are not state: this timeout arm is always
+        // enabled in the model, as tickElection's randomized fire is (raft.go:1194-1204).
+        else => {
+            choose {
+                campaign => {
+                    // tickElection -> MsgHup -> campaign, for followers/candidates only
+                    // (raft.go:1166-1208, 1699-1705, 1486-1528, 1289-1303)
+                    if role != LEADER && term < TERM_CAP {
+                        term += 1;
+                        role = CANDIDATE;
+                        vote = (n + 1) as u64;      // vote for self (raft.go:1289-1300)
+                        lead = 0;
+                        vote_got = [0; 4];
+                        vote_got[n + 1] = 1;
+                        for p in 0..NODES {
+                            matched[p] = 0;
+                            next[p] = 0;
+                        }
+                        for p in 0..NODES {
+                            if p != n {
+                                send to node[p]: Msg::VoteReq {
+                                    term,
+                                    from_id: (n + 1) as u64,
+                                    last_index: log_len,
+                                    last_term: log_term[log_len as usize],
+                                };
+                            }
+                        }
+                    }
+                }
+                propose => {
+                    // a client proposal: appendEntry appends to the leader's own log first,
+                    // with the self-ack folded in (raft.go:1124-1160; abstraction A4)
+                    if role == LEADER && log_len < LOG_CAP {
+                        log_len += 1;
+                        log_term[log_len as usize] = term;
+                        matched[n] = log_len;
+                        next[n] = log_len + 1;
+                        // maybeCommit after the self-append (raft.go:1150-1160)
+                        let median: u64 = median3(matched[0], matched[1], matched[2]);
+                        if median > committed && median >= 1 && median <= log_len
+                            && log_term[median as usize] == term
+                        {
+                            committed = median;
+                            aux { committed_mirror[n] = committed; }
+                        }
+                    }
+                }
+                send_app => {
+                    // maybeSendAppend to one peer at its Next (raft.go:698-780); a heartbeat
+                    // is the same send with no entry (abstraction A5), and identical
+                    // re-sends are throttled (abstraction A8)
+                    if role == LEADER {
+                        let p: usize = choose(0..NODES);
+                        if p != n && next[p] >= 1 && !awaiting[p] {
+                            let prev: u64 = next[p] - 1;
+                            let has_entry: bool = next[p] <= log_len;
+                            let entry: u64 = if has_entry { log_term[next[p] as usize] } else { 0 };
+                            let digest: u64 = term * 1024 + prev * 64 + committed * 2
+                                + if has_entry { 1 } else { 0 };
+                            if app_sent[p] != digest {
+                                app_sent[p] = digest;
+                                awaiting[p] = true;
+                                send to node[p]: Msg::App {
+                                    term,
+                                    from_id: (n + 1) as u64,
+                                    prev_index: prev,
+                                    prev_term: log_term[prev as usize],
+                                    entry_term: entry,
+                                    leader_commit: committed,
+                                };
+                            }
+                        }
+                    }
+                }
+                crash => {
+                    // per-node crash+restart (abstraction A6): drop the volatile fields,
+                    // keep HardState + log (rawnode.go:50-63; recon §6)
+                    if crashes < CRASH_CAP {
+                        crashes += 1;
+                        role = FOLLOWER;
+                        vote_got = [0; 4];
+                        matched = [0; 3];
+                        next = [0; 3];
+                        awaiting = [false; 3];
+                        // term, vote, committed, lead, log_term, log_len survive.
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- lemma ladder (bottom-up; each proves before the ones below it join the stack) ------
+
+lemma log_len_bounded: forall a in 0..NODES { node[a].log_len <= LOG_CAP };
+lemma committed_within_log: forall a in 0..NODES { node[a].committed <= node[a].log_len };
+lemma term_bounded: forall a in 0..NODES { node[a].term <= TERM_CAP };
+// The leader's own match is its whole log (raft.go:1150, 1341-1362).
+lemma leader_self_match:
+    forall a in 0..NODES { node[a].role != LEADER || node[a].matched[a] == node[a].log_len };
+
+// ---- claims ------------------------------------------------------------------------------
+
+// commit never retreats (commitTo panics otherwise, log.go:402-406; the maybeCommit
+// regression guard, raft.go:1018-1022)
+transition CommitIndexMonotonic:
+    forall i in 0..NODES { old.committed_mirror[i] <= committed_mirror[i] };
+
+// entry (i, t) in two logs => identical terms on 1..=i in both
+// (log.go:151-154 match guard; log_unstable.go:285-289 same-term truncation refusal)
+invariant LogMatching:
+    forall a in 0..NODES {
+        forall b in 0..NODES {
+            forall i in 1..(LOG_CAP as usize + 1) {
+                !(i as u64 <= node[a].log_len
+                    && i as u64 <= node[b].log_len
+                    && node[a].log_term[i] == node[b].log_term[i])
+                    || forall k in 1..(i + 1) { node[a].log_term[k] == node[b].log_term[k] }
+            }
+        }
+    };
+
+// the committed prefix is identical across replicas (apply/asserter.go:262-265's
+// "all replicas must apply the same log entry at the same index", at the raft layer)
+invariant StateMachineSafety:
+    forall a in 0..NODES {
+        forall b in 0..NODES {
+            forall k in 1..(LOG_CAP as usize + 1) {
+                !(k as u64 <= node[a].committed && k as u64 <= node[b].committed)
+                    || node[a].log_term[k] == node[b].log_term[k]
+            }
+        }
+    };
+
+// an entry committed at any node is present in every leader of a term >= the entry's
+// term (raft.go:1030-1040 current-term gate; log.go:508-512 isUpToDate at vote time;
+// raft.go:1368-1375 empty entry at term start)
+invariant LeaderCompleteness:
+    forall a in 0..NODES {
+        forall b in 0..NODES {
+            forall i in 1..(LOG_CAP as usize + 1) {
+                !(i as u64 <= node[a].committed
+                    && node[b].role == LEADER
+                    && node[b].term >= node[a].log_term[i])
+                    || (i as u64 <= node[b].log_len && node[b].log_term[i] == node[a].log_term[i])
+            }
+        }
+    };
+
+// at most one leader per term (raft.go:1090-1095 single vote per term +
+// quorum/majority.go:165-192 intersecting majorities)
+invariant ElectionSafe:
+    forall a in 0..NODES {
+        forall b in 0..NODES {
+            !(node[a].role == LEADER && node[b].role == LEADER && node[a].term == node[b].term)
+                || a == b
+        }
+    };
+
+expect [] => pass;
+expect [] model smoke_crash => pass;
+
+// ---- author-lane report ------------------------------------------------------------------
+// (appended after the runs; see the header "Verdict rows" slot)

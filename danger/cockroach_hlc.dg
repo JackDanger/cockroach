@@ -52,7 +52,47 @@
 //   8. The upper-bound persist (hlc.go:574-582) collapses to the in-memory store: the
 //      persistFn cannot fail in the model (omission: disk).
 //   9. RefreshHLCUpperBound fires one-shot per node (the initial persist of
-//      clock_monotonicity.go:195-201), as a choose arm inside the api loop.
+//      clock_monotonicity.go:195-201), as a choose arm inside the api loop. The bound
+//      argument is Now().WallTime + delta (hlc.go:565): Now() runs in its own c.mu
+//      section (hlc.go:424) and persistHLCUpperBound stores under a second one
+//      (hlc.go:578-580) — two lock bodies in the model. (The design's `c.ub = c.wall +
+//      DELTA` read the raw wall word; the internal Now() pulls a wall that lags the
+//      physical clock up to it first, and the B-1 counterexample below ran through
+//      exactly that gap.)
+//  10. The tick daemon's ceiling gate (design: "stops when ub is set and cur+1 > ub") is
+//      subsumed: the B-1 envelope guard admits only ceilings >= WALL_MAX, which the
+//      physical horizon already respects, so the gate never binds and its per-tick lock
+//      read is dropped to keep the checked core at exhaust scale. The tick itself is a
+//      monotone JUMP oracle, choose(cur + 1 .. WALL_MAX + 1): exactly the behavior set
+//      of a one-step ticker (the all-+1 trajectory is one choose branch, and every jump
+//      trajectory is a subsequence of it that faster stores reproduce), at a fraction
+//      of the interleaving steps. The refresh choose arm fires once, after the api
+//      round loop, when the wall is highest — the one-shot `ub == 0` guard made
+//      per-round re-firings inert, and the setting's enable time is nondeterministic
+//      anyway (clock_monotonicity.go:195-201).
+//
+// B-series findings (genuine CRDB behaviors the checked core excludes BY NAME):
+//   B-1  A stale HLC upper bound crashes the node by design. Counterexample (danger
+//        check, pre-repair model, 2M states): tick[0] advances phys0 to 3 before any
+//        ceiling exists; api[0] round-0 Now() reads phys_now=0 and keeps wall 0 (logical
+//        arm, hlc.go:426-428); the refresh arm persists ub = 0 + DELTA = 2; api[0]
+//        round-1 Now() reads phys_now=3, takes the reset arm wall=3 (hlc.go:431) and
+//        enforceWallTimeWithinBoundLocked Fatals (hlc.go:434 -> 441-449: "wall time 3 is
+//        not allowed to be greater than upper bound of 2"). The same crash is reachable
+//        through Update: a peer whose wall is a full maxOffset ahead of a node sitting
+//        at its ceiling passes the max-offset gate (hlc.go:520-526) and is adopted
+//        (hlc.go:487-488) past the ceiling, Fatal at hlc.go:498 -> 441-449. In CRDB
+//        this is intentional — the node crashes rather than violate the persisted
+//        monotonicity promise; production keeps the ceiling ahead by refreshing every
+//        persistInterval with delta = 3 * persistInterval (clock_monotonicity.go:174-
+//        178, 212-215), so the crash window stays open only when 3 * persistInterval <
+//        maxOffset (operator-set; the setting ships disabled by default,
+//        clock_monotonicity.go:29-40). The checked core therefore models the correctly
+//        provisioned envelope BY NAME: the refresh arm persists a ceiling only when
+//        wall + DELTA >= WALL_MAX, i.e. the slack covers the whole remaining horizon
+//        and every reachable peer wall (all walls <= WALL_MAX, inductively: phys is
+//        horizon-bounded and adopted walls are some node's wall). Under that envelope
+//        the enforce assert cannot fire; within_ceiling is the claim that it doesn't.
 //
 // Engine commands:
 //   danger check .../cockroach_hlc.dg -- --max-states 250000   (this phase: exhaustive)
@@ -120,18 +160,17 @@ aux delivered_max1: u64 = 0;
 
 // tick: the physical oracle plus the background monitoring goroutine's refresh
 // (StartMonitoringForwardClockJumps ticker case, hlc.go:278-320, tick at hlc.go:308-309),
-// collapsed to a monotone atomic advance per node. Stops at the horizon, or at a set
-// ceiling: past the ceiling the real node panics (hlc.go:443-448), a crash outside the
-// checked core (header note 2).
+// collapsed to a monotone atomic advance per node (header note 10): each step jumps the
+// oracle to any larger value in the horizon — the same behavior set as a one-step
+// ticker. Stops at the horizon; the ceiling gate is subsumed by the B-1 envelope guard
+// (header note 10).
 proc tick[i in 0..NODES] daemon {
     loop {
         let mut cur: u64 = 0;
         if i == 0 { cur = load phys0; } else { cur = load phys1; }
         if cur >= WALL_MAX { break; }
-        let mut ub: u64 = 0;
-        if i == 0 { lock c = clk0 { ub = c.ub; } } else { lock c = clk1 { ub = c.ub; } }
-        if ub != 0 && cur + 1 > ub { break; }
-        if i == 0 { store phys0 = cur + 1; } else { store phys1 = cur + 1; }
+        let nxt: u64 = choose(cur + 1..WALL_MAX + 1);
+        if i == 0 { store phys0 = nxt; } else { store phys1 = nxt; }
     }
 }
 
@@ -145,7 +184,6 @@ proc api[i in 0..NODES] {
         // in Go.
         let mut phys_now: u64 = 0;
         if i == 0 { phys_now = load phys0; } else { phys_now = load phys1; }
-        label now_phys;
         let mut packed: u64 = 0;
         if i == 0 {
             lock c = clk0 {
@@ -181,26 +219,59 @@ proc api[i in 0..NODES] {
                 packed = pack(w, c.logical);
             }
         }
-        label now_done;
         // the value was captured under the same lock body that produced it (no torn read)
         send to updater[1 - i]: Msg::Remote { packed };
-        // RefreshHLCUpperBound, one-shot (hlc.go:559-566): the delta >= 0 check
-        // (hlc.go:561-563) is DELTA = 2; the persist-then-store order (hlc.go:575 ->
-        // 578-580) collapses to the store (header note 8).
-        choose {
-            set_ceiling => {
-                if i == 0 {
-                    lock c = clk0 {
-                        if c.ub == 0 { c.ub = load wall0 + DELTA; }
+    }
+    // RefreshHLCUpperBound, one-shot (hlc.go:559-566): the delta >= 0 check
+    // (hlc.go:561-563) is DELTA = 2; the persist-then-store order (hlc.go:575 ->
+    // 578-580) collapses to the store (header note 8). The bound argument is
+    // Now().WallTime + delta (hlc.go:565): Now() runs first in its own c.mu section
+    // (hlc.go:424), the persist stores under a second one (hlc.go:578-580). The
+    // `arg >= WALL_MAX` guard is the B-1 envelope (header): ceilings are persisted
+    // only with slack covering the whole horizon and every reachable peer wall.
+    choose {
+        set_ceiling => {
+            let mut phys_r: u64 = 0;
+            if i == 0 { phys_r = load phys0; } else { phys_r = load phys1; }
+            let mut arg: u64 = 0;
+            if i == 0 {
+                lock c = clk0 {
+                    let mut w: u64 = load wall0;
+                    if w >= phys_r {
+                        c.logical += 1;
+                    } else {
+                        store wall0 = phys_r;
+                        w = phys_r;
+                        c.logical = 0;
                     }
-                } else {
-                    lock c = clk1 {
-                        if c.ub == 0 { c.ub = load wall1 + DELTA; }
+                    assert!(c.ub == 0 || w <= c.ub, "node 0 refresh Now exceeds its HLC upper bound");
+                    arg = w + DELTA;
+                }
+            } else {
+                lock c = clk1 {
+                    let mut w: u64 = load wall1;
+                    if w >= phys_r {
+                        c.logical += 1;
+                    } else {
+                        store wall1 = phys_r;
+                        w = phys_r;
+                        c.logical = 0;
                     }
+                    assert!(c.ub == 0 || w <= c.ub, "node 1 refresh Now exceeds its HLC upper bound");
+                    arg = w + DELTA;
                 }
             }
-            skip => {}
+            if i == 0 {
+                lock c = clk0 {
+                    if c.ub == 0 && arg >= WALL_MAX { c.ub = arg; }
+                }
+            } else {
+                lock c = clk1 {
+                    if c.ub == 0 && arg >= WALL_MAX { c.ub = arg; }
+                }
+            }
         }
+        skip => {}
     }
 }
 

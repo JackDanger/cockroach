@@ -171,6 +171,8 @@ proc hb[i in 0..NODES] {
         tick += 1;
         if tick > TICKS { break; }
         label hb_tick;
+        // reset the attempt ghosts: C4 speaks only of a CAS that succeeded in THIS attempt
+        cas_ok = false;
         // HB-0 pre-check (liveness.go:793-823): read the own cache entry; the minExpiration
         // redundant-heartbeat elimination (817-823) is a choose, not a deterministic gate, so
         // the race where two writers both proceed stays reachable.
