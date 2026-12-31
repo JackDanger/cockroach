@@ -398,6 +398,42 @@ transition kv_epoch_monotone:
             && liv_epoch(kv[m as usize]) <= liv_epoch(old.kv[m as usize]) + 1
     };
 
+// -- helper lemmas for L2 (the .proof-fact route was tried first: a stuttering start-step with
+// unconstrained shared words defeats any shared-word fact, since facts are not assumed in their
+// own pre-state; lemmas are claims and self-induce — formal-induction.md "state the missing fact
+// as a lemma"). Proved in declaration order; each joins the stack for the rest.
+
+// ui is the process's own row index (assigned by the top lets; at("start") predates them).
+lemma ui_id:
+    forall p in 0..NODES {
+        node[p as usize].at("start") || node[p as usize].ui == p as usize
+    };
+
+// at the beat CPut the new expiration is the fresh clock read + THRESHOLD (HB-2,
+// liveness.go:841-842); region-local dataflow, established fresh on every entry.
+lemma hb_exp_at_cas:
+    forall p in 0..NODES {
+        !node[p as usize].at("cas kv[ui] : e_word => hb_word")
+            || liv_expiration(node[p as usize].hb_word) == node[p as usize].t1 + THRESHOLD
+    };
+
+// at the fence CPut the expiration is unchanged (FE-1, liveness.go:1027-1030).
+lemma fe_exp_at_cas:
+    forall p in 0..NODES {
+        !node[p as usize].at("cas kv[uj] : cw => fe_word")
+            || liv_expiration(node[p as usize].fe_word) == liv_expiration(node[p as usize].cw)
+    };
+
+// a row's expiration never lies ahead of its owner's last clock read + THRESHOLD: only the
+// owner's beat CPut writes the expiration (HB-2), to exactly t1 + THRESHOLD, and t1 is
+// per-process monotone (now is monotone; the fence CPut keeps the expiration, FE-1). This is
+// the fact that makes L2 inductive: on a CPut match old == e_word, so the old expiration is
+// bounded by the SAME t1 the new word is built from.
+lemma kv_exp_le_t1:
+    forall p in 0..NODES {
+        liv_expiration(kv[p as usize]) <= node[p as usize].t1 + THRESHOLD
+    };
+
 // L2: expiration never decreases (backward-clock guard, liveness.go:845-848; FE-1 keeps it,
 // liveness.go:1027-1030; HB-2's fresh read is >= any earlier one because now is monotone).
 transition hb_only_forwards:
