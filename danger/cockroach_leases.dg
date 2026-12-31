@@ -211,13 +211,22 @@ param KINDS: u64 = 2;    // lease kinds modeled: Expiration | Epoch
 model { N = 2; SEQ = 3; TICKS = 2; EPOCH = 1;   // smoke: smallest horizon with the full
                                                   // lifecycle (header, sizing note). EPOCH=1
                                                   // keeps the suspect bump growth-tier.
-        constraint N <= 8; }                      // the prover unrolls param-bounded loops
-                                                  // only under a constraint (formal-induction
-                                                  // "loop without an interleaving point"); the
-                                                  // clock-min and elect-guard loops bind at N.
-                                                  // N itself stays free below the cap.
+        constraint N >= 1 && N <= 3               // arrays are [u64; 3] literally and holder is
+            && SEQ >= 1 && SEQ <= 3               // u2 (wraps at 4); the packing is wrap-free
+            && EPOCH >= 1 && EPOCH <= 3           // exactly inside these bands: seq/epoch are
+            && TICKS <= 6 && SKEW <= 4; }         // u2, start/expiration/min_exp/proposed_ts u4
+                                                  // (worst reachable chain at TICKS=6, SEQ=3:
+                                                  // expiration 14, proposed_ts 11, both < 16).
+                                                  // EPOCH >= 1: liveness starts at epoch 1.
+                                                  // The constraint also lets the prover unroll
+                                                  // the N-bounded clock-min/elect-guard loops
+                                                  // (formal-induction: "loop without an
+                                                  // interleaving point"). Growth model sits at
+                                                  // the edge of every band by design (§7).
 
-model growth { N = 3; SEQ = 3; TICKS = 6; EPOCH = 2; constraint N <= 8; }   // growth (design §7)
+model growth { N = 3; SEQ = 3; TICKS = 6; EPOCH = 2;
+    constraint N >= 1 && N <= 3 && SEQ >= 1 && SEQ <= 3 && EPOCH >= 1 && EPOCH <= 3
+        && TICKS <= 6 && SKEW <= 4; }             // growth (design §7); bands above
 
 // ---- variants (design §6) ----------------------------------------------------------------------
 
@@ -541,6 +550,30 @@ fair strong replica;      // the leaseholder's request/tick path is a LOCAL time
 
 // ---- the claim ladder (design §5; declaration order = lemma consumption order) -----------------
 
+// L0 relational shape lemmas. The prover's own fact suggestions here chase param-dependent
+// numeric bounds (min_proposed[0] <= 1, ...) that do not generalize; the ladder instead states
+// the RELATIONS the protocol maintains (clock bands, the trailing-applied shape, the
+// start/expiration/min_exp bands of every minted lease word).
+
+// every clock stays inside the horizon (the tick gate's c < TICKS)
+lemma clock_cap by ():
+    forall r in 0..N { world.clock[r] <= TICKS };
+
+// MaxOffset: a clock advances only within SKEW of the slowest (status.go:61-99); the folded
+// tick keeps the whole vector inside the band
+lemma clock_skew by ():
+    forall a in 0..N { forall b in 0..N { world.clock[a] <= world.clock[b] + SKEW } };
+
+// liveness epochs start at 1 and bump only up to the EPOCH cap (IncrementEpoch, recon §1.4)
+lemma liveness_range by ():
+    forall r in 0..N { world.liveness_epoch[r] >= 1 && world.liveness_epoch[r] <= EPOCH };
+
+// every committed or applied lease names a voter of the range (builds and transfers mint
+// holders from 0..N; the bootstrap names replica 0)
+lemma holder_range by ():
+    lease_holder(world.committed) < N as u64
+        && forall r in 0..N { lease_holder(world.applied[r]) < N as u64 };
+
 // sequence monotonicity (replica_proposal.go:348-371)
 transition seq_monotone:
     forall r in 0..N { lease_seq(world.applied[r]) >= lease_seq(old.world.applied[r]) };
@@ -553,6 +586,29 @@ transition cas_rejects_stale:
     world.committed == old.world.committed
         || lease_seq(world.committed) == lease_seq(old.world.committed) + 1;
 
+// an applied view is either the current committed word or a strictly older sequence — the
+// replicator installs only the committed word, and cas_rejects_stale moves that word one
+// sequence at a time (forced_error.go:127-128; install replica_proposal.go:465-469)
+lemma applied_matches:
+    forall r in 0..N {
+        world.applied[r] == world.committed
+            || lease_seq(world.applied[r]) < lease_seq(world.committed)
+    };
+
+// at most one lease value lives at each sequence number: two applied views with the same
+// sequence are the same word (one committed word per sequence, applied_matches)
+lemma seq_coherent by applied_matches:
+    forall a in 0..N {
+        forall b in 0..N {
+            lease_seq(world.applied[a]) != lease_seq(world.applied[b])
+                || world.applied[a] == world.applied[b]
+        }
+    };
+
+// the sequence cap the build gates assert (seq(lw) < SEQ; seq+1 < SEQ asserted for transfers,
+// cmd_lease_transfer.go:81-85)
+lemma seq_cap by (): lease_seq(world.committed) <= SEQ;
+
 // an applied acquisition starts at/after the effective expiration of the lease it replaces
 // (build.go:722-730, leaseStart :475-481; the min_exp/prev coupling of
 // kvserverpb/lease_status.go:33-43 keeps epoch successors honest)
@@ -561,6 +617,60 @@ transition acquisition_disjoint:
         && lease_acq(world.committed) == 1)
         || lease_start(world.committed) >= eff_exp(old.world.committed,
                                              old.world.liveness_epoch[lease_holder(old.world.committed) as usize]);
+
+// every lease word's effective window sits inside (start, start+DUR] and never below DUR.
+// Expiration leases are built with expiration == start + DUR (the DUR const, header); epoch
+// leases carry min_exp forwarded into [start, start+1] (build.go:511-558: fwd = max(prev eff,
+// now+1) with now <= start) and LIVENESS_EXP == 2*DUR <= start + DUR because every
+// acquisition starts at/after the bootstrap's expiration DUR (the chain floor,
+// acquisition_disjoint). An epoch bump only lowers the effective expiration onto min_exp.
+lemma lease_bands by ():
+    eff_exp(world.committed,
+            world.liveness_epoch[lease_holder(world.committed) as usize])
+        >= lease_start(world.committed)
+    && eff_exp(world.committed,
+            world.liveness_epoch[lease_holder(world.committed) as usize])
+        <= lease_start(world.committed) + DUR
+    && eff_exp(world.committed,
+            world.liveness_epoch[lease_holder(world.committed) as usize]) >= DUR
+    && forall r in 0..N {
+        eff_exp(world.applied[r],
+                world.liveness_epoch[lease_holder(world.applied[r]) as usize])
+            >= lease_start(world.applied[r])
+        && eff_exp(world.applied[r],
+                world.liveness_epoch[lease_holder(world.applied[r]) as usize])
+            <= lease_start(world.applied[r]) + DUR
+        && eff_exp(world.applied[r],
+                world.liveness_epoch[lease_holder(world.applied[r]) as usize]) >= DUR
+    };
+
+// a stale OWNED record is dead: a replica that still applies a superseded lease it holds is
+// either proscribed off it (the transferer's revoke, cmd_lease_transfer.go:63-72 — the only
+// way to go stale while the record is still live) or its record's window closed at/below the
+// current start (acquisition_disjoint chained over the band lease_bands)
+lemma stale_owned_is_dead:
+    forall r in 0..N {
+        !(lease_holder(world.applied[r]) == r as u64
+            && lease_seq(world.applied[r]) < lease_seq(world.committed))
+        || lease_proposed_ts(world.applied[r]) < world.min_proposed[r]
+        || eff_exp(world.applied[r],
+                   world.liveness_epoch[lease_holder(world.applied[r]) as usize])
+            <= lease_start(world.committed)
+    };
+
+// the pairwise form: any two applied views an older-owned apart obey the same death (the
+// replicator step lifts the committed form through applied_matches)
+lemma stale_owned_pairwise:
+    forall r in 0..N {
+        forall s in 0..N {
+            !(lease_holder(world.applied[r]) == r as u64
+                && lease_seq(world.applied[r]) < lease_seq(world.applied[s]))
+            || lease_proposed_ts(world.applied[r]) < world.min_proposed[r]
+            || eff_exp(world.applied[r],
+                       world.liveness_epoch[lease_holder(world.applied[r]) as usize])
+                <= lease_start(world.applied[s])
+        }
+    };
 
 // at most one valid leaseholder (recon §8; forced_error.go:127-240 + verify.go:93-226 +
 // build.go:511-558 + cmd_lease_transfer.go:63-72). Ownership-refined — see the header.
@@ -573,6 +683,20 @@ invariant one_valid_holder:
                 && owned_valid_v(world.applied[b], world.clock[b], b as u64, world.min_proposed[b],
                               world.liveness_epoch[lease_holder(world.applied[b]) as usize]))
         }
+    };
+
+// an owned-valid epoch lease that IS the committed word collocates the raft leadership with
+// its holder: the install arm of the replicator sets raft_leader = holder
+// (replica_proposal.go:505-510) and the elect guard blocks every later leadership change
+// while the owned-valid status holds (reading min_proposed as 0 only makes the guard's
+// validity test weaker, so a genuinely owned-valid holder always trips it)
+lemma leader_collocation by ():
+    forall r in 0..N {
+        !(owned_valid_v(world.applied[r], world.clock[r], r as u64, world.min_proposed[r],
+                        world.liveness_epoch[lease_holder(world.applied[r]) as usize])
+          && lease_kind(world.applied[r]) == K_EPOCH
+          && world.applied[r] == world.committed)
+            || world.raft_leader == r as i64
     };
 
 // the leaseholder is the raft leader for owned-live epoch leases (collocation via desired type
