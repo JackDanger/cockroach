@@ -93,11 +93,16 @@
 //     would see post-split state. Envelope narrowing, named: the dropped runs
 //     are prefixes of runs where the merge orchestrator starts after the pending
 //     apply lands, which the round loop reaches.
-//   - READER BLOCKS BY POLLING (design F1): handleMergeInProgressError waits for
-//     mergeComplete before returning the retry error. mergeComplete-closed IS
-//     blocker-cleared (apply or abort), so the poll is the channel wait; the
-//     blocked reader cannot proceed until the merger finishes the round, which
-//     weak fairness guarantees (the merger never waits on the reader).
+//   - READER BLOCKS ON A DISABLED WAIT (design F1): handleMergeInProgressError
+//     waits on the mergeComplete channel before returning the retry error.
+//     mergeComplete-closed IS blocker-cleared (apply or abort), so a
+//     `lock ... until blocker_cleared` wait is the channel receive: the reader
+//     is descheduled, not mutex-competing, exactly as a channel wait. (A
+//     mutex-polling spin here starves the merger under weak fairness — the
+//     engine's counterexample — because a std Mutex promises no turn; the
+//     channel wait is what the sources actually do, replica_send.go:895-937.)
+//     The Raft-ordered applies wait the same way: Raft delivery enables them,
+//     no goroutine spins on s.mu.
 //   - BOUNDED ROUNDS: each orchestrator runs ROUNDS_S/ROUNDS_M attempts and the
 //     reader ROUNDS_R requests (bounded-environment tier: every bounded run is a
 //     prefix of a real run, so any violation found is real). One round per
@@ -141,7 +146,11 @@
 //
 // Engine commands:
 //   danger check .../cockroach_splitmerge.dg -- --max-states 250000
-//       (this phase: exhaustive smoke; RESULT line recorded below after the run)
+//       (this phase: exhaustive smoke; RESULT: PASS, 128093 states, 320391
+//       transitions, 12 of 12 claims settled; reader_unblocked triggered in
+//       5363 states — not vacuous. Params: GEN_MAX=3, ROUNDS_S=1, ROUNDS_M=1,
+//       ROUNDS_R=2, KEYS=4; design's ~4,320-state estimate was off ~30x, the
+//       F3/P7 pattern — sizing measured empirically, see header note on rounds)
 //   DANGER_PROVE_WORK=1000000000 danger prove .../cockroach_splitmerge.dg
 //       (FOLLOW-UP phase: Z3 induction over the lemma ladder, seed
 //       cockroach_splitmerge.proof; not run in this phase — no prove-storm)
@@ -345,6 +354,33 @@ fn kv_covers_all(v: &Kv) -> bool {
     true
 }
 
+// wait conditions for the Raft-ordered applies and the mergeComplete wait:
+// the splitter's apply may run once the btree shows the pre-split descriptor
+fn split_ready(g: &Bt, id: u64, gen: u64) -> bool {
+    let j: u64 = find_slot(g, id);
+    j < MISS && g.slots[j as usize].kind == K_REPLICA && g.slots[j as usize].gen == gen
+}
+
+// the merger's apply may run once the btree shows the committed-against LHS
+// and its own frozen RHS, adjacent
+fn merge_ready(g: &Bt, lid: u64, lgen: u64, lstart: u64, lend: u64, rid: u64) -> bool {
+    let jl: u64 = find_slot(g, lid);
+    let jr: u64 = find_slot(g, rid);
+    jl < MISS && jr < MISS
+        && g.slots[jl as usize].kind == K_REPLICA
+        && g.slots[jl as usize].gen == lgen
+        && g.slots[jl as usize].start == lstart && g.slots[jl as usize].end == lend
+        && g.slots[jr as usize].kind == K_PLACEHOLDER
+        && g.slots[jr as usize].blocker
+        && jl + 1 == jr
+}
+
+// mergeComplete closed (replica.go:1717-1729): the blocker is gone, by apply or abort
+fn blocker_cleared(g: &Bt, id: u64) -> bool {
+    let j: u64 = find_slot(g, id);
+    j == MISS || g.slots[j as usize].kind != K_PLACEHOLDER || !g.slots[j as usize].blocker
+}
+
 fn no_placeholder_or_blocker(g: &Bt) -> bool {
     let mut ok: bool = true;
     for i in 0..4u64 {
@@ -482,39 +518,29 @@ proc splitter {
         label s_apply;
         // S3 replicated apply (store_split.go:67-160 validateAndPrepareSplit,
         // Store.SplitRange :433-493 under s.mu). Raft-ordered after every
-        // earlier-committed trigger on this range: poll for the pre-split
-        // descriptor generation this txn committed against.
-        let mut applied: bool = false;
-        loop {
-            if applied {
-                break;
+        // earlier-committed trigger on this range: the apply waits, disabled,
+        // for the pre-split descriptor generation this txn committed against
+        // (Raft delivery enables it; no mutex-competing spin).
+        lock g = bt until split_ready(&g, tid, tgen) {
+            let j: u64 = find_slot(&g, tid);
+            assert!(
+                g.slots[j as usize].start == tstart && g.slots[j as usize].end == tend,
+                "split apply: descriptor drifted from the committed txn"
+            );
+            assert!(bt_nlive(&g) < 4, "split apply: no free slot in the btree");
+            g.slots[j as usize].end = sk;
+            g.slots[j as usize].gen = tgen + 1;
+            let mut i: u64 = 3;
+            while i > j + 1 {
+                g.slots[i as usize] = g.slots[(i - 1) as usize];
+                i -= 1;
             }
-            lock g = bt {
-                let j: u64 = find_slot(&g, tid);
-                if j < MISS && g.slots[j as usize].kind == K_REPLICA
-                    && g.slots[j as usize].gen == tgen
-                {
-                    assert!(
-                        g.slots[j as usize].start == tstart && g.slots[j as usize].end == tend,
-                        "split apply: descriptor drifted from the committed txn"
-                    );
-                    assert!(bt_nlive(&g) < 4, "split apply: no free slot in the btree");
-                    g.slots[j as usize].end = sk;
-                    g.slots[j as usize].gen = tgen + 1;
-                    let mut i: u64 = 3;
-                    while i > j + 1 {
-                        g.slots[i as usize] = g.slots[(i - 1) as usize];
-                        i -= 1;
-                    }
-                    g.slots[(j + 1) as usize] = Slot {
-                        start: sk, end: tend, gen: tgen + 1, id: nid,
-                        kind: K_REPLICA, blocker: false,
-                    };
-                    applied = true;
-                    aux {
-                        split_pending = false;
-                    }
-                }
+            g.slots[(j + 1) as usize] = Slot {
+                start: sk, end: tend, gen: tgen + 1, id: nid,
+                kind: K_REPLICA, blocker: false,
+            };
+            aux {
+                split_pending = false;
             }
         }
         label s_done;
@@ -640,41 +666,26 @@ proc merger {
         label m_apply;
         // Store.MergeRange (store_merge.go:132-262) under s.mu, Raft-ordered
         // after every earlier-committed trigger touching these descriptors:
-        // poll for the descriptor state this txn committed against. GC destroy
-        // (replica_gc_queue.go:268-414) is folded into this step (abstraction 9).
-        let mut applied: bool = false;
-        loop {
-            if applied {
-                break;
+        // the apply waits, disabled, for the descriptor state this txn
+        // committed against. GC destroy (replica_gc_queue.go:268-414) is
+        // folded into this step (abstraction 9).
+        lock g = bt until merge_ready(&g, lid, lgen, lstart, lend, rid) {
+            let jl: u64 = find_slot(&g, lid);
+            let jr: u64 = find_slot(&g, rid);
+            let mg: u64 = if lgen > rgen { lgen } else { rgen };
+            g.slots[jl as usize].end = rend;
+            g.slots[jl as usize].gen = mg + 1;
+            // RHS removed from the btree (:210-220); placeholder lifecycle
+            // ends here (:229-235); replica destroyed (folded GC)
+            g.slots[jr as usize] = ZERO_SLOT;
+            let mut i: u64 = jr;
+            while i + 1 < 4 {
+                g.slots[i as usize] = g.slots[(i + 1) as usize];
+                i += 1;
             }
-            lock g = bt {
-                let jl: u64 = find_slot(&g, lid);
-                let jr: u64 = find_slot(&g, rid);
-                if jl < MISS && jr < MISS
-                    && g.slots[jl as usize].kind == K_REPLICA
-                    && g.slots[jl as usize].gen == lgen
-                    && g.slots[jl as usize].start == lstart && g.slots[jl as usize].end == lend
-                    && g.slots[jr as usize].kind == K_PLACEHOLDER
-                    && g.slots[jr as usize].blocker
-                    && jl + 1 == jr
-                {
-                    let mg: u64 = if lgen > rgen { lgen } else { rgen };
-                    g.slots[jl as usize].end = rend;
-                    g.slots[jl as usize].gen = mg + 1;
-                    // RHS removed from the btree (:210-220); placeholder lifecycle
-                    // ends here (:229-235); replica destroyed (folded GC)
-                    g.slots[jr as usize] = ZERO_SLOT;
-                    let mut i: u64 = jr;
-                    while i + 1 < 4 {
-                        g.slots[i as usize] = g.slots[(i + 1) as usize];
-                        i += 1;
-                    }
-                    g.slots[3] = ZERO_SLOT;
-                    applied = true;
-                    aux {
-                        merge_pending = false;
-                    }
-                }
+            g.slots[3] = ZERO_SLOT;
+            aux {
+                merge_pending = false;
             }
         }
         label m_done;
@@ -688,7 +699,6 @@ proc reader {
     let mut rk: u64 = 0;
     let mut cid: u64 = 0;
     let mut outcome: u64 = 0;
-    let mut cleared: bool = false;
     for _round in 0..ROUNDS_R {
         label r_route;
         rk = choose(0..KEYS);
@@ -704,21 +714,11 @@ proc reader {
         if outcome == 2 {
             label r_blocked;
             // handleMergeInProgressError (replica_send.go:895-937): block on
-            // mergeComplete, THEN return the retry error (design F1);
-            // mergeComplete-closed is blocker-cleared, by apply or by abort
-            cleared = false;
-            loop {
-                if cleared {
-                    break;
-                }
-                lock g = bt {
-                    let j: u64 = find_slot(&g, cid);
-                    if j == MISS || g.slots[j as usize].kind != K_PLACEHOLDER
-                        || !g.slots[j as usize].blocker
-                    {
-                        cleared = true;
-                    }
-                }
+            // the mergeComplete channel, THEN return the retry error (design
+            // F1). The channel wait is a disabled wait, not a mutex-competing
+            // spin: mergeComplete-closed is blocker-cleared, by apply or abort
+            // (replica.go:1717-1729, :2388-2497).
+            lock g = bt until blocker_cleared(&g, cid) {
             }
             label r_retry;
             // client re-evaluates the key location and resends once

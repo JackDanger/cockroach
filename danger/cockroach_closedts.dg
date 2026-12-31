@@ -79,9 +79,30 @@
 //  A8 Range policy per round: the span-config policy of a range is a choose per
 //     publish round, which also exercises the policy-changed explicit-update
 //     path (sender.go:449-454).
-//  A9 The shared clock `now` advances by monotone jump-choose at each publish
-//     round (the hlc model's folded-oracle idiom, findings F2) instead of a
-//     free-running ticker daemon.
+//  A9 The shared clock `now` advances by a deterministic one-step tick at each
+//     publish round instead of a free-running ticker daemon (findings F2: every
+//     jump-choose trajectory is a subsequence of the all-+1 trajectory, so the
+//     tick reaches the same value set with fewer branches).
+// A10b The sufficient hint of get() (replica_closedts.go:324-327) is fixed to
+//     empty: its early returns only SKIP the promotion/consult arms, and those
+//     skips are explored by the next.lai > appliedLAI guard (:333-336) and by
+//     untracked consults, so no container state transition is lost.
+// A10c A node that leaseholds no range does not publish at all: publish reconciles
+//     conns to nodesWithFollowers (sender.go:468-496), which is empty for such a
+//     node, so its buf.Push is never delivered, and its trackedMu bookkeeping
+//     (seq/lastClosed over an empty tracked set) is never observed — the round
+//     carries no Go-observable state. The model clock's advance comes from the
+//     publishing nodes' ticks (abstraction A9; `now` starts at 1 so the LAG
+//     target can clear the publish gate even when few ticks are modeled).
+// A11 The leaseholder's raft-side goroutines (T1/T2) and the sender's publish
+//     loop (T5) are choose-arms of ONE proc per node (findings P7: each extra
+//     proc costs ~50x states). Every claim-relevant ordering survives: the bump
+//     latches repl state under the repl lock, so what matters is which raft-side
+//     arms ran before that acquisition, and the arm sequences cover every
+//     before/after split; the container merge after the gate is independent of
+//     repl state. What is dropped: a flush landing mid-publish between the gate
+//     and the container merge, which changes neither (the merge uses values
+//     latched under the gate's lock).
 // A10 Param types: NODES and RANGES are usize (the raft model's idiom for index
 //     params); the design text wrote u64. The default (anonymous) model block
 //     carries the mandated smoke shape so the verify command runs it; the
@@ -132,6 +153,22 @@
 //   (filled in by the author lane — see the report at the bottom of the file)
 
 use std::sync::Mutex;
+
+// Deliberately reduced algorithms, to show the checks are live:
+//   skip_leader_bump   the bump publishes but never merges into the leaseholder's own
+//                      container (replica_closedts.go:138-142 dropped): a follower
+//                      promotes past the leader's cur — violates
+//                      follower_leq_leaseholder
+//   no_publish_gate    MaybeForwardClosedLocked forgets its
+//                      target <= assignedClosedTimestamp refusal
+//                      (replica_proposal_buf.go:1006-1015), the gate that keeps a
+//                      range's published targets forward-only. INERT AT THE SMOKE
+//                      SHAPE: LAI_CAP=1 pins every lai at 1, so all container merges
+//                      are same-lai and forward-only with or without the gate — its
+//                      role is cross-LAI (checked 2026-01-02: PASS, 81832 states,
+//                      smoke). Kept for the full/prove tier, where lai advances.
+variant skip_leader_bump;
+variant no_publish_gate;
 
 param NODES: usize = 2;    // side-transport nodes; leaseholder of r = node r % NODES
 param RANGES: usize = 2;   // ranges (model blocks cap at 2; 3 deferred per design §2)
@@ -207,8 +244,9 @@ shared repl: [Mutex<Repl>; 2] level 2 =
 // get()'s callers read it without replica.mu (replica_closedts.go:309-313).
 shared applied_lai: [u64; 2] = [1; 2];   // live ranges start at LAI 1 (abstraction A3)
 
-// the shared logical clock, advanced by sender rounds (abstraction A9)
-shared now: u64 = 0;
+// the shared logical clock, advanced by publishing senders' rounds
+// (abstractions A9/A10c); starts at 1 so tgt_lag can clear the T3 gate
+shared now: u64 = 1;
 
 // Sender.trackedMu.streamState per node (sender.go:99-111); publish holds trackedMu
 // for the whole round (sender.go:353-503).
@@ -283,10 +321,15 @@ fn merge_pair(a_lai: u64, a_ts: u64, b_lai: u64, b_ts: u64) -> (u64, u64) {
     }
 }
 
-// sidetransportAccess.forward (replica_closedts.go:260-291). The assertNoRegression
-// sanity checks of :264-273 (Fatalf at :294-299) are NOT re-checked here — the
-// no_regression transition claim below stands in for them over every interleaving.
-fn ctforward(i: usize, ts: u64, lai: u64, known_applied: bool) {
+// sidetransportAccess.forward (replica_closedts.go:260-291); like the Go method,
+// it returns the current applied closed timestamp (:291 returns st.mu.cur). The
+// assertNoRegression sanity checks of :264-273 (Fatalf at :294-299) are NOT
+// re-checked here — the no_regression transition claim below stands in for them
+// over every interleaving.
+fn ctforward(i: usize, ts: u64, lai: u64, known_applied: bool) -> u64 {
+    // statement form with a result local: the explorer declines lock-as-expression
+    // (findings F2 in the liveness prover)
+    let mut ret: u64 = 0;
     lock c = cont[i] {
         let mut u_ts: u64 = ts;
         let mut u_lai: u64 = lai;
@@ -313,13 +356,17 @@ fn ctforward(i: usize, ts: u64, lai: u64, known_applied: bool) {
             c.next_lai = m3.0;
             c.next_ts = m3.1;
         }
+        ret = c.cur_ts;
     }
+    ret
 }
 
 // ---- T1/T2: the leaseholder, one per range ----------------------------------------------------
 
 proc leaseholder[r in 0..RANGES] {
-    for _round in 0..(LAI_CAP + ROUNDS) {
+    // applied LAI starts at 1 (abstraction A3), so LAI_CAP - 1 applies reach the
+    // cap; the arm choices of every iteration are explored across runs (P7)
+    for _round in 0..(LAI_CAP - 1 + ROUNDS) {
         choose {
             flush => {
                 label lh_flush;
@@ -332,8 +379,9 @@ proc leaseholder[r in 0..RANGES] {
                     if t > rp.assigned_closed {
                         rp.assigned_closed = t;
                     }
-                    rp.eval_below = choose(0..2) == 1;
-                    rp.inflight = choose(0..2) == 1;
+                    let churn: u64 = choose(0..4);
+                    rp.eval_below = churn % 2 == 1;
+                    rp.inflight = churn >= 2;
                 }
             }
             apply => {
@@ -359,11 +407,12 @@ proc leaseholder[r in 0..RANGES] {
 // ---- T3/T5: the sender, one per node -----------------------------------------------------------
 
 proc sender[n in 0..NODES] {
-    for _round in 0..ROUNDS {
+    let rounds: u64 = if n < RANGES { ROUNDS } else { 0 };
+    for _round in 0..rounds {
         label publish;
-        // the clock advances before targets are computed (abstraction A9)
+        // the clock ticks before targets are computed (abstraction A9)
         let cur_now: u64 = load now;
-        let new_now: u64 = choose(cur_now..(TS_CAP + 1));
+        let new_now: u64 = if cur_now < TS_CAP { cur_now + 1 } else { TS_CAP };
         if new_now != cur_now {
             store now = new_now;
         }
@@ -374,97 +423,102 @@ proc sender[n in 0..NODES] {
         let mut m_added_present: [bool; 2] = [false; 2];
         let mut m_added_lai: [u64; 2] = [0; 2];
         let mut m_added_pol: [u64; 2] = [0; 2];
-        let mut seq: u64 = 0;
-        let mut snapshot: bool = false;
-        let mut post_tracked: [bool; 2] = [false; 2];
-        lock ss = sstate[n] {
-            // publish (sender.go:337-508): trackedMu is held for the whole round
-            ss.seq += 1;                       // :353-357
-            seq = ss.seq;
-            snapshot = seq == 1;
-            ss.last_closed[0] = tgt_lag;       // :359-377, per policy bucket
-            ss.last_closed[1] = tgt_lead;
-            for r in 0..RANGES {
-                if r % NODES == n {
-                    // this node leaseholds range r (abstraction A7)
-                    let pol: u64 = choose(0..2);   // the range's policy (abstraction A8)
-                    let target: u64 = if pol == 0 { tgt_lag } else { tgt_lead };
-                    // T3 bump_gates: BumpSideTransportClosed's ordered fail chain
-                    // (replica_closedts.go:83-136); the first four reasons are choose
-                    // branches (abstraction A5), the last two read real state.
-                    let env_fail: bool = choose(0..2) == 1;
-                    let mut ok: bool = !env_fail;
-                    let mut lai: u64 = 0;
-                    if ok {
-                        lock rp = repl[r] {
-                            // ProposalsInFlight (replica_closedts.go:117-127)
-                            // RequestsEvaluatingBelowTarget via MaybeForwardClosedLocked
-                            // (replica_proposal_buf.go:1000-1005)
-                            if rp.inflight || rp.eval_below || target <= rp.assigned_closed {
-                                // the last disjunct is the no-publish-regression gate
-                                // (replica_proposal_buf.go:1006-1015, comment :990-1000)
-                                ok = false;
+                    let mut seq: u64 = 0;
+                    let mut snapshot: bool = false;
+                    let mut post_tracked: [bool; 2] = [false; 2];
+                    lock ss = sstate[n] {
+                        // publish (sender.go:337-508): trackedMu held for the whole round
+                        ss.seq += 1;                       // :353-357
+                        seq = ss.seq;
+                        snapshot = seq == 1;
+                        ss.last_closed[0] = tgt_lag;       // :359-377, per policy bucket
+                        ss.last_closed[1] = tgt_lead;
+                        if n < RANGES {
+                            // this node leaseholds range n (abstraction A7)
+                            let r: usize = n;
+                            let pol: u64 = choose(0..2);   // the range's policy (abstraction A8)
+                            let target: u64 = if pol == 0 { tgt_lag } else { tgt_lead };
+                            // T3 bump_gates: BumpSideTransportClosed's ordered fail chain
+                            // (replica_closedts.go:83-136); the first four reasons are choose
+                            // branches (abstraction A5), the last two read real state.
+                            let env_fail: bool = choose(0..2) == 1;
+                            let mut ok: bool = !env_fail;
+                            let mut lai: u64 = 0;
+                            if ok {
+                                lock rp = repl[r] {
+                                    // ProposalsInFlight (replica_closedts.go:117-127)
+                                    // RequestsEvaluatingBelowTarget via MaybeForwardClosedLocked
+                                    // (replica_proposal_buf.go:1000-1005)
+                                    if rp.inflight || rp.eval_below
+                                        || (!no_publish_gate && target <= rp.assigned_closed)
+                                    {
+                                        // the last disjunct is the no-publish-regression gate
+                                        // (replica_proposal_buf.go:1006-1015, comment :990-1000)
+                                        ok = false;
+                                    }
+                                    if ok {
+                                        // forwardClosedTimestampLocked (replica_proposal_buf.go:1014)
+                                        rp.assigned_closed = target;
+                                        lai = load applied_lai[r];   // replica_closedts.go:87
+                                    }
+                                }
                             }
                             if ok {
-                                // forwardClosedTimestampLocked (replica_proposal_buf.go:1014)
-                                rp.assigned_closed = target;
-                                lai = load applied_lai[r];   // replica_closedts.go:87
+                                // the leaseholder's own replica is bumped directly,
+                                // knownApplied = true (replica_closedts.go:138-142)
+                                if !skip_leader_bump {
+                                    ctforward(cidx(r, n), target, lai, true);
+                                }
+                                // AddedOrUpdated iff newly tracked / lai advanced / policy
+                                // changed, else implicit (sender.go:432-462)
+                                if !ss.tracked_present[r] || lai > ss.tracked_lai[r] || pol != ss.tracked_pol[r] {
+                                    m_added_present[r] = true;
+                                    m_added_lai[r] = lai;
+                                    m_added_pol[r] = pol;
+                                }
+                                ss.tracked_present[r] = true;
+                                ss.tracked_lai[r] = lai;
+                                ss.tracked_pol[r] = pol;
+                            } else if ss.tracked_present[r] {
+                                // can't close: untrack and tell the connections (sender.go:423-429)
+                                ss.tracked_present[r] = false;
+                                m_removed[r] = true;
+                            }
+                            post_tracked[r] = ss.tracked_present[r];
+                        }
+                    }
+                    // Push -> per-conn fan-out (sender.go:503, :856-1020; abstraction A4).
+                    // A node that leaseholds no range has no followers and no conns
+                    // (sender.go:468-496; abstraction A10c): its update is never delivered.
+                    for k in 0..NODES {
+                        if k != n && n < RANGES {
+                            send to receiver[k]: Wire::Update {
+                                from_id: n,
+                                seq,
+                                snapshot,
+                                removed: m_removed,
+                                added_present: m_added_present,
+                                added_lai: m_added_lai,
+                                added_pol: m_added_pol,
+                                closed: [tgt_lag, tgt_lead],
+                            };
+                            aux {
+                                for r in 0..RANGES {
+                                    if r % NODES == n {
+                                        pub_tracked[sidx(n, r)] = post_tracked[r];
+                                        if m_added_present[r] {
+                                            pub_lai[sidx(n, r)] = m_added_lai[r];
+                                            pub_pol[sidx(n, r)] = m_added_pol[r];
+                                            added_pend[pidx(n, k, r)] += 1;
+                                        }
+                                        if m_removed[r] {
+                                            removed_pend[pidx(n, k, r)] += 1;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    if ok {
-                        // the leaseholder's own replica is bumped directly,
-                        // knownApplied = true (replica_closedts.go:138-142)
-                        ctforward(cidx(r, n), target, lai, true);
-                        // AddedOrUpdated iff newly tracked / lai advanced / policy
-                        // changed, else implicit (sender.go:432-462)
-                        if !ss.tracked_present[r] || lai > ss.tracked_lai[r] || pol != ss.tracked_pol[r] {
-                            m_added_present[r] = true;
-                            m_added_lai[r] = lai;
-                            m_added_pol[r] = pol;
-                        }
-                        ss.tracked_present[r] = true;
-                        ss.tracked_lai[r] = lai;
-                        ss.tracked_pol[r] = pol;
-                    } else if ss.tracked_present[r] {
-                        // can't close: untrack and tell the connections (sender.go:423-429)
-                        ss.tracked_present[r] = false;
-                        m_removed[r] = true;
-                    }
-                    post_tracked[r] = ss.tracked_present[r];
-                }
-            }
-        }
-        // Push -> per-conn fan-out (sender.go:503, :856-1020; abstraction A4)
-        for k in 0..NODES {
-            if k != n {
-                send to receiver[k]: Wire::Update {
-                    from_id: n,
-                    seq,
-                    snapshot,
-                    removed: m_removed,
-                    added_present: m_added_present,
-                    added_lai: m_added_lai,
-                    added_pol: m_added_pol,
-                    closed: [tgt_lag, tgt_lead],
-                };
-                aux {
-                    for r in 0..RANGES {
-                        if r % NODES == n {
-                            pub_tracked[sidx(n, r)] = post_tracked[r];
-                            if m_added_present[r] {
-                                pub_lai[sidx(n, r)] = m_added_lai[r];
-                                pub_pol[sidx(n, r)] = m_added_pol[r];
-                                added_pend[pidx(n, k, r)] += 1;
-                            }
-                            if m_removed[r] {
-                                removed_pend[pidx(n, k, r)] += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -478,28 +532,31 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
                 // processUpdate (receiver.go:235-303)
                 let mut fwd_ts: [u64; 2] = [0; 2];
                 let mut fwd_lai: [u64; 2] = [0; 2];
+                let any_removed: bool = removed[0] || removed[1];
                 // Removed ranges are forwarded BEFORE the message is consumed, with the
                 // pre-update lastClosed — "by definition, the closed timestamps in this
                 // message don't apply to the Removed ranges" (receiver.go:251-269; the
                 // RLock there is Go's deadlock-avoidance with get(): the model reads
                 // under the stream lock and forwards after release, and this receiver is
                 // the stream's only writer, so the values are stable).
-                lock rs = rstream[rsi(n, s)] {
-                    for r in 0..RANGES {
-                        if removed[r] {
-                            // the Go Fatalf of receiver.go:259-261: a removed range must
-                            // be tracked — recon claim 3 in crash form
-                            assert!(rs.tracked_present[r], "removed range was not tracked");
-                            fwd_ts[r] = rs.last_closed[rs.tracked_pol[r] as usize];
-                            fwd_lai[r] = rs.tracked_lai[r];
+                if any_removed {
+                    lock rs = rstream[rsi(n, s)] {
+                        for r in 0..RANGES {
+                            if removed[r] {
+                                // the Go Fatalf of receiver.go:259-261: a removed range
+                                // must be tracked — recon claim 3 in crash form
+                                assert!(rs.tracked_present[r], "removed range was not tracked");
+                                fwd_ts[r] = rs.last_closed[rs.tracked_pol[r] as usize];
+                                fwd_lai[r] = rs.tracked_lai[r];
+                            }
                         }
                     }
-                }
-                for r in 0..RANGES {
-                    if removed[r] {
-                        // ForwardSideTransportClosedTimestamp, knownApplied = false
-                        // (receiver.go:264 -> stores.go:124-136 -> replica_closedts.go:166-172)
-                        ctforward(cidx(r, n), fwd_ts[r], fwd_lai[r], false);
+                    for r in 0..RANGES {
+                        if removed[r] {
+                            // ForwardSideTransportClosedTimestamp, knownApplied = false
+                            // (receiver.go:264 -> stores.go:124-136 -> replica_closedts.go:166-172)
+                            ctforward(cidx(r, n), fwd_ts[r], fwd_lai[r], false);
+                        }
                     }
                 }
                 // T7's read of the post-consume stream state is folded into the consume
@@ -576,8 +633,8 @@ proc reader[r in 0..RANGES] {
         // (replica_closedts.go:309-313)
         let al: u64 = load applied_lai[r];
         let apl: u64 = choose(0..(al + 1));
-        // the sufficient hint (:324-327): 0 = empty, 1 = "ts 1 suffices"
-        let suff: u64 = choose(0..2);
+        // the sufficient hint is fixed to empty (abstraction A10b)
+        let suff: u64 = 0;
         let i: usize = cidx(r, f);
         // get(): the RLock snapshot (replica_closedts.go:319-322)
         let mut cur_ts: u64 = 0;
@@ -599,10 +656,7 @@ proc reader[r in 0..RANGES] {
                 consult = false;
             } else {
                 // the replica has caught up: promote next to cur (:338-341)
-                ctforward(i, nxt_ts, nxt_lai, true);
-                lock c2 = cont[i] {
-                    serve = c2.cur_ts;
-                }
+                serve = ctforward(i, nxt_ts, nxt_lai, true);
                 if suff != 0 && suff <= serve {
                     consult = false;
                 }
@@ -621,10 +675,7 @@ proc reader[r in 0..RANGES] {
             }
             if rec_ts > serve {
                 // forward-merge with knownApplied = recLAI <= appliedLAI (:363-367)
-                ctforward(i, rec_ts, rec_lai, rec_lai <= apl);
-                lock c3 = cont[i] {
-                    serve = c3.cur_ts;
-                }
+                serve = ctforward(i, rec_ts, rec_lai, rec_lai <= apl);
             }
         }
         aux {
@@ -747,6 +798,7 @@ transition get_never_regresses:
     };
 
 expect [] => pass;
+expect [skip_leader_bump] => violates follower_leq_leaseholder;
 
 // ---- author-lane report ----------------------------------------------------------------------
 // (appended after the runs; see the header "Verdict rows" slot)
