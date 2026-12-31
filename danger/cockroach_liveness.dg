@@ -85,17 +85,22 @@ param NODES: u64 = 2;      // model full: 3 (recon section 9 Model B; growth onl
 param EPOCH_MAX: u64 = 1;  // model full: 2; epochs 0..EPOCH_MAX: join(0) -> first heartbeat -> fence
 param TICKS: u64 = 2;      // heartbeat attempts per node; model full: 4
 param T_CAP: u64 = 2;      // abstract clock cap; model full: 4
+param ENV_STEPS: u64 = 8;  // environment branch fires before env rests (bounded-environment
+                           // smoke tier: every bounded run is a prefix of a real run, so any
+                           // violation found is real; coverage is within the budget). Budget
+                           // sized to reach every claim guard: 2 clock ticks + a gossip to
+                           // every cache slot + 2 snapshots (C5's mask-change arm) = 8.
 const THRESHOLD: u64 = 2;  // expiration = now + THRESHOLD (liveness.go:841-842, 653-656)
 const MAXN: usize = 3;     // array stride; NODES <= MAXN, EPOCH_MAX <= 2
 
 model smoke {
-    NODES = 2; EPOCH_MAX = 1; TICKS = 2; T_CAP = 2;
+    NODES = 2; EPOCH_MAX = 1; TICKS = 2; T_CAP = 2; ENV_STEPS = 8;
     constraint now <= T_CAP;
     constraint forall m in 0..NODES { live.kv_epoch[m as usize] <= EPOCH_MAX };
 }
 
 model full {
-    NODES = 3; EPOCH_MAX = 2; TICKS = 4; T_CAP = 4;
+    NODES = 3; EPOCH_MAX = 2; TICKS = 4; T_CAP = 4; ENV_STEPS = 16;
     constraint now <= T_CAP;
     constraint forall m in 0..NODES { live.kv_epoch[m as usize] <= EPOCH_MAX };
 }
@@ -290,7 +295,10 @@ proc fence[j in 0..NODES] {
 // ---- the environment: clock, gossip, store snapshot -------------------------------------------
 
 proc env daemon {
+    let mut steps: u64 = 0;
     loop {
+        steps += 1;
+        if steps > ENV_STEPS { break; }
         choose {
             tick => {
                 // ENV-1: the only writer of `now` (liveness.go:841-842 reads it fresh per write)
@@ -333,17 +341,19 @@ proc env daemon {
                 // ENV-3: GetIsLiveMap + the wholesale atomic Store (store_raft.go:1068-1088, tick
                 // loop 995-999). IsLive = now < Expiration, no max-offset adjustment
                 // (livenesspb/liveness.go:35-52). Store 0's cache column is the modeled reader.
+                // The C copies under Cache.mu and Stores after (GetIsLiveMap's lock is released
+                // before the atomic Store), so the store sits outside the lock here too.
+                let t: u64 = load now;
                 let mut mask: u64 = 0;
                 lock l = live {
-                    let t: u64 = load now;
                     for k in 0..NODES {
                         let cx: usize = cidx(0, k);
                         if l.c_present[cx] && t < l.c_expiration[cx] {
                             mask |= bit_of(k);
                         }
                     }
-                    store islive_map = mask;
                 }
+                store islive_map = mask;
             }
         }
     }
