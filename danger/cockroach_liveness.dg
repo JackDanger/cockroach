@@ -20,7 +20,7 @@
 //
 // Environment (explicitly out of scope, recon section 7): the lease interlock
 // (leases/status.go:118-141, leases/build.go:497-505,655-668,
-// replica_range_lease.go:601-652,1071-1082). No lease state is modeled; the fence proc performs
+// replica_range_lease.go:601-652,1071-1082). No lease state is modeled; the fence arm performs
 // only the IncrementEpoch CPut a lease claimant would (replica_range_lease.go:601-652). C1 is
 // stated at liveness level; its lease-side consumption is deferred to the leases model.
 //
@@ -34,8 +34,9 @@
 //   3. ConnHealth override in updateLivenessMap (store_raft.go:1088): a documented second
 //      liveness source with known false negatives/positives; orthogonal to the gossip/KV
 //      protocol.
-//   4. selfSem/otherSem/heartbeatToken (liveness.go:381-386, 290-296): each modeled proc IS its
-//      own single writer, so the semaphores are structural, not state.
+//   4. selfSem/otherSem/heartbeatToken (liveness.go:381-386, 290-296): semaphores serialize
+//      goroutines of ONE node; the node proc's arms are already serialized, so the semaphores
+//      are structural, not state (see the node-proc folding note below).
 //   5. checkForStaleEntries/lastNodeUpdate (cache.go:338-348, 44-50): the recon C5 no-op bug
 //      path (writes lastUnavailableTime to a loop copy, never back to the map). Omitted from
 //      state; the contract it violates in spirit is pinned by claim C5 + the mutate_inplace
@@ -44,35 +45,55 @@
 //      store_raft.go:824-833): benign-by-design reordering, no state-machine consequence.
 //
 // Modeling decisions (deviations from a naive reading of the sources, each deliberate):
-//   - One level-1 Mutex holds both the kv rows and the cache. The real serialization points are
-//     distinct (the CPut for kv, Cache.mu for the cache), and the design floats omitting the
-//     cache mutex, but Danger cuts a step at every lock acquire, so a "read kv, then install
-//     into the cache under Cache.mu" sequence is observable mid-flight if the two are separate
-//     locks. The sources make each of these sequences atomic (the CPut is atomic,
-//     storage.go:110-150; maybeUpdate and GetIsLiveMap run under Cache.mu, cache.go:145-176),
-//     so the model gives them one region. This is an envelope narrowing: a gossip delivery that
-//     in reality carries a value read just before a concurrent CPut is reachable here by
-//     firing the same update before that write, because kv is Compare-monotone.
-//   - The hb proc's read-own-cache and its CPut stay in SEPARATE regions (liveness.go:793-823
-//     reads the cache before the sem-gated CPut at 841-842), so the cross-process heartbeat
-//     race the claims are about is fully preserved.
+//   - PROC FOLDING: one `node` proc per node runs that node's heartbeat loop, its lease-
+//     claimant IncrementEpoch attempts, its gossip callback (maybeUpdate), and (node 0) the
+//     store's updateLivenessMap tick, as choose arms of one loop. In the C these are separate
+//     goroutines, but every one of them touches the cache only under Cache.mu (cache.go:47-63)
+//     and the rows only by CPut (storage.go:110-150), so same-node actions already exclude
+//     each other at both serialization points; the lost interleavings are same-node overlaps
+//     between an unlocked kv CAS and an unlocked piece of another same-node action, which the
+//     cross-node interleavings cover. Measured: with the goroutines as separate procs the
+//     explorer's mover reduction found 0 both-movers and the smoke space blew past 4M states
+//     (each extra proc multiplied the space ~50x); folded, the same coverage fits the exhaust
+//     budget. The clock is the only remaining environment proc.
+//   - Each liveness row is ONE packed atomic word (record Liv below) written only by `cas` —
+//     exactly the CPut of storage.go:110-150, expected value and all.
 //   - vtag abstracts the raw-bytes CPut expected value (liveness.go:312-321,
 //     storage.go:64-79): it bumps on every successful write, so two writes producing equal
 //     (epoch, expiration) still fail each other's CAS — the handleCondFailed channel
-//     (liveness.go:869-875) depends on raw inequality, not field inequality.
-//   - The HLC is a shared scalar `now` advanced only by env. Within one process incarnation
-//     time is nondecreasing by the backward-clock hard error (liveness.go:845-848); across
-//     processes the HLC is the only clock, so a monotone shared scalar is faithful.
-//   - L2 is stated as "expiration never decreases", strengthening the design's two-arm form:
-//     the design's "epoch +1 ==> expiration unchanged" arm is contradicted by HB-1, the
-//     first-tick self-increment, which bumps the epoch AND writes a fresh expiration
-//     (liveness.go:834-842). Both increment paths still never move expiration backward
-//     (FE-1 keeps it, liveness.go:1027-1030; HB-1's fresh read is >= any earlier one).
-//   - C4 is written against the hb proc's CAS ghosts: a successful heartbeat whose expected
+//     (liveness.go:869-875) depends on raw inequality, not field inequality. Every chain
+//     version of a row has a distinct vtag, which the C5 detector below relies on.
+//   - The HLC is a shared scalar `now`; the clock daemon jumps it to any larger value in the
+//     horizon (the cockroach_hlc.dg idiom: a monotone jump oracle has the same behavior set as
+//     a one-step ticker — the all-+1 trajectory is one choose branch — and the environment
+//     proc costs one store per tick instead of a load/store pair). Within one process
+//     incarnation time is nondecreasing by the backward-clock hard error (liveness.go:845-848).
+//   - The node proc's read-own-cache and its CPut stay in SEPARATE regions (liveness.go:793-823
+//     reads the cache before the sem-gated CPut at 841-842), so the cross-process heartbeat
+//     race the claims are about is fully preserved.
+//   - ROUNDS bounds the node loop (bounded-environment smoke tier: every bounded run is a
+//     prefix of a real run, so any violation found is real; coverage is within the budget,
+//     which is sized to reach every claim guard: 2 heartbeats + a gossip + fence attempts +
+//     a snapshot per node).
+//   - C1 is stated as an INVARIANT ("a fenced cached record shows no life beyond the fence
+//     instant"), not the design's transition form ("stale cached records only expire"). The
+//     transition form is falsified by a real behavior: gossip in flight across the fence
+//     delivers a pre-fence record with a LATER expiration than the cached one, and
+//     livenessChanged's Compare gate (cache.go:178-204) accepts it. The invariant form is the
+//     recon C1 content: t_end is the epoch-e record's expiration as of the successful
+//     IncrementEpoch CPut, and FE-1 keeps the expiration unchanged (liveness.go:1027-1030),
+//     so kv's expiration IS t_end once the epoch has moved.
+//   - C4 is written against the node proc's CAS ghosts: a successful heartbeat whose expected
 //     record was already expired and which is not the incarnation's first-tick increment
 //     leaves the node's epoch at the expected value — the CAS arbiter (storage.go:81-95)
 //     makes the stronger "zombie cannot resurrect" form true by construction, so this is the
 //     checkable shadow of recon claim C4 (liveness.go:857-880).
+//   - The fence arm does not model the claimant's give-up choice after a failed CPut
+//     (replica_range_lease.go:647-652 returns NotLeaseHolderError; a later attempt is another
+//     loop iteration here anyway). Envelope narrowing: dropped runs are prefixes of kept ones.
+//   - The design's map_gen snapshot-generation counter was dropped: unbounded aux state makes
+//     every snapshot a fresh explored state forever. C5's snapshot arm instead compares
+//     old/new islive_map against one consistent cache read.
 //   - Param defaults are the smoke values (NODES=2, EPOCH_MAX=1, TICKS=2, T_CAP=2) so a bare
 //     `danger check` runs the exhaust-feasible tier; `model full` is the prove tier.
 //
@@ -85,30 +106,32 @@ param NODES: u64 = 2;      // model full: 3 (recon section 9 Model B; growth onl
 param EPOCH_MAX: u64 = 1;  // model full: 2; epochs 0..EPOCH_MAX: join(0) -> first heartbeat -> fence
 param TICKS: u64 = 2;      // heartbeat attempts per node; model full: 4
 param T_CAP: u64 = 2;      // abstract clock cap; model full: 4
-param ENV_STEPS: u64 = 8;  // environment branch fires before env rests (bounded-environment
-                           // smoke tier: every bounded run is a prefix of a real run, so any
-                           // violation found is real; coverage is within the budget). Budget
-                           // sized to reach every claim guard: 2 clock ticks + a gossip to
-                           // every cache slot + 2 snapshots (C5's mask-change arm) = 8.
+param ROUNDS: u64 = 6;     // node-loop iterations per node (header note); model full: 10
 const THRESHOLD: u64 = 2;  // expiration = now + THRESHOLD (liveness.go:841-842, 653-656)
-const MAXN: usize = 3;     // array stride; NODES <= MAXN, EPOCH_MAX <= 2
 
-model smoke {
-    NODES = 2; EPOCH_MAX = 1; TICKS = 2; T_CAP = 2; ENV_STEPS = 8;
+model {
+    NODES = 2; EPOCH_MAX = 1; TICKS = 2; T_CAP = 2; ROUNDS = 6;
     constraint now <= T_CAP;
-    constraint forall m in 0..NODES { live.kv_epoch[m as usize] <= EPOCH_MAX };
+    constraint forall m in 0..NODES { liv_epoch(kv[m as usize]) <= EPOCH_MAX };
 }
 
 model full {
-    NODES = 3; EPOCH_MAX = 2; TICKS = 4; T_CAP = 4; ENV_STEPS = 16;
+    NODES = 3; EPOCH_MAX = 2; TICKS = 4; T_CAP = 4; ROUNDS = 10;
     constraint now <= T_CAP;
-    constraint forall m in 0..NODES { live.kv_epoch[m as usize] <= EPOCH_MAX };
+    constraint forall m in 0..NODES { liv_epoch(kv[m as usize]) <= EPOCH_MAX };
 }
 
 variant mutate_inplace;    // cache gossip mutates an existing entry field by field instead of
                            // installing a fresh record — the in-place mutation C5 forbids
                            // (the contract the checkForStaleEntries no-op path, cache.go:338-348,
                            // breaks in spirit)
+
+// ---- the packed liveness record ---------------------------------------------------------------
+
+// livenesspb.Liveness at model scale (livenesspb/liveness.proto:13-59): present stands for the
+// cache-entry existence bit (a kv row always exists, storage.go:180-208); draining/membership
+// are subsumed by vtag (header note 1). The zero word is the absent cache entry.
+record Liv packs u64 { present: bool, epoch: u8, expiration: u8, vtag: u16 }
 
 // ---- indexes and small helpers ---------------------------------------------------------------
 
@@ -129,233 +152,165 @@ fn live_mask0(p0: bool, x0: u64, p1: bool, x1: u64, p2: bool, x2: u64, t: u64) -
 
 // ---- state -----------------------------------------------------------------------------------
 
-// The liveness state under one region (header note):
-//   kv_*    — the liveness-range rows (storage.go:46-57). Initial zeros: the epoch-0 join
-//             record (storage.go:180-208, server/node.go:2867-2871; epoch-0 refused by
-//             leaseEpoch, leases/build.go:497-505).
-//   c_*     — Cache.mu.nodes (cache.go:47-63): slot cidx(n, m) is node n's cached record of m;
-//             starts absent. maybeUpdate installs whole records (cache.go:145-176).
+// The liveness-range rows (storage.go:46-57), one packed atomic each (header note). Initial
+// value: the epoch-0 join record (storage.go:180-208, server/node.go:2867-2871; epoch-0
+// refused by leaseEpoch, leases/build.go:497-505).
+shared kv: [u64; 3] = [liv_pack(true, 0, 0, 0); 3];
+
+// Cache.mu.nodes (cache.go:47-63): slot cidx(n, m) is node n's cached record of m; starts
+// absent. maybeUpdate installs whole records under the mutex (cache.go:145-176).
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct LivTab {
-    kv_epoch: [u64; 3],
-    kv_expiration: [u64; 3],
-    kv_vtag: [u64; 3],
-    c_present: [bool; 9],
-    c_epoch: [u64; 9],
-    c_expiration: [u64; 9],
-    c_vtag: [u64; 9],
-}
-shared live: Mutex<LivTab> level 1 = LivTab {
-    kv_epoch: [0; 3], kv_expiration: [0; 3], kv_vtag: [0; 3],
-    c_present: [false; 9], c_epoch: [0; 9], c_expiration: [0; 9], c_vtag: [0; 9],
-};
+struct CacheTab { c: [u64; 9] }
+shared cachet: Mutex<CacheTab> level 1 = CacheTab { c: [0; 9] };
 
 shared now: u64 = 0;          // the HLC as a monotone shared scalar (header note)
-shared islive_map: u64 = 0;   // the store snapshot bitmask (store_raft.go:786): replaced
-                              // wholesale. C5 witnesses the replacement by comparing old/new
-                              // islive_map against one atomic cache read; the design's map_gen
-                              // generation counter was dropped: it is unbounded aux state, which
-                              // makes every snapshot a fresh explored state forever.
+shared islive_map: u64 = 0;   // the store snapshot bitmask (store_raft.go:786): replaced wholesale
 // increment_won[widx(m, e)]: successful IncrementEpoch CPuts moving node m off epoch e — the C2
 // uniqueness witness (storage.go:81-95, liveness.go:1036-1048).
 aux increment_won: [u64; 9] = [0; 9];
 
-// ---- the heartbeat loop (Start, liveness.go:633-711; heartbeatInternal, 772-895) --------------
+// ---- the node loop: heartbeat, IncrementEpoch claimant, gossip callback, store snapshot -------
 
-proc hb[i in 0..NODES] {
+proc node[i in 0..NODES] {
     let ui: usize = i as usize;
     let own: usize = cidx(i as u64, i as u64);
+    let mut round: u64 = 0;
     let mut tick: u64 = 0;
-    let mut first: bool = true;              // incrementEpoch, consumed by the first attempt
-    // ghosts: the expected record this proc's last CAS carried (liveness.go:312-321)
-    let mut e_epoch: u64 = 0;
-    let mut e_expiration: u64 = 0;
-    let mut e_vtag: u64 = 0;
+    let mut first: bool = true;              // incrementEpoch, consumed by the first heartbeat
+    let mut e_word: u64 = 0;                 // the expected record (liveness.go:312-321)
+    let mut e_epoch: u64 = 0;                // ghost: e_word's epoch, for C4
     let mut expected_stale: bool = false;    // expected record was not IsLive at attempt time
     let mut did_increment: bool = false;     // this attempt was the first-tick increment
     let mut cas_ok: bool = false;            // this attempt's CPut matched
     let mut wrote_epoch: u64 = 0;            // the epoch this attempt wrote (on success)
     loop {
-        tick += 1;
-        if tick > TICKS { break; }
-        // reset the attempt ghosts: C4 speaks only of a CAS that succeeded in THIS attempt
-        cas_ok = false;
-        // HB-0 pre-check (liveness.go:793-823): read the own cache entry; the minExpiration
-        // redundant-heartbeat elimination (817-823) is a choose, not a deterministic gate, so
-        // the race where two writers both proceed stays reachable.
-        let mut present: bool = false;
-        let mut c_epoch: u64 = 0;
-        let mut c_expiration: u64 = 0;
-        let mut c_vtag: u64 = 0;
-        lock l = live {
-            present = l.c_present[own];
-            if present {
-                c_epoch = l.c_epoch[own];
-                c_expiration = l.c_expiration[own];
-                c_vtag = l.c_vtag[own];
-            }
-        }
-        if present {
-            e_epoch = c_epoch;
-            e_expiration = c_expiration;
-            e_vtag = c_vtag;
-        }
-        let t0: u64 = load now;
-        if present && t0 + 1 <= e_expiration && choose(0..2) == 1 {
-            continue;
-        }
-        // HB-1 first-tick increment (liveness.go:653, 696-700, 834-837): once per incarnation,
-        // clearing the epoch-0 fence (recon section 4.2); later attempts keep the epoch.
-        let inc: bool = first && e_epoch < EPOCH_MAX;
-        first = false;
-        did_increment = inc;
-        let new_epoch: u64 = if inc { e_epoch + 1 } else { e_epoch };
-        // HB-2 the CPut (storage.go:110-150); afterQueueTS is a fresh read (liveness.go:841-842).
-        let t1: u64 = load now;
-        expected_stale = e_expiration <= t1;
-        let mut ok: bool = false;
-        lock l = live {
-            if l.kv_epoch[ui] == e_epoch && l.kv_expiration[ui] == e_expiration && l.kv_vtag[ui] == e_vtag {
-                l.kv_epoch[ui] = new_epoch;
-                l.kv_expiration[ui] = t1 + THRESHOLD;
-                l.kv_vtag[ui] = e_vtag + 1;
-                ok = true;
-            }
-        }
-        cas_ok = ok;
-        if ok {
-            wrote_epoch = new_epoch;
-        } else {
-            // HB-3 handleCondFailed (liveness.go:869-875, 1150-1178): the failed put is the
-            // cache invalidation channel — refresh the own entry from the KV-actual record,
-            // then return errNodeAlreadyLive (success) or ErrEpochIncremented (retried by the
-            // loop, liveness.go:127-129, 682-689); both are this loop's next tick here.
-            lock l = live {
-                l.c_present[own] = true;
-                l.c_epoch[own] = l.kv_epoch[ui];
-                l.c_expiration[own] = l.kv_expiration[ui];
-                l.c_vtag[own] = l.kv_vtag[ui];
-            }
-        }
-    }
-}
-
-// ---- the lease claimant's IncrementEpoch (liveness.go:1001-1048; recon section 7.3) -----------
-
-proc fence[j in 0..NODES] {
-    let uj: usize = j as usize;
-    let mut attempt: u64 = 0;
-    loop {
-        attempt += 1;
-        if attempt > EPOCH_MAX + 1 { break; }
-        // A claimant n builds the obligation from its cached record of j (leases/build.go:655-668).
-        let n: u64 = choose(0..NODES);
-        let cx: usize = cidx(n, j as u64);
-        let mut present: bool = false;
-        let mut e_epoch: u64 = 0;
-        let mut e_expiration: u64 = 0;
-        let mut e_vtag: u64 = 0;
-        lock l = live {
-            present = l.c_present[cx];
-            if present {
-                e_epoch = l.c_epoch[cx];
-                e_expiration = l.c_expiration[cx];
-                e_vtag = l.c_vtag[cx];
-            }
-        }
-        // The IsLive pre-check (liveness.go:1022-1024) is advisory and racy (recon 6.3); the CAS
-        // is the real arbiter, so the model goes straight to it.
-        if !present || e_epoch >= EPOCH_MAX { continue; }
-        let mut ok: bool = false;
-        lock l = live {
-            if l.kv_epoch[uj] == e_epoch && l.kv_expiration[uj] == e_expiration && l.kv_vtag[uj] == e_vtag {
-                // FE-1: newLiveness is the old record with only Epoch++ (liveness.go:1027-1030),
-                // so the expiration is unchanged — that is what makes the epoch the fence.
-                l.kv_epoch[uj] = e_epoch + 1;
-                l.kv_vtag[uj] = e_vtag + 1;
-                ok = true;
-            }
-        }
-        if ok {
-            aux { increment_won[widx(j as u64, e_epoch)] += 1; }
-        } else {
-            // FE-2 ErrEpochAlreadyIncremented / ErrEpochCondFailed (liveness.go:1036-1048):
-            // maybeUpdate the claimant's entry from the KV-actual record; stop or retry.
-            lock l = live {
-                l.c_present[cx] = true;
-                l.c_epoch[cx] = l.kv_epoch[uj];
-                l.c_expiration[cx] = l.kv_expiration[uj];
-                l.c_vtag[cx] = l.kv_vtag[uj];
-            }
-            if choose(0..2) == 1 { break; }
-        }
-    }
-}
-
-// ---- the environment: clock, gossip, store snapshot -------------------------------------------
-
-proc env daemon {
-    let mut steps: u64 = 0;
-    loop {
-        steps += 1;
-        if steps > ENV_STEPS { break; }
+        round += 1;
+        if round > ROUNDS { break; }
         choose {
-            tick => {
-                // ENV-1: the only writer of `now` (liveness.go:841-842 reads it fresh per write)
-                let t: u64 = load now;
-                if t < T_CAP {
-                    store now = t + 1;
-                }
-            }
-            gossip => {
-                // ENV-2: one maybeUpdate (cache.go:145-176, 178-204) delivering the current kv
-                // record (header note on the fused delivery). Lossy/async delivery = env simply
-                // never fires this branch for a key (recon section 9).
-                let n: u64 = choose(0..NODES);
-                let m: u64 = choose(0..NODES);
-                let um: usize = m as usize;
-                let cx: usize = cidx(n, m);
-                if mutate_inplace {
-                    // the variant: mutate the existing entry field by field (the in-place
-                    // mutation C5 forbids) instead of installing a fresh record
-                    lock l = live {
-                        l.c_present[cx] = true;
-                        l.c_epoch[cx] = l.kv_epoch[um];
-                    }
-                    lock l = live {
-                        l.c_expiration[cx] = l.kv_expiration[um];
-                    }
-                    lock l = live {
-                        l.c_vtag[cx] = l.kv_vtag[um];
-                    }
-                } else {
-                    lock l = live {
-                        l.c_present[cx] = true;
-                        l.c_epoch[cx] = l.kv_epoch[um];
-                        l.c_expiration[cx] = l.kv_expiration[um];
-                        l.c_vtag[cx] = l.kv_vtag[um];
-                    }
-                }
-            }
-            snapshot => {
-                // ENV-3: GetIsLiveMap + the wholesale atomic Store (store_raft.go:1068-1088, tick
-                // loop 995-999). IsLive = now < Expiration, no max-offset adjustment
-                // (livenesspb/liveness.go:35-52). Store 0's cache column is the modeled reader.
-                // The C copies under Cache.mu and Stores after (GetIsLiveMap's lock is released
-                // before the atomic Store), so the store sits outside the lock here too.
-                let t: u64 = load now;
-                let mut mask: u64 = 0;
-                lock l = live {
-                    for k in 0..NODES {
-                        let cx: usize = cidx(0, k);
-                        if l.c_present[cx] && t < l.c_expiration[cx] {
-                            mask |= bit_of(k);
+            beat => {
+                // Start's heartbeat loop (liveness.go:633-711) -> heartbeatInternal (772-895)
+                if tick < TICKS {
+                    tick += 1;
+                    cas_ok = false;
+                    // HB-0 pre-check (liveness.go:793-823): read the own cache entry; the
+                    // minExpiration redundant-heartbeat elimination (817-823) is a choose, not a
+                    // deterministic gate, so the race where two writers both proceed stays
+                    // reachable. An absent entry falls back to the join record this node wrote
+                    // at bootstrap (server/node.go:2867-2871).
+                    let mut cw: u64 = 0;
+                    lock c = cachet { cw = c.c[own]; }
+                    if liv_present(cw) { e_word = cw; } else { e_word = liv_pack(true, 0, 0, 0); }
+                    e_epoch = liv_epoch(e_word);
+                    let t0: u64 = load now;
+                    if !(liv_present(cw) && t0 + 1 <= liv_expiration(e_word) && choose(0..2) == 1) {
+                        // HB-1 first-tick increment (liveness.go:653, 696-700, 834-837): once per
+                        // incarnation, clearing the epoch-0 fence (recon 4.2); later attempts
+                        // keep the epoch.
+                        let inc: bool = first && e_epoch < EPOCH_MAX;
+                        first = false;
+                        did_increment = inc;
+                        let new_epoch: u64 = if inc { e_epoch + 1 } else { e_epoch };
+                        // HB-2 the CPut (storage.go:110-150); afterQueueTS is a fresh read
+                        // (liveness.go:841-842).
+                        let t1: u64 = load now;
+                        expected_stale = liv_expiration(e_word) <= t1;
+                        let new_word: u64 = liv_pack(true, new_epoch, t1 + THRESHOLD, liv_vtag(e_word) + 1);
+                        cas_ok = (cas kv[ui]: e_word => new_word).is_ok();
+                        if cas_ok {
+                            wrote_epoch = new_epoch;
+                        } else {
+                            // HB-3 handleCondFailed (liveness.go:869-875, 1150-1178): the failed
+                            // put is the cache invalidation channel — refresh the own entry from
+                            // the KV-actual record, then errNodeAlreadyLive (success) or
+                            // ErrEpochIncremented (retried; both are a later beat here).
+                            let aw: u64 = load kv[ui];
+                            lock c = cachet { c.c[own] = aw; }
                         }
                     }
                 }
-                store islive_map = mask;
+            }
+            fence => {
+                // The lease claimant's IncrementEpoch (liveness.go:1001-1048; recon 7.3), built
+                // from this node's cached record of the target j (leases/build.go:655-668).
+                let j: u64 = choose(0..NODES);
+                let uj: usize = j as usize;
+                let cx: usize = cidx(i as u64, j);
+                let mut cw: u64 = 0;
+                lock c = cachet { cw = c.c[cx]; }
+                // The IsLive pre-check (liveness.go:1022-1024) is advisory and racy (recon 6.3);
+                // the CAS is the real arbiter, so the model goes straight to it.
+                if liv_present(cw) && liv_epoch(cw) < EPOCH_MAX {
+                    // FE-1: newLiveness is the old record with only Epoch++
+                    // (liveness.go:1027-1030), so the expiration is unchanged — that is what
+                    // makes the epoch the fence.
+                    let new_word: u64 = liv_pack(true, liv_epoch(cw) + 1, liv_expiration(cw), liv_vtag(cw) + 1);
+                    let ok: bool = (cas kv[uj]: cw => new_word).is_ok();
+                    if ok {
+                        aux { increment_won[widx(j, liv_epoch(cw))] += 1; }
+                    } else {
+                        // FE-2 ErrEpochAlreadyIncremented / ErrEpochCondFailed
+                        // (liveness.go:1036-1048): maybeUpdate the claimant's entry from the
+                        // KV-actual record (header note on the dropped give-up choice).
+                        let aw: u64 = load kv[uj];
+                        lock c = cachet { c.c[cx] = aw; }
+                    }
+                }
+            }
+            gossip => {
+                // One maybeUpdate (cache.go:145-176, 178-204) delivering a kv record read at
+                // send time (lossy/async delivery = the arm simply never fires for a key,
+                // recon section 9; staleness is C3's business).
+                let m: u64 = choose(0..NODES);
+                let um: usize = m as usize;
+                let cx: usize = cidx(i as u64, m);
+                let kw: u64 = load kv[um];
+                if mutate_inplace {
+                    // the variant: mutate the existing entry field by field across separate
+                    // regions (the in-place mutation C5 forbids) instead of installing a fresh
+                    // record
+                    lock c = cachet {
+                        c.c[cx] = liv_set_present(liv_set_epoch(c.c[cx], liv_epoch(kw)), true);
+                    }
+                    lock c = cachet {
+                        c.c[cx] = liv_set_expiration(c.c[cx], liv_expiration(kw));
+                    }
+                    lock c = cachet {
+                        c.c[cx] = liv_set_vtag(c.c[cx], liv_vtag(kw));
+                    }
+                } else {
+                    lock c = cachet { c.c[cx] = kw; }
+                }
+            }
+            snap => {
+                // GetIsLiveMap + the wholesale atomic Store (store_raft.go:1068-1088, tick loop
+                // 995-999), on store 0. IsLive = now < Expiration, no max-offset adjustment
+                // (livenesspb/liveness.go:35-52). The copy runs under Cache.mu in the C, so the
+                // reads and the store share one region here.
+                if i == 0 {
+                    lock c = cachet {
+                        let t: u64 = load now;
+                        let mut mask: u64 = 0;
+                        for k in 0..NODES {
+                            let w: u64 = c.c[cidx(0, k)];
+                            if liv_present(w) && t < liv_expiration(w) {
+                                mask |= bit_of(k);
+                            }
+                        }
+                        store islive_map = mask;
+                    }
+                }
             }
         }
+    }
+}
+
+// ---- the clock: the only remaining environment proc (header note) ------------------------------
+
+proc clock daemon {
+    loop {
+        let t: u64 = load now;
+        if t >= T_CAP { break; }
+        store now = choose(t + 1..T_CAP + 1);
     }
 }
 
@@ -364,24 +319,26 @@ proc env daemon {
 // L1: epochs never go back and never skip (storage.go:81-95 CAS; liveness.go:1036-1048).
 transition kv_epoch_monotone:
     forall m in 0..NODES {
-        live.kv_epoch[m as usize] >= old.live.kv_epoch[m as usize]
-            && live.kv_epoch[m as usize] <= old.live.kv_epoch[m as usize] + 1
+        liv_epoch(kv[m as usize]) >= liv_epoch(old.kv[m as usize])
+            && liv_epoch(kv[m as usize]) <= liv_epoch(old.kv[m as usize]) + 1
     };
 
 // L2: expiration never decreases (backward-clock guard, liveness.go:845-848; FE-1 keeps it,
-// liveness.go:1027-1030). Strengthened from the design's two-arm form — see the header note.
+// liveness.go:1027-1030; HB-2's fresh read is >= any earlier one because now is monotone).
 transition hb_only_forwards:
-    forall m in 0..NODES { live.kv_expiration[m as usize] >= old.live.kv_expiration[m as usize] };
+    forall m in 0..NODES {
+        liv_expiration(kv[m as usize]) >= liv_expiration(old.kv[m as usize])
+    };
 
 // C3 (recon C3): the cache never shows a future row — Compare orders by (epoch, expiration)
 // (cache.go:145-176, 178-204; livenesspb/liveness.go:53-64).
 invariant cache_never_ahead:
     forall n in 0..NODES {
         forall m in 0..NODES {
-            !live.c_present[cidx(n, m)]
-                || live.c_epoch[cidx(n, m)] < live.kv_epoch[m as usize]
-                || (live.c_epoch[cidx(n, m)] == live.kv_epoch[m as usize]
-                    && live.c_expiration[cidx(n, m)] <= live.kv_expiration[m as usize])
+            !liv_present(cachet.c[cidx(n, m)])
+                || liv_epoch(cachet.c[cidx(n, m)]) < liv_epoch(kv[m as usize])
+                || (liv_epoch(cachet.c[cidx(n, m)]) == liv_epoch(kv[m as usize])
+                    && liv_expiration(cachet.c[cidx(n, m)]) <= liv_expiration(kv[m as usize]))
         }
     };
 
@@ -392,14 +349,17 @@ invariant single_increment:
         forall e in 0..(EPOCH_MAX + 1) { increment_won[widx(m, e)] <= 1 }
     };
 
-// C1 (recon C1, liveness-level): once the epoch has moved past a cached record, that record can
-// never be renewed, only expire. The fencing instant is the successful FE-1 CPut
-// (liveness.go:1036-1048); the lease-side reader is environment (header scope note).
-transition stale_epochs_only_expire:
+// C1 (recon C1, liveness-level, restated as an invariant — header note): once the epoch has
+// moved past a cached record, that record shows no life beyond the fence instant t_end, which
+// is the epoch-e record's expiration as of the successful IncrementEpoch CPut
+// (liveness.go:1036-1048); FE-1 keeps the expiration (liveness.go:1027-1030), so kv's
+// expiration IS t_end. The lease-side reader is environment (header scope note).
+invariant stale_epochs_capped:
     forall n in 0..NODES {
         forall m in 0..NODES {
-            !(live.c_present[cidx(n, m)] && live.c_epoch[cidx(n, m)] < live.kv_epoch[m as usize])
-                || live.c_expiration[cidx(n, m)] <= old.live.c_expiration[cidx(n, m)]
+            !(liv_present(cachet.c[cidx(n, m)])
+                && liv_epoch(cachet.c[cidx(n, m)]) < liv_epoch(kv[m as usize]))
+                || liv_expiration(cachet.c[cidx(n, m)]) <= liv_expiration(kv[m as usize])
         }
     };
 
@@ -409,31 +369,33 @@ transition stale_epochs_only_expire:
 // (liveness.go:876, 869-875, 127-129).
 invariant zombie_heartbeat_fails:
     forall i in 0..NODES {
-        !(hb[i as usize].cas_ok && hb[i as usize].expected_stale && !hb[i as usize].did_increment)
-            || hb[i as usize].wrote_epoch == hb[i as usize].e_epoch
+        !(node[i as usize].cas_ok && node[i as usize].expected_stale && !node[i as usize].did_increment)
+            || node[i as usize].wrote_epoch == node[i as usize].e_epoch
     };
 
 // C5 (recon C5, contract claim): cache entries and the store snapshot are only ever replaced
-// wholesale — a cache entry that changed in this step now holds the exact kv record, and a
-// snapshot that changed is the consistent mask of one atomic cache read
-// (store_raft.go:786, 1068-1088; cache.go:145-176). The mutate_inplace variant breaks it.
+// wholesale (store_raft.go:786, 1068-1088; cache.go:145-176).
+//   - Cache arm: every chain version of a row has a distinct vtag (header note), so a
+//     wholesale replacement either installs a different version (different vtag) or changes
+//     nothing; a changed entry that kept its vtag but moved its (epoch, expiration) is a
+//     field-by-field mutation — the entry claims a version whose fields it does not have.
+//     Sound one way: detected => definitely torn, given the old entry was whole.
+//   - Snapshot arm: a changed islive_map is the consistent mask of one atomic cache read.
+// The mutate_inplace variant breaks the cache arm.
 transition cache_snapshot_no_inplace_mutation:
     (forall n in 0..NODES {
         forall m in 0..NODES {
-            !(old.live.c_present[cidx(n, m)] != live.c_present[cidx(n, m)]
-                || old.live.c_epoch[cidx(n, m)] != live.c_epoch[cidx(n, m)]
-                || old.live.c_expiration[cidx(n, m)] != live.c_expiration[cidx(n, m)]
-                || old.live.c_vtag[cidx(n, m)] != live.c_vtag[cidx(n, m)])
-                || (live.c_epoch[cidx(n, m)] == live.kv_epoch[m as usize]
-                    && live.c_expiration[cidx(n, m)] == live.kv_expiration[m as usize]
-                    && live.c_vtag[cidx(n, m)] == live.kv_vtag[m as usize])
+            !(old.cachet.c[cidx(n, m)] != cachet.c[cidx(n, m)])
+                || liv_vtag(cachet.c[cidx(n, m)]) != liv_vtag(old.cachet.c[cidx(n, m)])
+                || (liv_epoch(cachet.c[cidx(n, m)]) == liv_epoch(old.cachet.c[cidx(n, m)])
+                    && liv_expiration(cachet.c[cidx(n, m)]) == liv_expiration(old.cachet.c[cidx(n, m)]))
         }
     })
         && (!(old.islive_map != islive_map)
             || islive_map == live_mask0(
-                live.c_present[cidx(0, 0)], live.c_expiration[cidx(0, 0)],
-                live.c_present[cidx(0, 1)], live.c_expiration[cidx(0, 1)],
-                live.c_present[cidx(0, 2)], live.c_expiration[cidx(0, 2)],
+                liv_present(cachet.c[cidx(0, 0)]), liv_expiration(cachet.c[cidx(0, 0)]),
+                liv_present(cachet.c[cidx(0, 1)]), liv_expiration(cachet.c[cidx(0, 1)]),
+                liv_present(cachet.c[cidx(0, 2)]), liv_expiration(cachet.c[cidx(0, 2)]),
                 now));
 
 // ---- expectations ------------------------------------------------------------------------------

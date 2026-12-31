@@ -22,6 +22,31 @@ fixed in the engine. Protocol: prototype in a private build tree
   `danger toolchain install` to build Rattle from the in-repo `rattle/` fork
   on aarch64 hosts (or ship the artifact), so syntax-turns work on this box.
   Interim: models go through `danger check`/`danger prove` directly.
+- F2 (2026-12-31, cockroach_hlc): a free-running environment daemon (a physical-
+  clock ticker looping `load`/`store` or `fetch` until a horizon) multiplies the
+  explored space superlinearly: >20M states at the tiniest params (2 nodes,
+  horizon 3, 1 round) where the same behavior set folded into the readers checks
+  in 244k. Every daemon block interleaves at every point of every other proc,
+  and each tick position yields distinct states (the clock value leaks into
+  locals). Neither one-step `fetch` ticks nor jump-oracle `choose` ticks help —
+  the state set is the same. Model-side fix: fold the environment advance into
+  the atomic reads of its consumers (`let nxt = choose(cur..HORIZON+1)` before
+  the read) when, as with hlc's per-node physical clock, only one node's procs
+  ever read the word. Engine hand-off candidate: a reduction for daemon loops
+  whose stores commute with other procs' blocks (the dpor-mover pass reported
+  0 both-movers on this shape).
+- F3 (2026-12-31, cockroach_hlc): design-time state estimates can be off by
+  >1000x: docs/design/hlc.md projected ~16k states for WALL_MAX=7/LOGICAL_MAX=7/
+  ROUNDS=2; measured >20M (2 procs' interleavings x both nodes' phys
+  trajectories is superlinear; the one-shot RefreshHLCUpperBound choose arm
+  alone was an 85x multiplier, and ROUNDS 1->2 was >100x). Rule: measure the
+  exhaust tier empirically before freezing params; freeze only after the first
+  smoke run. Related model-soundness trap: when a tuple is packed into one word
+  (pack(w,l) = w*(L+1)+l), a field that can exceed its radix (hlc's logical
+  counter runs past LOGICAL_MAX via adopted remote values + own increments)
+  silently collides packed words — order comparisons stay true and claims go
+  vacuous, a silent PASS. Size the pack radix for the worst reachable field
+  value (LPACK = LOGICAL_MAX + ROUNDS + 2), not the nominal cap.
 
 ## P-series — process findings
 

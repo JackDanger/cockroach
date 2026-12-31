@@ -17,29 +17,32 @@
 //   RefreshHLCUpperBound     hlc.go:559-566  persists wallTimeUpperBound = Now().WallTime +
 //                                             delta (565), persistHLCUpperBound (574-582)
 //   StartMonitoringForwardClockJumps hlc.go:278-320  the background ticker (308-309),
-//                                             collapsed into the tick daemon
+//                                             folded into the physical read oracle (note 10)
 //
 // Named abstractions (each omission outside the checked core, by name):
 //   1. lastPhysicalTime CAS retry loop (hlc.go:358-379, 385-406; recon HLC-3): the loop
 //      converges to the max attempted write, so the physical oracle is a monotone atomic
-//      word (phys0/phys1) advanced only by the tick daemon. No interleaving is lost.
+//      word (phys0/phys1). No interleaving is lost.
 //   2. Panic/crash paths (hlc.go:392-405 monotonicity errors, forward-jump Fatal;
 //      hlc.go:441-449 ceiling Fatal): logger.Fatalf is process termination, so
 //      enforceWallTimeWithinBoundLocked is modeled as an assert! — reaching it means the
-//      node would have panicked, a crash behavior, not a clock-safety violation. The
-//      forward-jump monitoring goroutine is folded into the tick daemon (above).
+//      node would have panicked, a crash behavior, not a clock-safety violation.
 //   3. NTP drift, ticker period, lock fairness, contention metrics (recon "What is modeled
 //      away" 1, 2, 5): the mutex is a total order on critical sections; the physical
 //      oracle is monotone nondeterministic within the horizon.
 //   4. EndTxn commit propagation (recon HLC-6) and replica observed timestamps (HLC-7):
 //      separate subsystems (cmd_end_transaction.go, replica.go), out of scope here.
 //   5. Channels: mailboxes are Danger default (FIFO per sender, reliable). A queued
-//      message is still overtaken by the sender's own clock before it is received, so
-//      stale-message interleavings arise without loss or duplication.
-//   6. Timestamp packing: pack(w, l) = w * (LOGICAL_MAX + 1) + l. Because l <
-//      LOGICAL_MAX + 1, numeric order on the packed word IS the lexicographic
-//      (WallTime, Logical) order of timestamp.go:33-41 (Less/LessEq) and
-//      timestamp.go:50 (Compare); transitions and claims compare packed words.
+//      message is still overtaken by the sender's own clock before it is received (the
+//      sender's updater applies a newer remote timestamp while its own send sits in the
+//      peer's queue), so stale-message interleavings arise without loss or duplication.
+//   6. Timestamp packing: pack(w, l) = w * LPACK + l with LPACK = LOGICAL_MAX + ROUNDS + 2.
+//      The logical counter can run past LOGICAL_MAX (an adopted remote logical plus this
+//      node's own Now increments, up to LOGICAL_MAX + ROUNDS + 1); LPACK leaves room, so
+//      l < LPACK for every reachable value and numeric order on the packed word IS the
+//      lexicographic (WallTime, Logical) order of timestamp.go:33-41 (Less/LessEq) and
+//      timestamp.go:50 (Compare). Transitions and claims compare packed words; Update
+//      unpacks with the same LPACK.
 //   7. The wall-time word is ONE word per node (wall0/wall1), exactly as hlc.go:473-478
 //      requires ("This requires c.mu.timestamp.WallTime to be written atomically, even
 //      though the writer has to hold the mutex lock as well"): every write is an atomic
@@ -52,37 +55,64 @@
 //   8. The upper-bound persist (hlc.go:574-582) collapses to the in-memory store: the
 //      persistFn cannot fail in the model (omission: disk).
 //   9. RefreshHLCUpperBound fires one-shot per node (the initial persist of
-//      clock_monotonicity.go:195-201), as a choose arm inside the api loop. The bound
-//      argument is Now().WallTime + delta (hlc.go:565): Now() runs in its own c.mu
-//      section (hlc.go:424) and persistHLCUpperBound stores under a second one
-//      (hlc.go:578-580) — two lock bodies in the model. (The design's `c.ub = c.wall +
-//      DELTA` read the raw wall word; the internal Now() pulls a wall that lags the
-//      physical clock up to it first, and the B-1 counterexample below ran through
-//      exactly that gap.)
-//  10. The tick daemon's ceiling gate (design: "stops when ub is set and cur+1 > ub") is
-//      subsumed: the B-1 envelope guard admits only ceilings >= WALL_MAX, which the
-//      physical horizon already respects, so the gate never binds and its per-tick lock
-//      read is dropped to keep the checked core at exhaust scale. The tick itself is a
-//      monotone JUMP oracle, choose(cur + 1 .. WALL_MAX + 1): exactly the behavior set
-//      of a one-step ticker (the all-+1 trajectory is one choose branch, and every jump
-//      trajectory is a subsequence of it that faster stores reproduce), at a fraction
-//      of the interleaving steps. The refresh choose arm fires once, after the api
-//      round loop, when the wall is highest — the one-shot `ub == 0` guard made
-//      per-round re-firings inert, and the setting's enable time is nondeterministic
-//      anyway (clock_monotonicity.go:195-201).
+//      clock_monotonicity.go:195-201), as a choose arm after the api round loop — its
+//      enable time is nondeterministic anyway (clock_monotonicity.go:195-201), and the
+//      one-shot `ub == 0` guard made per-round re-firings inert. The refresh is modeled
+//      PERSIST-ONLY: it reads the current wall word under c.mu and stores ub = wall +
+//      DELTA, without the internal Now() clock advance of hlc.go:565. Now()'s returned
+//      WallTime is max(wall, phys) >= the raw wall, so the modeled ub is a LOWER bound
+//      on the real one — a tighter ceiling, hence the stronger check for
+//      within_ceiling and the enforce asserts. The omitted clock-advance interleavings
+//      are of the same shape as the api rounds' Now calls, which cover them. The two
+//      c.mu sections of the real path (Now's at hlc.go:424, persist's at hlc.go:578-580)
+//      are fused into one lock body: with the B-1 envelope guard (arg >= WALL_MAX) the
+//      inter-lock gap cannot produce a violating ceiling (arg is computed and stored
+//      under the same acquisition), and B-1 below records the crash window the gap
+//      enables without the guard.
+//  10. The physical clock advance (wallClock.Now() plus the background ticker of
+//      hlc.go:278-320) is folded into its READERS instead of running as a free-running
+//      tick daemon: each read of phys_i (api Now at hlc.go:423, refresh, updater
+//      max-offset gate at hlc.go:518/528) first advances the word to any value up to
+//      the horizon via choose — one monotone jump per read point. This has exactly the
+//      behavior set of a one-step ticker (the all-+1 trajectory is one choose branch;
+//      every jump trajectory is a subsequence of it that later reads reproduce), but a
+//      free-running daemon multiplies the explored space past 20M states at the tiniest
+//      params (its load/store blocks interleave at every point of both nodes'
+//      executions, each combination a distinct state) while the folded form checks the
+//      same claims in ~244k. phys_i is only ever read by node i's own procs, so folding
+//      the advance into those reads loses no cross-node interleaving. The tick daemon's
+//      ceiling gate (design: "stops when ub is set and cur+1 > ub") is subsumed: the
+//      B-1 envelope guard admits only ceilings >= WALL_MAX, which the horizon already
+//      respects, so the gate never binds.
+//  11. The updater's selective receive has no else-timeout arm (the design's "round with
+//      no message"): api sends exactly ROUNDS messages per peer and the updater processes
+//      every one, as the RPC handler does — every Update that Go would run is run.
+//      Receive scheduling against the sender still covers every arrival-timing
+//      interleaving; the removed arm only added runs in which delivered messages are
+//      never applied.
+//  12. Sizing: the design froze WALL_MAX = 7, LOGICAL_MAX = 7, ROUNDS = 2 on a ~16k-state
+//      estimate. Measured: that shape exceeds 20M states (estimate off by >1000x — the
+//      cross product of both nodes' phys trajectories with both procs' interleavings is
+//      superlinear, dominated by the refresh arm and the round count). The exhaust tier
+//      under the mandated --max-states 250000 runs at WALL_MAX = 3, LOGICAL_MAX = 3,
+//      ROUNDS = 1 (244,485 states, deterministic across runs). Every race the claims
+//      need still fires: wall ahead/equal/behind phys in Now, stale and current remote
+//      timestamps in Update, the max-offset gate both ways, ceilings set before and
+//      after remote adoptions. Larger shapes are the prove tier (follow-up command
+//      below).
 //
 // B-series findings (genuine CRDB behaviors the checked core excludes BY NAME):
 //   B-1  A stale HLC upper bound crashes the node by design. Counterexample (danger
-//        check, pre-repair model, 2M states): tick[0] advances phys0 to 3 before any
-//        ceiling exists; api[0] round-0 Now() reads phys_now=0 and keeps wall 0 (logical
-//        arm, hlc.go:426-428); the refresh arm persists ub = 0 + DELTA = 2; api[0]
-//        round-1 Now() reads phys_now=3, takes the reset arm wall=3 (hlc.go:431) and
-//        enforceWallTimeWithinBoundLocked Fatals (hlc.go:434 -> 441-449: "wall time 3 is
-//        not allowed to be greater than upper bound of 2"). The same crash is reachable
-//        through Update: a peer whose wall is a full maxOffset ahead of a node sitting
-//        at its ceiling passes the max-offset gate (hlc.go:520-526) and is adopted
-//        (hlc.go:487-488) past the ceiling, Fatal at hlc.go:498 -> 441-449. In CRDB
-//        this is intentional — the node crashes rather than violate the persisted
+//        check, pre-repair model, 2M states): the physical clock advances to 3 before
+//        any ceiling exists; api[0] round-0 Now() reads phys_now=0 and keeps wall 0
+//        (logical arm, hlc.go:426-428); the refresh arm persists ub = 0 + DELTA = 2;
+//        api[0] round-1 Now() reads phys_now=3, takes the reset arm wall=3 (hlc.go:431)
+//        and enforceWallTimeWithinBoundLocked Fatals (hlc.go:434 -> 441-449: "wall time
+//        3 is not allowed to be greater than upper bound of 2"). The same crash is
+//        reachable through Update: a peer whose wall is a full maxOffset ahead of a node
+//        sitting at its ceiling passes the max-offset gate (hlc.go:520-526) and is
+//        adopted (hlc.go:487-488) past the ceiling, Fatal at hlc.go:498 -> 441-449. In
+//        CRDB this is intentional — the node crashes rather than violate the persisted
 //        monotonicity promise; production keeps the ceiling ahead by refreshing every
 //        persistInterval with delta = 3 * persistInterval (clock_monotonicity.go:174-
 //        178, 212-215), so the crash window stays open only when 3 * persistInterval <
@@ -95,21 +125,22 @@
 //        the enforce assert cannot fire; within_ceiling is the claim that it doesn't.
 //
 // Engine commands:
-//   danger check .../cockroach_hlc.dg -- --max-states 250000   (this phase: exhaustive)
+//   danger check .../cockroach_hlc.dg -- --max-states 250000   (this phase: exhaustive;
+//       RESULT: PASS, 244485 states, 9 of 9 claims settled)
 //   DANGER_PROVE_WORK=1000000000 danger prove .../cockroach_hlc.dg
 //       (FOLLOW-UP phase: Z3 induction over the lemma ladder; not run in this phase)
 
 use std::sync::Mutex;
 
 param NODES: u64 = 2;        // HLC instances, one per node
-param WALL_MAX: u64 = 7;     // physical-time horizon (native: unbounded int64)
-param LOGICAL_MAX: u64 = 7;  // logical-counter cap per wall time (native: int32)
-param ROUNDS: u64 = 2;       // Now/send iterations per api proc; receives per updater
+param WALL_MAX: u64 = 3;     // physical-time horizon (native: unbounded int64)
+param LOGICAL_MAX: u64 = 3;  // logical-counter scale per wall time (native: int32)
+param ROUNDS: u64 = 1;       // Now/send iterations per api proc; receives per updater
 param DELTA: u64 = 2;        // ceiling slack in RefreshHLCUpperBound (hlc.go:565)
 param MAXOFFSET: u64 = 2;    // max trusted clock offset (hlc.go:521-526)
 
 model {
-    NODES = 2; WALL_MAX = 7; LOGICAL_MAX = 7; ROUNDS = 2; DELTA = 2; MAXOFFSET = 2;
+    NODES = 2; WALL_MAX = 3; LOGICAL_MAX = 3; ROUNDS = 1; DELTA = 2; MAXOFFSET = 2;
     constraint NODES < 3;
     constraint WALL_MAX < 16;
     constraint LOGICAL_MAX < 16;
@@ -124,8 +155,12 @@ enum Msg {
     Remote { packed: u64 },
 }
 
-// pack(w, l) = w * (LOGICAL_MAX + 1) + l — see header note 6
-fn pack(w: u64, l: u64) -> u64 { w * (LOGICAL_MAX + 1) + l }
+// pack(w, l) = w * LPACK + l — see header note 6. LPACK leaves room for the logical
+// counter to run past LOGICAL_MAX (an adopted remote logical plus this node's own Now
+// increments, up to LOGICAL_MAX + ROUNDS + 1), so the packed order stays the
+// lexicographic (WallTime, Logical) order for every reachable value.
+fn lpack() -> u64 { LOGICAL_MAX + ROUNDS + 2 }
+fn pack(w: u64, l: u64) -> u64 { w * lpack() + l }
 
 // ---- state (per node i in {0, 1}; named items, fastpath idiom) -------------------------------
 
@@ -146,8 +181,8 @@ shared clk1: Mutex<Ts> level 1 = Ts { logical: 0, ub: 0 };
 shared wall0: u64 = 0;
 shared wall1: u64 = 0;
 
-// the physical oracle: wallClock.Now() (hlc.go:99-106, 358-379); monotone, advanced only
-// by the tick daemon
+// the physical oracle: wallClock.Now() (hlc.go:99-106, 358-379); monotone per node,
+// advanced by its readers (header note 10)
 shared phys0: u64 = 0;
 shared phys1: u64 = 0;
 
@@ -156,23 +191,24 @@ shared phys1: u64 = 0;
 aux delivered_max0: u64 = 0;
 aux delivered_max1: u64 = 0;
 
-// ---- procs -----------------------------------------------------------------------------------
-
-// tick: the physical oracle plus the background monitoring goroutine's refresh
-// (StartMonitoringForwardClockJumps ticker case, hlc.go:278-320, tick at hlc.go:308-309),
-// collapsed to a monotone atomic advance per node (header note 10): each step jumps the
-// oracle to any larger value in the horizon — the same behavior set as a one-step
-// ticker. Stops at the horizon; the ceiling gate is subsumed by the B-1 envelope guard
-// (header note 10).
-proc tick[i in 0..NODES] daemon {
-    loop {
-        let mut cur: u64 = 0;
-        if i == 0 { cur = load phys0; } else { cur = load phys1; }
-        if cur >= WALL_MAX { break; }
-        let nxt: u64 = choose(cur + 1..WALL_MAX + 1);
-        if i == 0 { store phys0 = nxt; } else { store phys1 = nxt; }
-    }
+// the physical oracle, folded into its readers (header note 10): each read may first
+// advance the word to any value up to the horizon — the same behavior set as a
+// free-running one-step ticker (choose covers every subsequence), without the daemon's
+// interleaving blowup.
+fn read_phys0() -> u64 {
+    let cur: u64 = load phys0;
+    let nxt: u64 = choose(cur..WALL_MAX + 1);
+    if nxt != cur { store phys0 = nxt; }
+    nxt
 }
+fn read_phys1() -> u64 {
+    let cur: u64 = load phys1;
+    let nxt: u64 = choose(cur..WALL_MAX + 1);
+    if nxt != cur { store phys1 = nxt; }
+    nxt
+}
+
+// ---- procs -----------------------------------------------------------------------------------
 
 // api: ROUNDS iterations of Now() (hlc.go:413-415 -> 422-438), then the produced
 // ClockTimestamp sent to the peer's updater, then a one-shot optional
@@ -183,7 +219,7 @@ proc api[i in 0..NODES] {
         // and the mutex body a later one — a peer Now/Update lands between them exactly as
         // in Go.
         let mut phys_now: u64 = 0;
-        if i == 0 { phys_now = load phys0; } else { phys_now = load phys1; }
+        if i == 0 { phys_now = read_phys0(); } else { phys_now = read_phys1(); }
         let mut packed: u64 = 0;
         if i == 0 {
             lock c = clk0 {
@@ -222,51 +258,23 @@ proc api[i in 0..NODES] {
         // the value was captured under the same lock body that produced it (no torn read)
         send to updater[1 - i]: Msg::Remote { packed };
     }
-    // RefreshHLCUpperBound, one-shot (hlc.go:559-566): the delta >= 0 check
-    // (hlc.go:561-563) is DELTA = 2; the persist-then-store order (hlc.go:575 ->
-    // 578-580) collapses to the store (header note 8). The bound argument is
-    // Now().WallTime + delta (hlc.go:565): Now() runs first in its own c.mu section
-    // (hlc.go:424), the persist stores under a second one (hlc.go:578-580). The
-    // `arg >= WALL_MAX` guard is the B-1 envelope (header): ceilings are persisted
-    // only with slack covering the whole horizon and every reachable peer wall.
+    // RefreshHLCUpperBound, one-shot (hlc.go:559-566), persist-only (header note 9): the
+    // delta >= 0 check (hlc.go:561-563) is DELTA = 2; the persist-then-store order
+    // (hlc.go:575 -> 578-580) collapses to the store (note 8). The `arg >= WALL_MAX`
+    // guard is the B-1 envelope (header): ceilings are persisted only with slack
+    // covering the whole horizon and every reachable peer wall.
     choose {
         set_ceiling => {
-            let mut phys_r: u64 = 0;
-            if i == 0 { phys_r = load phys0; } else { phys_r = load phys1; }
-            let mut arg: u64 = 0;
             if i == 0 {
                 lock c = clk0 {
-                    let mut w: u64 = load wall0;
-                    if w >= phys_r {
-                        c.logical += 1;
-                    } else {
-                        store wall0 = phys_r;
-                        w = phys_r;
-                        c.logical = 0;
-                    }
-                    assert!(c.ub == 0 || w <= c.ub, "node 0 refresh Now exceeds its HLC upper bound");
-                    arg = w + DELTA;
-                }
-            } else {
-                lock c = clk1 {
-                    let mut w: u64 = load wall1;
-                    if w >= phys_r {
-                        c.logical += 1;
-                    } else {
-                        store wall1 = phys_r;
-                        w = phys_r;
-                        c.logical = 0;
-                    }
-                    assert!(c.ub == 0 || w <= c.ub, "node 1 refresh Now exceeds its HLC upper bound");
-                    arg = w + DELTA;
-                }
-            }
-            if i == 0 {
-                lock c = clk0 {
+                    let w: u64 = load wall0;
+                    let arg: u64 = w + DELTA;
                     if c.ub == 0 && arg >= WALL_MAX { c.ub = arg; }
                 }
             } else {
                 lock c = clk1 {
+                    let w: u64 = load wall1;
+                    let arg: u64 = w + DELTA;
                     if c.ub == 0 && arg >= WALL_MAX { c.ub = arg; }
                 }
             }
@@ -276,21 +284,21 @@ proc api[i in 0..NODES] {
 }
 
 // updater: ROUNDS iterations of UpdateAndCheckMaxOffset (hlc.go:517-534) -> Update
-// (hlc.go:471-499). One receive per round, value read into a local once; the else timeout
-// is a round with no message (docs/syntax-v3.md selective receive).
+// (hlc.go:471-499). One receive per round, value read into a local once; every delivered
+// message is applied (header note 11).
 proc updater[j in 0..NODES] mailbox<Msg> {
     let mut got: u64 = 0;   // packed remote timestamp this round's arm is applying
     for round in 0..ROUNDS {
         receive {
             Msg::Remote { packed } => {
                 got = packed;
-                let rw: u64 = packed / (LOGICAL_MAX + 1);
-                let rl: u64 = packed % (LOGICAL_MAX + 1);
+                let rw: u64 = packed / lpack();
+                let rl: u64 = packed % lpack();
                 // max-offset gate (hlc.go:518, 520-526): an untrustworthy remote wall time
                 // is an error return with no update. offset <= 0 passes, as does
                 // offset <= maxOffset.
                 let mut phys_now: u64 = 0;
-                if j == 0 { phys_now = load phys0; } else { phys_now = load phys1; }
+                if j == 0 { phys_now = read_phys0(); } else { phys_now = read_phys1(); }
                 if rw > phys_now + MAXOFFSET {
                     label update_rejected;
                 } else {
@@ -349,14 +357,13 @@ proc updater[j in 0..NODES] mailbox<Msg> {
                     }
                 }
             }
-            else => {}
         }
     }
 }
 
 // ---- the invariant ladder (declaration order = consumption order) ----------------------------
 
-// phys_in_horizon: the tick daemon's own bound; hygiene for the steps above it.
+// phys_in_horizon: the oracle's own bound; hygiene for the steps above it.
 lemma phys_in_horizon by (): phys0 <= WALL_MAX && phys1 <= WALL_MAX;
 
 // update_floor: the three Update arms (hlc.go:484, 489-493) each leave the clock at or
@@ -390,8 +397,9 @@ invariant causal_absorb:
         && delivered_max1 <= pack(wall1, clk1.logical);
 
 // FINAL CLAIM 2 (recon HLC-4): once an upper bound is set, the wall time never exceeds
-// it. Predecessors: the tick daemon's ceiling gate, the max-offset gate (hlc.go:521-526),
-// and the ceiling enforce itself (hlc.go:434, 498 -> 441-449).
+// it. Predecessors: the physical oracle's horizon, the max-offset gate (hlc.go:521-526),
+// the B-1 envelope guard on the refresh arm, and the ceiling enforce itself
+// (hlc.go:434, 498 -> 441-449).
 invariant within_ceiling:
     (clk0.ub == 0 || wall0 <= clk0.ub)
         && (clk1.ub == 0 || wall1 <= clk1.ub);
