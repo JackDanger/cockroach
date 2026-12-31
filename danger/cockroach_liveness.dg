@@ -126,6 +126,10 @@ model {
     NODES = 2; EPOCH_MAX = 1; TICKS = 2; T_CAP = 2; ROUNDS = 2;
     constraint now <= T_CAP;
     constraint forall m in 0..NODES { liv_epoch(kv[m as usize]) <= EPOCH_MAX };
+    // prover unroll bounds (formal-induction.md: a loop's bound is a literal or a
+    // param a constraint keeps below one; closedts idiom)
+    constraint NODES < 4; constraint EPOCH_MAX < 3; constraint TICKS < 4;
+    constraint T_CAP < 5; constraint ROUNDS < 4;
 }
 
 model full {
@@ -192,7 +196,6 @@ aux snap_t: u64 = 0;
 proc node[i in 0..NODES] {
     let ui: usize = i as usize;
     let own: usize = cidx(i as u64, i as u64);
-    let mut round: u64 = 0;
     let mut tick: u64 = 0;
     let mut first: bool = true;              // incrementEpoch, consumed by the first heartbeat
     let mut e_word: u64 = 0;                 // the expected record (liveness.go:312-321)
@@ -201,12 +204,17 @@ proc node[i in 0..NODES] {
     let mut did_increment: bool = false;     // this attempt was the first-tick increment
     let mut cas_ok: bool = false;            // this attempt's CPut matched
     let mut wrote_epoch: u64 = 0;            // the epoch this attempt wrote (on success)
-    loop {
-        round += 1;
-        if round > ROUNDS { break; }
+    // for-range, not loop+break: the prover unrolls only a loop whose bound it can
+    // see (formal-induction.md; closedts idiom) — same ROUNDS iterations for the explorer
+    for _round in 0..ROUNDS {
         choose {
             beat => {
                 // Start's heartbeat loop (liveness.go:633-711) -> heartbeatInternal (772-895)
+                // HB-0's cache read is hoisted out of the tick gate: every loop path must
+                // keep an interleaving point or the prover declines the loop
+                // (formal-induction.md; the read is a no-op once TICKS is spent)
+                let mut cw: u64 = 0;
+                lock c = cachet { cw = c.c[own]; }
                 if tick < TICKS {
                     tick += 1;
                     cas_ok = false;
@@ -215,8 +223,6 @@ proc node[i in 0..NODES] {
                     // deterministic gate, so the race where two writers both proceed stays
                     // reachable. An absent entry falls back to the join record this node wrote
                     // at bootstrap (server/node.go:2867-2871).
-                    let mut cw: u64 = 0;
-                    lock c = cachet { cw = c.c[own]; }
                     if liv_present(cw) { e_word = cw; } else { e_word = liv_pack(true, 0, 0, 0); }
                     e_epoch = liv_epoch(e_word);
                     // HB-2's fresh afterQueueTS read (liveness.go:841-842). The HB-0 skip gate
@@ -321,8 +327,10 @@ proc node[i in 0..NODES] {
                 let m: u64 = if i as u64 + 1 < NODES { i as u64 + 1 } else { 0 };
                 let um: usize = m as usize;
                 let cx: usize = cidx(i as u64, m);
+                // the kv read is hoisted out of the m != i gate so every loop path keeps an
+                // interleaving point (m == i only at NODES == 1; the read is then a no-op)
+                let kw: u64 = load kv[um];
                 if m != i as u64 {
-                    let kw: u64 = load kv[um];
                     if mutate_inplace {
                         // the variant, as in FE-2
                         lock c = cachet {
@@ -343,9 +351,10 @@ proc node[i in 0..NODES] {
                 // GetIsLiveMap + the wholesale atomic Store (store_raft.go:1068-1088, tick loop
                 // 995-999), on store 0. IsLive = now < Expiration, no max-offset adjustment
                 // (livenesspb/liveness.go:35-52). The copy runs under Cache.mu in the C, so the
-                // reads and the store share one region here.
-                if i == 0 {
-                    lock c = cachet {
+                // reads and the store share one region here. The lock is taken unconditionally
+                // so every loop path keeps an interleaving point; for i != 0 the region is empty.
+                lock c = cachet {
+                    if i == 0 {
                         let t: u64 = load now;
                         let mut mask: u64 = 0;
                         for k in 0..NODES {
