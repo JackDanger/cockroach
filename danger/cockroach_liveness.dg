@@ -380,7 +380,12 @@ proc clock daemon {
     loop {
         let t: u64 = load now;
         if t >= T_CAP { break; }
-        store now = choose(t + 1..T_CAP + 1);
+        // fetch-add of a choose with a LITERAL lower bound: the same (t, T_CAP] jump set as
+        // store now = choose(t + 1 .. T_CAP + 1), but the prover loses a data-dependent choose
+        // bound across the step and then cannot see that now is monotone (it can see += d,
+        // d >= 1). Measured: t1 <= now failed induction across the store form.
+        let d: u64 = choose(1..(T_CAP + 1 - t));
+        fetch now += d;
     }
 }
 
