@@ -1,0 +1,586 @@
+// CockroachDB intent resolution & transaction coordination — the push -> resolve ->
+// GC-record pipeline (intentresolver/doc.go:57-64) — modeled in Danger and checked
+// exhaustively at the smoke tier.
+// Target pin 11147ab57483aac4bd8bf18193ff0492f409db6 (`crdb/` checkout).
+// Recon: docs/recon/intents.md (INT-C1..C6, INT-L1/L2); design: docs/design/intents.md
+// (invariant ladder L0 + INT-C1..C6, sizing §8). Idiom base: examples/postgres_fastpath.dg
+// (header cites, variants + expect, transition claims) and cockroach_locktable.dg (one
+// Mutex holding all per-key/per-txn state: every modeled command eval is ONE atomic
+// section — the interleaving the bug surface lives in is BETWEEN evals, design "Scope").
+//
+// This port covers:
+//
+//   mvccResolveWriteIntent   mvcc.go:5291     MatchTxnID: resolution must name the intent's
+//                                             owner txn (else error :5500-5501)
+//            "               mvcc.go:5537-5541 commit gate: status==COMMITTED && epoch match
+//                                             && intent_ts <= commit_ts
+//            "               mvcc.go:5547-5560 newer-epoch / older-ts intent under a final
+//                                             status: treated as uncommitted -> abort removal
+//            "               mvcc.go:5566-5568,5626-5640 PENDING resolution rewrites the intent
+//                                             ts FORWARD only; regression is a fatal assertion
+//                                             (:5644-5650) — INT-C1 is the no-exception form
+//   PushTxn eval             cmd_push_txn.go:143-150 record fetch; :166-192 missing record ->
+//                                             SynthesizeTxnFromMeta, ABORTED + AmbiguousAbort
+//                                             with NO record write when the tsCache tombstone
+//                                             is live; :196-199 finalized record -> observe only;
+//                                             :222-231 expiry->PUSH_ABORT override, PUSH_TOUCH
+//                                             never wins; :305-338 PUSH_ABORT persists ABORTED
+//                                             only because the record existed ("only the
+//                                             transaction's own coordinator can create its
+//                                             transaction record", :325-334)
+//   tsCache markers          replica_tscache.go:246-261 tombstone marker at MinTimestamp;
+//                                             :262-287 push marker at WriteTimestamp
+//   AbortSpan                transaction.go:54-67 WriteAbortSpanOnResolve(status, poison,
+//                                             removedIntents); pusher-side Poison:true
+//                                             (intent_resolver.go:661); GC-side poison:false
+//                                             (intent_resolver.go:835-841)
+//   single-flight            intent_resolver.go:456-476 inFlightPushes refcount around
+//                                             MaybePushTransactions; :717-738
+//                                             lockInFlightTxnCleanup CAS-shaped set
+//   EndTxn                   cmd_end_transaction.go:340-397 status machine; commit write
+//                                             :446-476; abort write :516-524; local locks
+//                                             resolved in-batch :528-543 (folded into the
+//                                             resolver, named below); post-Raft async cleanup
+//                                             replica_write.go:216-237 -> intent_resolver.go:695
+//   record GC                intent_resolver.go:900-958 GC record with timeout after async
+//                                             resolution; external actors forbidden to GC a
+//                                             coordinator's record (:678-686) — modeled by
+//                                             restricting the sweep to finalized txns
+//
+// Named omissions / abstractions (fidelity rule: nothing dropped without a name):
+//   - Raft proposal boundaries: each command eval is one atomic section (design "Scope").
+//   - Priorities / isolation levels: a push always wins when attempted (except PUSH_TOUCH);
+//     the expiry/priority collapse of cmd_push_txn.go:222-239.
+//   - STAGING records / parallel-commit recovery (cmd_push_txn.go:258-296,
+//     cmd_recover_txn.go:100-130): prove tier only (param STAGING, no smoke transitions).
+//   - IgnoredSeqNums / sequence-number rollbacks.
+//   - txnwait queue polling (queue.go:700-731) and rangefeed.
+//   - The lock-table wait: a writer whose key holds another txn's intent SKIPS the write
+//     here; the contending push it would have triggered is the pusher proc's job.
+//   - resolver + GC folded into ONE env proc (P7 idiom): every action is a single atomic
+//     section, so any interleaving of sections is an action sequence the env proc can
+//     choose; nothing reachable is lost. The single-flight cleanup lock keeps its
+//     contention: the writer's post-EndTxn async cleanup competes with env's GC cycle.
+//   - in_flight_push is held only by the one pusher proc at smoke scale, so the refcount
+//     never exceeds 1; the underflow half of INT-C6 is the live half (a decrement at zero
+//     is an OVERFLOW verdict).
+//   - Intent timestamps: a txn's writes all carry its current record ts (rec_ts), and a
+//     PUSH_TIMESTAMP collapse in the touch arm may push rec_ts forward, never back; intent
+//     push-forward targets rec_ts. So slot_ts <= rec_ts holds at every state and the
+//     mvcc.go:5547-5560 mismatch arm is reachable only with EPOCHS=2 (full tier).
+//   - MVCC GC of committed VALUES is not modeled: a committed slot stays until overwritten
+//     by a new intent (a normal MVCC write over a resolved value).
+//   - Async-task semaphore exhaustion: fault-injected as the async_loss variant instead
+//     (intent_resolver.go:779 skip-if-inFlight / dropped cleanup).
+//
+// What is checked, over every interleaving (ladder, declaration order = consumption order):
+//   L0  record_provenance   a non-NONE record was coordinator-created (W1); pushers only
+//                           rewrite (cmd_push_txn.go:305-338)
+//   C1  status_consistent_resolution (transition): every intent-slot step is one of
+//                           (a) commit with intent_ts <= commit_ts, (b) forward-only ts
+//                           rewrite, (c) abort removal, (d) a fresh write on a free or
+//                           committed slot (mvcc.go:5537-5543,5547-5568,5626-5650)
+//   C2  no_invented_status  a resolution happened only for a status a PushTxn response
+//                           delivered or the txn's own final record carries
+//                           (intent_resolver.go:367-384 updateIntentTxnStatus fatals on
+//                           unmapped intents; duplicates fatal :508-518)
+//   C3  no_lost_abort       a delivered ABORTED implies the record is ABORTED or the
+//                           tsCache tombstone is live; and while the tombstone is live no
+//                           transition creates the record (cmd_push_txn.go:166-192,305-338;
+//                           replica_tscache.go:237-287,598-659). The cross-lease form
+//                           (LEASE=true) is the full-tier experiment: expected to expose the
+//                           documented ABORT_REASON_NEW_LEASE_PREVENTS_TXN window
+//                           (replica_tscache.go:641-648) — recorded as a finding, not patched
+//   C4  no_cross_status     no intent resolved ABORTED of a txn whose final status is
+//                           COMMITTED, nor COMMITTED of one whose final status is ABORTED
+//                           (cmd_push_txn.go:258-271; transaction.go:118-127)
+//   C5  poison_conservation an AbortSpan entry implies an abort resolution happened, and a
+//                           pusher-side poisoning removed an intent
+//                           (transaction.go:54-67; intent_resolver.go:661,835-841)
+//   C6  single_flight       at most one cleanup holder per txn at a time
+//                           (intent_resolver.go:717-738); push-refcount underflow is an
+//                           OVERFLOW verdict (:456-476 delete-at-zero)
+//
+// Deferred to the prove tier (recon INT-L1/L2, design §5): eventual resolution of a
+// finalized txn's intents, and CleanupIntents chunk-loop progress
+// (intent_resolver.go:624-647). No liveness claims at smoke.
+//
+// Variants (bug injection; smoke verdicts are all pass — the violating forms need the
+// deferred claims, noted per variant):
+//   async_loss   GC-side cleanup lost before it starts (intent_resolver.go:779): the sweep
+//                is skipped. Violates INT-L1 (eventual resolution), prove tier.
+//   push_stale   a stale PushTxn response is dropped when the record is final or the
+//                tombstone is live (lock_table_waiter.go:865-892; cmd_push_txn.go:196-199).
+//                Cross-lease form violates INT-C3 with LEASE=true, full tier.
+//
+// Sizing (design §8; F3/P7 rule: measured, not projected): smoke KEYS=2 TXNS=2 TS_MAX=2
+// EPOCHS=1, 4 procs (writer x2, pusher, env), ~25 sections per run. model full grows
+// TS_MAX=3 EPOCHS=2 with STAGING/LEASE — the prove tier, follow-up noted in the report.
+//
+//   danger check danger/cockroach_intents.dg -- --max-states 250000   smoke exhaust
+//   danger prove danger/cockroach_intents.dg                          full tier (follow-up)
+
+use std::sync::Mutex;
+
+param KEYS: u64 = 2;      // intent slots; both tiers 2 (design §1)
+param TXNS: u64 = 2;      // transactions; both tiers 2
+param TS_MAX: u64 = 2;    // timestamps 0..=TS_MAX; full: 3
+param EPOCHS: u64 = 1;    // txn epoch domain 0..EPOCHS; full: 2
+param STAGING: bool = false;  // STAGING records + recovery: prove tier only (no smoke transitions)
+param LEASE: bool = false;    // lease-transfer transition: prove tier only (dormant proc)
+
+model { KEYS = 2; TXNS = 2; TS_MAX = 2; EPOCHS = 1; STAGING = false; LEASE = false;
+    constraint KEYS < 3;
+    constraint TXNS < 3;
+    constraint TS_MAX < 4;
+    constraint EPOCHS < 3; }
+model full { KEYS = 2; TXNS = 2; TS_MAX = 3; EPOCHS = 2; STAGING = true; LEASE = true; }
+
+variant async_loss;
+variant push_stale;
+
+const NONE: i64 = -1;
+const ENV_ROUNDS: u64 = 5;    // env actions: enough to resolve both keys and GC both txns
+const PUSH_ROUNDS: u64 = 3;   // pusher batches: touch/abort both txns across runs
+
+// record statuses (Rec.status), and the delivered-status bitmask bits
+const ST_NONE: u64 = 0;
+const ST_PENDING: u64 = 1;
+const ST_COMMITTED: u64 = 2;
+const ST_ABORTED: u64 = 3;
+// delivered bitmask bits (txnStatusCache / PushTxn responses observed)
+const BIT_PENDING: u64 = 1;
+const BIT_COMMITTED: u64 = 2;
+const BIT_ABORTED: u64 = 4;
+
+fn status_bit(s: u64) -> u64 {
+    if s == ST_PENDING { BIT_PENDING }
+    else if s == ST_COMMITTED { BIT_COMMITTED }
+    else if s == ST_ABORTED { BIT_ABORTED }
+    else { 0 }
+}
+
+// ---- state (one Mutex; every command eval is one atomic section — header) -------------------
+// Arrays are literal-sized 2: KEYS == TXNS == 2 in BOTH tiers (design §1); loops and
+// claims bound themselves by the params.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IT {
+    slot_owner: [i64; 2],      // per-key intent slot: NONE = free | owner txn (mvcc.go:5291)
+    slot_epoch: [u64; 2],      // intent epoch (0 at smoke; 0..EPOCHS full)
+    slot_ts: [u64; 2],         // intent ts; with slot_committed, the committed value's ts
+    slot_committed: [bool; 2], // slot holds a resolved committed value (not an intent)
+    rec_status: [u64; 2],      // per-txn record at txn.Key: ST_* (cmd_push_txn.go:127-131)
+    rec_ts: [u64; 2],          // record timestamp (write ts; commit ts once COMMITTED)
+    rec_epoch: [u64; 2],       // record epoch
+    tombstone: [bool; 2],      // tsCache tombstone marker at MinTimestamp (replica_tscache.go:246-261)
+    pushmark: [u64; 2],        // tsCache push marker at WriteTimestamp (replica_tscache.go:262-287)
+    abortspan: [bool; 2],      // AbortSpan entry per txn (transaction.go:79-115)
+    in_flight_push: [u64; 2],  // inFlightPushes refcount (intent_resolver.go:216-222,456-476)
+    in_flight_cleanup: [bool; 2], // inFlightTxnCleanups set (intent_resolver.go:224-227,717-738)
+    delivered: [u64; 2],       // bitmask of statuses PushTxn responses carried (txnStatusCache,
+                               // lock_table_waiter.go:865-892; resolve gate, :367-384)
+}
+
+shared it: Mutex<IT> level 1 = IT {
+    slot_owner: [NONE; 2],
+    slot_epoch: [0; 2],
+    slot_ts: [0; 2],
+    slot_committed: [false; 2],
+    rec_status: [ST_NONE; 2],
+    rec_ts: [0; 2],
+    rec_epoch: [0; 2],
+    tombstone: [false; 2],
+    pushmark: [0; 2],
+    abortspan: [false; 2],
+    in_flight_push: [0; 2],
+    in_flight_cleanup: [false; 2],
+    delivered: [0; 2],
+};
+
+// ---- model-only history (claims read these; no transition branches on them, S7) --------------
+
+aux resolved_commit: [bool; 2] = [false; 2];  // some intent of t resolved COMMITTED
+aux resolved_abort: [bool; 2] = [false; 2];   // some intent of t resolved ABORTED/removed
+aux poisoned_by_push: [bool; 2] = [false; 2]; // abortspan set by a pusher-side resolution
+aux final_status: [u64; 2] = [ST_NONE; 2];    // authoritative outcome once finalized
+aux rec_creator: [u64; 2] = [0; 2];           // 1 = coordinator-created (L0 witness)
+aux cleanup_holders: [u64; 2] = [0; 2];       // single-flight holder count (INT-C6)
+aux cleanup_skips: [u64; 2] = [0; 2];         // skipIfInFlight count (intent_resolver.go:426-429)
+
+// ---- writer: txn writer + its own coordinator (EndTxn path) -----------------------------------
+
+proc writer[t in 0..TXNS] {
+    // ---- W1 write intents (one section per key; skip if the key holds another txn's
+    // intent — the lock-wait fold, named in the header) ----
+    for k in 0..KEYS {
+        if choose(0..2) == 1 {
+            label write;
+            lock g = it {
+                let free_or_value: bool =
+                    g.slot_owner[k as usize] == NONE || g.slot_committed[k as usize];
+                if free_or_value
+                    && (g.rec_status[t] == ST_NONE || g.rec_status[t] == ST_PENDING)
+                {
+                    if g.rec_status[t] == ST_NONE {
+                        // CanCreateTxnRecord (replica_tscache.go:598-659): a live tombstone
+                        // forbids creating the record — this is the C3b guard
+                        if !g.tombstone[t] {
+                            let ts: u64 = choose(0..TS_MAX + 1);
+                            let ep: u64 = choose(0..EPOCHS);
+                            // only the coordinator creates the record (cmd_push_txn.go:325-334)
+                            g.rec_status[t] = ST_PENDING;
+                            g.rec_ts[t] = ts;
+                            g.rec_epoch[t] = ep;
+                            g.slot_owner[k as usize] = t as i64;
+                            g.slot_epoch[k as usize] = ep;
+                            g.slot_ts[k as usize] = ts;
+                            g.slot_committed[k as usize] = false;
+                            aux { rec_creator[t] = 1; }
+                        }
+                    } else {
+                        // subsequent writes carry the record's current ts (header note)
+                        g.slot_owner[k as usize] = t as i64;
+                        g.slot_epoch[k as usize] = g.rec_epoch[t];
+                        g.slot_ts[k as usize] = g.rec_ts[t];
+                        g.slot_committed[k as usize] = false;
+                    }
+                }
+            }
+        }
+    }
+    // ---- W2/W3 finalize: EndTxn status machine (cmd_end_transaction.go:340-397;
+    // commit write :446-476, abort write :516-524). Local in-batch lock resolution
+    // (:528-543) is folded into the env resolver, named in the header. ----
+    label finalize;
+    lock g = it {
+        if g.rec_status[t] == ST_PENDING {
+            if choose(0..2) == 1 {
+                let cts: u64 = choose(g.rec_ts[t]..TS_MAX + 1); // commit ts >= record ts
+                g.rec_status[t] = ST_COMMITTED;
+                g.rec_ts[t] = cts;
+                aux { final_status[t] = ST_COMMITTED; }
+            } else {
+                g.rec_status[t] = ST_ABORTED;
+                aux { final_status[t] = ST_ABORTED; }
+            }
+        }
+    }
+    // ---- post-EndTxn async cleanup (replica_write.go:216-237 -> intent_resolver.go:695):
+    // the single-flight cleanup lock, contended with env's GC cycle (INT-C6) ----
+    let mut got: bool = false;
+    lock g = it {
+        if !g.in_flight_cleanup[t] {
+            g.in_flight_cleanup[t] = true;
+            got = true;
+            aux { cleanup_holders[t] += 1; }
+        } else {
+            aux { cleanup_skips[t] += 1; }
+        }
+    }
+    label cleanup_hold;
+    lock g = it {
+        if got {
+            g.in_flight_cleanup[t] = false;
+            aux { cleanup_holders[t] -= 1; }
+        }
+    }
+}
+
+// ---- pusher: contending txn, PUSH_ABORT / PUSH_TOUCH on encountered intents -----------------
+
+proc pusher {
+    let mut round: u64 = 0;
+    loop {
+        round += 1;
+        if round > PUSH_ROUNDS { break; }
+        let t: u64 = choose(0..TXNS);
+        // refcount around the push batch (intent_resolver.go:456-476); the decrement is
+        // delete-at-zero — an underflow is an OVERFLOW verdict, the live half of INT-C6
+        lock g = it {
+            g.in_flight_push[t as usize] += 1;
+        }
+        label push;
+        lock g = it {
+            let abort: bool = choose(0..2) == 1;
+            let s: u64 = g.rec_status[t as usize];
+            if push_stale && (s >= ST_COMMITTED || g.tombstone[t as usize]) {
+                // VARIANT: stale response dropped (lock_table_waiter.go:865-892;
+                // cmd_push_txn.go:196-199 no-op for already-finalized txns)
+            } else if abort {
+                if s == ST_NONE {
+                    if g.tombstone[t as usize] {
+                        // SynthesizeTxnFromMeta: ABORTED + AmbiguousAbort, NO record write
+                        // (cmd_push_txn.go:166-192)
+                        g.delivered[t as usize] |= BIT_ABORTED;
+                    }
+                    // else: still active, the push fails (case 1 of :166-192)
+                } else if s >= ST_COMMITTED {
+                    // finalized: observe only (cmd_push_txn.go:196-199)
+                    g.delivered[t as usize] |= status_bit(s);
+                } else {
+                    // PENDING: the pusher wins (expiry/priority collapse, :222-239);
+                    // the record EXISTED, so ABORTED is persisted (:305-338), and the
+                    // tsCache gains the tombstone marker (replica_tscache.go:246-261)
+                    g.rec_status[t as usize] = ST_ABORTED;
+                    g.tombstone[t as usize] = true;
+                    g.delivered[t as usize] |= BIT_ABORTED;
+                    aux { final_status[t as usize] = ST_ABORTED; }
+                }
+            } else {
+                // PUSH_TOUCH: never wins the push (cmd_push_txn.go:228-231); delivers the
+                // observed status to the pusher's cache (intent_resolver.go:599-647)
+                if s >= ST_COMMITTED {
+                    g.delivered[t as usize] |= status_bit(s);
+                } else if s == ST_PENDING {
+                    g.delivered[t as usize] |= BIT_PENDING;
+                    // PUSH_TIMESTAMP collapse: may push the record ts forward, never back
+                    // (:233-239, named in the header); the push marker lands at the new
+                    // WriteTimestamp (replica_tscache.go:262-287)
+                    if g.rec_ts[t as usize] < TS_MAX {
+                        let nts: u64 = choose(g.rec_ts[t as usize] + 1..TS_MAX + 1);
+                        g.rec_ts[t as usize] = nts;
+                        g.pushmark[t as usize] = nts;
+                    }
+                }
+            }
+        }
+        lock g = it {
+            g.in_flight_push[t as usize] -= 1;
+        }
+    }
+}
+
+// ---- env: resolver + GC folded into one proc (P7 idiom, header note) --------------------------
+
+proc env {
+    let mut round: u64 = 0;
+    loop {
+        round += 1;
+        if round > ENV_ROUNDS { break; }
+        if choose(0..2) == 0 {
+            // ---- R1 resolve one intent (mvcc.go:5291 MatchTxnID; ResolveIntent from the
+            // lock-table waiter or the cleanup path, intent_resolver.go:1060-1077) ----
+            let k: u64 = choose(0..KEYS);
+            label resolve;
+            lock g = it {
+                let o: i64 = g.slot_owner[k as usize];
+                if o >= 0 && !g.slot_committed[k as usize] {
+                    let t: u64 = o as u64;
+                    // R2 status gate (:367-384): the status must have been delivered by a
+                    // PushTxn response or be the record's own final status
+                    let mut allowed: u64 = g.delivered[t as usize];
+                    if g.rec_status[t as usize] >= ST_COMMITTED {
+                        allowed |= status_bit(g.rec_status[t as usize]);
+                    }
+                    let c: u64 = choose(0..4);
+                    let want: u64 = if c == 0 { BIT_PENDING }
+                        else if c == 1 { BIT_COMMITTED }
+                        else if c == 2 { BIT_ABORTED }
+                        else { 0 };
+                    if want != 0 && (allowed & want) != 0 {
+                        if want == BIT_PENDING {
+                            // pushed: rewrite the intent ts FORWARD only (mvcc.go:5566-5568,
+                            // 5626-5640); regression is fatal (:5644-5650) — unreachable
+                            // here by construction, C1 is the no-exception form
+                            if g.slot_ts[k as usize] < g.rec_ts[t as usize] {
+                                g.slot_ts[k as usize] = g.rec_ts[t as usize];
+                            }
+                        } else if want == BIT_COMMITTED {
+                            if g.slot_epoch[k as usize] == g.rec_epoch[t as usize]
+                                && g.slot_ts[k as usize] <= g.rec_ts[t as usize]
+                            {
+                                // commit gate (mvcc.go:5537-5541)
+                                g.slot_ts[k as usize] = g.rec_ts[t as usize];
+                                g.slot_committed[k as usize] = true;
+                                aux { resolved_commit[t as usize] = true; }
+                            } else {
+                                // newer-epoch / older-ts intent under a final status:
+                                // treated as uncommitted -> abort removal
+                                // (mvcc.go:5547-5560). Reachable only with EPOCHS=2
+                                // (header note); the C4 smoke claim covers its absence.
+                                g.slot_owner[k as usize] = NONE;
+                                g.slot_epoch[k as usize] = 0;
+                                g.slot_ts[k as usize] = 0;
+                                aux { resolved_abort[t as usize] = true; }
+                            }
+                        } else {
+                            // ABORTED removal; pusher-side resolutions poison the AbortSpan
+                            // iff an intent was actually removed (transaction.go:54-67;
+                            // Poison:true call site intent_resolver.go:661)
+                            let from_push: bool = (g.delivered[t as usize] & BIT_ABORTED) != 0;
+                            g.slot_owner[k as usize] = NONE;
+                            g.slot_epoch[k as usize] = 0;
+                            g.slot_ts[k as usize] = 0;
+                            if from_push {
+                                g.abortspan[t as usize] = true;
+                                aux { poisoned_by_push[t as usize] = true; }
+                            }
+                            aux { resolved_abort[t as usize] = true; }
+                        }
+                    }
+                }
+            }
+        } else {
+            // ---- G1/G2 GC cycle for one txn (intent_resolver.go:745-845,900-958) ----
+            let t: u64 = choose(0..TXNS);
+            let mut held: bool = false;
+            lock g = it {
+                // lockInFlightTxnCleanup (:717-738); a failed acquire skips
+                // (skipIfInFlight, :426-429)
+                if !g.in_flight_cleanup[t as usize] {
+                    g.in_flight_cleanup[t as usize] = true;
+                    held = true;
+                    aux { cleanup_holders[t as usize] += 1; }
+                } else {
+                    aux { cleanup_skips[t as usize] += 1; }
+                }
+            }
+            label gc_sweep;
+            lock g = it {
+                if held && !async_loss {
+                    let fin: bool = g.rec_status[t as usize] >= ST_COMMITTED;
+                    let mut intents_left: bool = false;
+                    for k in 0..KEYS {
+                        if g.slot_owner[k as usize] == t as i64
+                            && !g.slot_committed[k as usize]
+                        {
+                            intents_left = true;
+                        }
+                    }
+                    if fin && !intents_left {
+                        // delete the record (GC of a non-finalized coordinator record is
+                        // forbidden, :678-686 — the fin guard); GC-side resolution clears
+                        // the AbortSpan (poison:false, :835-841)
+                        g.rec_status[t as usize] = ST_NONE;
+                        g.rec_ts[t as usize] = 0;
+                        g.rec_epoch[t as usize] = 0;
+                        g.abortspan[t as usize] = false;
+                        aux { rec_creator[t as usize] = 0; }
+                    }
+                }
+            }
+            lock g = it {
+                if held {
+                    g.in_flight_cleanup[t as usize] = false;
+                    aux { cleanup_holders[t as usize] -= 1; }
+                }
+            }
+        }
+    }
+}
+
+// ---- lease: transfer clears the tsCache markers (replica_tscache.go:60-95). Dormant at
+// smoke (LEASE=false); the full tier starts it to run the INT-C3 cross-lease experiment
+// (the documented ABORT_REASON_NEW_LEASE_PREVENTS_TXN window, replica_tscache.go:641-648).
+proc lease dormant {
+    lock g = it {
+        if LEASE {
+            for t in 0..TXNS {
+                g.tombstone[t as usize] = false;
+                g.pushmark[t as usize] = 0;
+            }
+        }
+    }
+}
+
+// ---- the claim pack (ladder L0 + INT-C1..C6, declaration order = consumption order) ----------
+
+// L0 record_provenance: a non-NONE record was coordinator-created (W1); a pusher only
+// rewrites an existing record (cmd_push_txn.go:305-338, :325-334 comment).
+invariant record_provenance:
+    forall t in 0..TXNS {
+        it.rec_status[t as usize] == ST_NONE || rec_creator[t as usize] == 1
+    };
+
+// INT-C1 status_consistent_resolution: every intent-slot step is one of (a) commit with
+// intent_ts <= commit_ts, (b) forward-only ts rewrite, (c) abort removal, (d) a fresh
+// write on a free or committed slot (mvcc.go:5537-5543,5547-5568,5626-5650). Epoch match
+// in (a) is checked at the transition site (:5537); at smoke all epochs are 0.
+fn slot_step_ok(oo: i64, ots: u64, ocom: bool, no: i64, nts: u64, ncom: bool) -> bool {
+    if oo == no && ots == nts && ocom == ncom {
+        return true;                                     // unchanged
+    }
+    if !ocom && !ncom && no >= 0 {
+        if oo < 0 || ocom {
+            return true;                                 // (d) fresh write on free/committed
+        }
+        if no == oo && nts >= ots {
+            return true;                                 // (b) forward-only ts rewrite
+        }
+    }
+    if !ocom && oo >= 0 && ncom && no == oo && ots <= nts {
+        return true;                                     // (a) commit, intent_ts <= commit_ts
+    }
+    if !ocom && oo >= 0 && no < 0 && !ncom {
+        return true;                                     // (c) abort removal
+    }
+    false
+}
+
+transition status_consistent_resolution:
+    forall k in 0..KEYS {
+        slot_step_ok(
+            old.it.slot_owner[k as usize], old.it.slot_ts[k as usize], old.it.slot_committed[k as usize],
+            it.slot_owner[k as usize], it.slot_ts[k as usize], it.slot_committed[k as usize])
+    };
+
+// INT-C2 no_invented_status: a resolution happened only for a status a PushTxn response
+// delivered or the txn's own final record carries (intent_resolver.go:367-384,508-518).
+invariant no_invented_status:
+    forall t in 0..TXNS {
+        (!resolved_commit[t as usize]
+            || (it.delivered[t as usize] & BIT_COMMITTED) != 0
+            || final_status[t as usize] == ST_COMMITTED)
+            && (!resolved_abort[t as usize]
+                || (it.delivered[t as usize] & BIT_ABORTED) != 0
+                || final_status[t as usize] == ST_ABORTED)
+    };
+
+// INT-C3 no_lost_abort: a delivered ABORTED implies the record is ABORTED or the tsCache
+// tombstone is live (cmd_push_txn.go:166-192,305-338; replica_tscache.go:237-287).
+invariant no_lost_abort:
+    forall t in 0..TXNS {
+        (it.delivered[t as usize] & BIT_ABORTED) == 0
+            || it.rec_status[t as usize] == ST_ABORTED
+            || it.tombstone[t as usize]
+    };
+
+// INT-C3, transition half: while the tombstone is live, no transition creates the record
+// (CanCreateTxnRecord consults it, replica_tscache.go:598-659). The cross-lease form
+// (LEASE=true) is the full-tier experiment — the NEW_LEASE window (replica_tscache.go:641-648).
+transition no_record_create_under_tombstone:
+    forall t in 0..TXNS {
+        !(old.it.tombstone[t as usize] && old.it.rec_status[t as usize] == ST_NONE)
+            || it.rec_status[t as usize] == ST_NONE
+    };
+
+// INT-C4 no_cross_status: no intent resolved ABORTED of a txn whose final status is
+// COMMITTED, nor COMMITTED of one whose final status is ABORTED (cmd_push_txn.go:258-271;
+// transaction.go:118-127).
+invariant no_cross_status:
+    forall t in 0..TXNS {
+        !(resolved_abort[t as usize] && final_status[t as usize] == ST_COMMITTED)
+            && !(resolved_commit[t as usize] && final_status[t as usize] == ST_ABORTED)
+    };
+
+// INT-C5 poison_conservation: an AbortSpan entry implies an abort resolution happened,
+// and a pusher-side poisoning removed an intent (transaction.go:54-67;
+// intent_resolver.go:661,835-841).
+invariant poison_conservation:
+    forall t in 0..TXNS {
+        (!it.abortspan[t as usize] || resolved_abort[t as usize])
+            && (!poisoned_by_push[t as usize] || resolved_abort[t as usize])
+    };
+
+// INT-C6 single_flight: at most one cleanup holder per txn at a time
+// (intent_resolver.go:717-738). The push-refcount half (delete-at-zero, :456-476) is an
+// OVERFLOW verdict on underflow, not a claim.
+invariant single_flight:
+    forall t in 0..TXNS {
+        cleanup_holders[t as usize] <= 1
+    };
+
+expect [] => pass;
+expect [async_loss] => pass;   // safety claims survive a lost GC; INT-L1 violation is prove-tier
+expect [push_stale] => pass;   // the cross-lease INT-C3 violation needs LEASE=true (full tier)

@@ -121,8 +121,24 @@
 //     DANGER_PROVE_WORK=1000000000 ./target/release/danger prove \
 //     /home/jdanger/termag/projects/cockroachdb/danger/cockroach_raft.dg
 //
-// Verdict rows (this box, danger @ 72435143b):
-//   (filled in by the author lane — see the report at the bottom of the file)
+// Verdict rows (this box, danger @ 72435143b; details in the author-lane report at the
+// bottom of the file):
+//   smoke default, mandated bound (-- --max-states 250000):
+//     INCOMPLETE, 250000 states, 0 of 9 claims settled, 0 violations, no UNTRIGGERED
+//     guard (every claim's guard was exercised inside the bound)
+//   smoke default, deep bound (-- --max-states 8000000, DANGER_STATE_MEMORY_MB=4096):
+//     INCOMPLETE, 8000000 states, 0 violations, frontier still ~4.2M and growing
+//   smoke_crash (--model smoke_crash -- --max-states 250000): INCOMPLETE, 0 violations
+//   supplementary exhausts on reduced variants of THIS file (evidence, not gates):
+//     term-1 gate (campaign arm bound to term < 1) + A17 disabled:
+//       RESULT: PASS, 64992 states, 9 of 9 claims settled (full exhaust: elections with
+//       three racing candidacies, replication, commits, truncation)
+//     elections only (send_app arm disabled), two terms, pre-A12-A16 cut set:
+//       RESULT: PASS, 5339187 states, 9 of 9 claims settled
+//   State-space finding: a fidelity-preserving 3-node / 2-term / 2-entry raft is a
+//   10^7..10^8-state model (see the report); the cookbook's >2^22 rule puts it in the
+//   prove tier. The ~100k exhaust estimate in docs/design/raft.md §7.1 does not hold.
+//   The prove-tier command above is the follow-up. PROVE-BLOCKED at the 250k smoke bound.
 
 param NODES: usize = 3;      // voters; q = NODES/2 + 1 (quorum/majority.go:165-192)
 param LOG_CAP: u64 = 2;      // max entries per log; grow only per design §6 projection
@@ -561,4 +577,50 @@ expect [] => pass;
 expect [] model smoke_crash => pass;
 
 // ---- author-lane report ------------------------------------------------------------------
-// (appended after the runs; see the header "Verdict rows" slot)
+//
+// Per-claim status under the mandated smoke verify (default model, -- --max-states 250000):
+//   ElectionSafe          OPEN (0 violations in 250k states; guard exercised)
+//   LogMatching           OPEN (0 violations in 250k states)
+//   LeaderCompleteness    OPEN (0 violations in 250k states; guard exercised)
+//   StateMachineSafety    OPEN (0 violations in 250k states; guard exercised)
+//   CommitIndexMonotonic  OPEN (0 violations in 250k states)
+//   panic/overflow/deadlock/leak: OPEN (0 violations)
+// Deep run (8,000,000 states, DANGER_STATE_MEMORY_MB=4096): same, 0 violations; the
+// frontier held ~4.2M states and was still growing, so the full space is well above 8M.
+//
+// Why the 250k smoke bound cannot PASS (B-series note, supersedes the design's sizing):
+// design/raft.md §7.1 estimated ~100k states for this config. Measured lower bounds on
+// this exact file, ablations in /tmp during the lane:
+//   * elections only (send_app disabled), both terms, pre-cut model: 5,339,187 states,
+//     exhaust completes — PASS, 0 violations. So two terms of candidacy traffic alone is
+//     already ~20x the smoke budget.
+//   * term-1-only gate (campaigns bound to term 1), pre-cut model: 212,405 states, PASS.
+//   * the final A12-A16 cut set shrinks the same term-1 exhaust to 64,992 states, PASS
+//     (a 3.3x reduction), but the second term still multiplies the space by roughly two
+//     orders of magnitude: every replication state of the term-1 leader interleaves with
+//     the term-2 election and the term-2 leader's replication (split brain is required
+//     for LogMatching/LeaderCompleteness and cannot be gated away faithfully).
+//   * at 8M states explored of the shipped model the frontier was 4.2M and growing
+//     linearly; the reachable space is 10^7..10^8 states. docs/PORT-COOKBOOK.md §2
+//     (>~2^22 states => prove-tier) applies: this model is prove-tier, and the header's
+//     DANGER_PROVE_WORK=1000000000 prove command is the follow-up lane's entry point.
+//
+// Prunes applied to reach the shipped model (all named in the header, all shown not to
+// remove safety-relevant behavior): A12 drop `duplicating` (handlers idempotent), A13
+// skip replies the recipient cannot act on (VoteLost is becomeFollower(term, None),
+// raft.go:2215-2218 — behaviorally identical here), A14 zero dead progress/throttle
+// tables on step-down (raft.go:1341-1362 re-init makes them unread), A15 re-arm only on
+// informative acks, A16 no reply to no-op tail heartbeats. A17 (retransmit-on-timeout,
+// raft.go:1210-1264) was ADDED to close a fidelity hole the inherited model had: with
+// the A8 stop-and-wait throttle and no retransmission, one dropped ack stalled a peer
+// forever, so the lossy discipline's principal consequence was never exercised.
+// Not applied (measured and rejected): a cluster-wide in-flight message cap (bounded
+// channel) — barely dents the space and adds shared-state interleaving; a campaign
+// budget (shared t2 candidacy counter) — same; follower-only campaigning — prunes the
+// 3-way-race-then-recover path that term-2 coverage needs.
+//
+// Engine notes for findings.md: symmetry reduction never engages on this model (the
+// explorer's interchangeability test excludes any model with messages — docs/explorer.md
+// "Interchangeable processes"); `--no-symmetry` produced byte-identical state counts.
+// No counterexample was seen at any bound, so no claim needed a model fix; the claim
+// texts are unchanged from the previous lane's commit.

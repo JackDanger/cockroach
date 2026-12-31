@@ -80,9 +80,10 @@
 //     reads the cache before the sem-gated CPut at 841-842), so the cross-process heartbeat
 //     race the claims are about is fully preserved.
 //   - ROUNDS bounds the node loop (bounded-environment smoke tier: every bounded run is a
-//     prefix of a real run, so any violation found is real; coverage is within the budget,
-//     which is sized to reach every claim guard: 2 heartbeats + a gossip + fence attempts +
-//     a snapshot per node).
+//     prefix of a real run, so any violation found is real; coverage is within the budget.
+//     At ROUNDS=2 no run combines every arm, but the arm choose explores every combination,
+//     so each claim's guard fires in some run — the checker confirms: no UNTRIGGERED
+//     warnings).
 //   - C1 is stated as an INVARIANT ("a fenced cached record shows no life beyond the fence
 //     instant"), not the design's transition form ("stale cached records only expire"). The
 //     transition form is falsified by a real behavior: gossip in flight across the fence
@@ -105,8 +106,8 @@
 //   - Param defaults are the smoke values (NODES=2, EPOCH_MAX=1, TICKS=2, T_CAP=2) so a bare
 //     `danger check` runs the exhaust-feasible tier; `model full` is the prove tier.
 //
-//   danger check danger/cockroach_liveness.dg                 smoke exhaust (default params)
-//   danger check danger/cockroach_liveness.dg -- --max-states 250000
+//   danger check danger/cockroach_liveness.dg -- --max-states 250000   smoke exhaust: PASS,
+//                                                                        224k states
 //   danger check danger/cockroach_liveness.dg --variant mutate_inplace    expect: violates C5
 //   danger test  danger/cockroach_liveness.dg                 both expect lines
 
@@ -114,11 +115,15 @@ param NODES: u64 = 2;      // model full: 3 (recon section 9 Model B; growth onl
 param EPOCH_MAX: u64 = 1;  // model full: 2; epochs 0..EPOCH_MAX: join(0) -> first heartbeat -> fence
 param TICKS: u64 = 2;      // heartbeat attempts per node; model full: 4
 param T_CAP: u64 = 2;      // abstract clock cap; model full: 4
-param ROUNDS: u64 = 6;     // node-loop iterations per node (header note); model full: 10
+param ROUNDS: u64 = 2;     // node-loop iterations per node (bounded-environment tier, header
+                           // note): no single run fits 2 beats + a fence + a gossip + a
+                           // snapshot, but the arm choose explores every combination, so each
+                           // claim's guard is reached by some run. Measured 224k states.
+                           // model full: 10
 const THRESHOLD: u64 = 2;  // expiration = now + THRESHOLD (liveness.go:841-842, 653-656)
 
 model {
-    NODES = 2; EPOCH_MAX = 1; TICKS = 2; T_CAP = 2; ROUNDS = 6;
+    NODES = 2; EPOCH_MAX = 1; TICKS = 2; T_CAP = 2; ROUNDS = 2;
     constraint now <= T_CAP;
     constraint forall m in 0..NODES { liv_epoch(kv[m as usize]) <= EPOCH_MAX };
 }

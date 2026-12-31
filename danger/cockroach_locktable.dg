@@ -72,12 +72,18 @@
 //     (lock_table_waiter.go:187-245 — no lost-wakeup surface there BECAUSE notify is
 //     fused with the state change), metrics/logging.
 //   - Latch isolation (acquireLock :3356-3367): claim BREAKING is modeled (a resumed
-//     or promoting request can claim ahead of an inactive claimant); the latches
-//     that isolate a never-waited claimant from a breaker are not. With the S/X/I
-//     matrix a conflicting barge-in is unreachable anyway: the breaker needs its
-//     own txn to already hold the key (promoting) or a compatible prefix, and that
-//     acquisition is itself blocked by the very claim it would break — checked by
-//     holder_compat (C1) below, not assumed.
+//     or promoting request can claim ahead of an inactive claimant). The ENTRY slice
+//     of latching is modeled because C1 depends on it: SequenceReq takes key latches
+//     BEFORE scanning the lock table and holds them through evaluation + lock
+//     acquisition (concurrency_manager.go), so two never-waited requests with
+//     conflicting accesses cannot both proceed — without it the isEmptyLock fast
+//     path (:2876) followed by an unconstrained acquire races (found the hard way:
+//     two empty scans, then Shared + Exclusive acquisitions). Modeled: Shared takes
+//     a read latch, Exclusive/Intent a write latch; a request that must wait DROPS
+//     its latches first and re-scans without re-acquiring them (:3362-3367 comment),
+//     so claim breaking by resumed requests keeps its full interleaving. Latch
+//     poisoning and the latch manager's internal queues (latch_manager.go) are not
+//     modeled; latch_compat states the mutual exclusion the manager guarantees.
 //   - Per-txn lock lifetime: holders[] is per txn (heldBy map, :1826-1867), so one
 //     request's release stands for txn finalization and can drop a lock a same-txn
 //     request acquired — a permissive superset of the C's per-request usage.
@@ -110,6 +116,8 @@
 //                        maybeReleaseCompatibleLockingRequests would be a no-op.
 //                        A missed release wake, phantom conflict, or wrong claimant
 //                        surfaces here with a shortest trace
+//   latch_compat         auxiliary: no write latch shares a key with any other
+//                        latch — the entry-latch guarantee C1's fast path rests on
 //   waiter_terminates    a request that starts waiting eventually stops (weak
 //                        fairness + fused notify; no feast of lost wakeups)
 //
@@ -119,10 +127,16 @@
 //   no_self_skip   shouldRequestActivelyWait drops the same-txn skip (:3196) ->
 //                  phantom self-conflict; exercised under model full
 //
-// Sizing (design §Sizing; F3 rule: measure before freezing): smoke KEYS=2 TXNS=2
-// REQS=2 ROUNDS=1 measured below the 250k-state gate; model full KEYS=2 TXNS=2
-// REQS=3 (two requests share txn 0 — the waitSelf shape) is the prove tier,
-// follow-up noted in the final report.
+// Sizing (design §Sizing; F3 rule: measure before freezing), measured:
+//   smoke KEYS=2 TXNS=2 REQS=2 ROUNDS=1: PASS, 7244 states / 14404 transitions,
+//     14/14 claims settled; both waiter_terminates trigger (108 states each);
+//     waitself_unheld untriggered by construction (waitSelf needs two same-txn
+//     requests on one key — only model full reaches it).
+//   variant missed_wake (smoke): violates queue_settled (+ waiter_blocked,
+//     claimant_correct, waiter_terminates, deadlock) — the checks are live.
+//   model full KEYS=2 TXNS=2 REQS=3 (two requests share txn 0 — the waitSelf
+//     shape): exceeds 250k states -> prove tier, `danger prove` with the
+//     cockroach_locktable.proof seed, per-claim --only iteration (follow-up).
 
 use std::sync::Mutex;
 
@@ -159,6 +173,11 @@ struct KL {
     ws_held:   [bool; 3],  // waitingState.held (:119)
     notified:  [bool; 3],  // signal chan (:1001-1012), fused: written in the same
                            // key-lock section as the waitingState change
+    latch:     [u64; 6],   // entry latch per (key, request): 0 none / 1 read / 2 write;
+                           // stride 3. Held from before the first scan of a cycle until
+                           // the request waits (dropped) or finishes evaluation
+                           // (SequenceReq, concurrency_manager.go); read latches share,
+                           // a write latch excludes every other latch on the key
 }
 
 shared lt: Mutex<KL> = KL {
@@ -172,12 +191,30 @@ shared lt: Mutex<KL> = KL {
     ws_txn: [-1; 3],
     ws_held: [false; 3],
     notified: [false; 3],
+    latch: [0; 6],
 };
 
 // ---- indexes and small pure helpers --------------------------------------------------------
 
 fn hk(k: u64, t: u64) -> usize { (k * TXNS + t) as usize }   // (key, txn) holder slot
 fn qk(k: u64, i: u64) -> usize { (k * 3 + i) as usize }      // (key, slot) queue slot; stride 3
+fn lk(k: u64, r: u64) -> usize { (k * 3 + r) as usize }      // (key, request) latch slot; stride 3
+
+// Latch acquisition question (latch_manager.go; read latches share, write excludes):
+// may request r take its latch on k now? Shared -> read (1); Exclusive/Intent -> write (2).
+fn latch_free(g: &KL, k: u64, r: u64, s: u64) -> bool {
+    let mut r2: u64 = 0;
+    while r2 < REQS {
+        if r2 != r {
+            let l: u64 = g.latch[lk(k, r2)];
+            if l != 0 && !(s == 1 && l == 1) {
+                return false;
+            }
+        }
+        r2 += 1;
+    }
+    true
+}
 
 fn txn_of(r: u64) -> u64 { r % TXNS }     // per-request txn assignment (design §Params)
 
@@ -493,6 +530,13 @@ proc request[r in 0..REQS] {
         let s: u64 = choose(1..4);   // Shared=1, Exclusive=2, Intent=3
         let mut acquired: bool = false;
 
+        // ---- SequenceReq latch acquisition (concurrency_manager.go): the entry
+        // latch is taken BEFORE the lock table scan and blocks until free. ----
+        label latch;
+        lock g = lt until latch_free(&g, k, rid, s) {
+            g.latch[lk(k, rid)] = if s == 1 { 1 } else { 2 };
+        }
+
         // ---- ScanAndEnqueue / CurState / resumeScan (:1252): scan, wait, re-scan ----
         label scan;
         loop {
@@ -522,6 +566,8 @@ proc request[r in 0..REQS] {
                         }
                         g.ws_txn[r] = ct;
                         g.ws_held[r] = hd;
+                        // a waiting request drops its latches (:3362-3367 comment)
+                        g.latch[lk(k, rid)] = 0;
                         waits = true;
                     } else {
                         // claimBeforeProceeding (:3224-3261) + recompute (:2938-2940)
@@ -533,15 +579,12 @@ proc request[r in 0..REQS] {
             }
             if !waits { break; }
             label wait_entry;
-            // WaitOn (lock_table_waiter.go:150-158) + CurState (:801-819): poll the
-            // waitingState under the key lock until doneWaiting. Push/deadlock/timeout
-            // timers are named omissions (no lost-wakeup surface: notify is fused).
-            loop {
-                let mut st: u64 = 0;
-                lock g2 = lt {
-                    st = g2.ws_kind[r];
-                }
-                if st == 3 { break; }
+            // WaitOn (lock_table_waiter.go:150-158): BLOCK on the signal chan; the
+            // waiter re-reads its state (CurState :801-819) only after a notification.
+            // Claimant-change notifications only drive pushes, which the model omits,
+            // so the only observable exit is doneWaiting. Push/deadlock/timeout timers
+            // are named omissions (no lost-wakeup surface: notify is fused).
+            lock g2 = lt until g2.ws_kind[r] == 3 {
             }
             label wait_done;
             // resumeScan (:1252): loop back and re-run the scan with notify=true.
@@ -563,6 +606,8 @@ proc request[r in 0..REQS] {
                     g.holders[hk(k, t)] = s;                  // lockAcquiredOrDiscovered (:2843)
                     recompute(&mut *g, k);                    // :3429
                 }
+                // evaluation done: SequenceReq drops the entry latch
+                g.latch[lk(k, rid)] = 0;
             }
             acquired = true;
         } else {
@@ -575,6 +620,8 @@ proc request[r in 0..REQS] {
                     remove_slot(&mut *g, k, pos as u64);
                     recompute(&mut *g, k);
                 }
+                // evaluation done without an acquisition: drop the entry latch
+                g.latch[lk(k, rid)] = 0;
             }
         }
         label eval;
@@ -793,9 +840,26 @@ invariant queue_settled:
         settled(&lt, k)
     };
 
+// Auxiliary, after the ladder: the entry latch's own mutual exclusion
+// (latch_manager.go) — no write latch shares a key with any other latch.
+invariant latch_compat:
+    forall k in 0..KEYS {
+        forall r1 in 0..REQS {
+            forall r2 in 0..REQS {
+                !(r1 < r2
+                    && lt.latch[lk(k, r1)] != 0
+                    && lt.latch[lk(k, r2)] != 0)
+                    || (lt.latch[lk(k, r1)] == 1 && lt.latch[lk(k, r2)] == 1)
+            }
+        }
+    };
+
 property waiter_terminates for r in 0..REQS:
     request[r].at(wait_entry) leads_to request[r].at(wait_done);
 
 expect [] => pass;
 expect [missed_wake] => violates queue_settled;
+// no_self_skip (drop the :3196 same-txn skip) is scoped to model full: with one
+// request per txn the skip is unreachable, and under full a same-txn claim behind
+// an active waiter is exactly what the skip prevents (claim_prefix, L5).
 expect [no_self_skip] model full => violates claim_prefix;

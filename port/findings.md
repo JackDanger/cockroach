@@ -48,6 +48,30 @@ fixed in the engine. Protocol: prototype in a private build tree
   vacuous, a silent PASS. Size the pack radix for the worst reachable field
   value (LPACK = LOGICAL_MAX + ROUNDS + 2), not the nominal cap.
 
+- F4 (2026-03, cockroach_raft): the local explorer's symmetry reduction never
+  engages on message-passing models — the interchangeability test
+  (docs/explorer.md "Interchangeable processes") requires "no messages" among
+  other things, so every raft-style model explores all 3!-process relabelings.
+  On cockroach_raft `--no-symmetry` produced byte-identical state counts
+  (212,405 = 212,405 on the term-1 ablation). Engine hand-off: an indexed
+  machine set whose only index uses are self-addressed sends/arrays is
+  interchangeable in practice; lifting the no-messages exclusion (or a
+  mailbox-aware canonicalization) would cut this model class ~6x.
+- F5 (2026-03, cockroach_raft): a faithful 3-voter / 2-term / 2-entry raft
+  election+commit model is 10^7..10^8 reachable states — two terms of election
+  traffic alone (replication arm disabled) exhaust at 5,339,187 states, and the
+  full model's frontier was still ~4.2M after 8M explored. Design docs must not
+  size raft-class models by domain-product estimates (docs/design/raft.md §7.1
+  projected ~100k): measure the elections-only ablation first, and treat any
+  2-term model as prove-tier (cookbook §2's >2^22 rule). Reductions that each
+  cut real states without removing behaviors: drop `duplicating` when every
+  handler is idempotent (but model retransmit-on-timeout explicitly, or the
+  lossy discipline's main consequence — a dropped ack — is never exercised);
+  skip replies the recipient cannot act on; zero dead progress tables on
+  step-down; don't reply to no-op heartbeats. Reductions that do NOT pay:
+  cluster-wide in-flight message caps, campaign budgets (shared counters add
+  interleaving points that eat the savings).
+
 ## P-series — process findings
 
 - P1: `goal_dispatch` transport truncates each subagent result at ~12 KB —
@@ -81,3 +105,32 @@ fixed in the engine. Protocol: prototype in a private build tree
   harness for anything already stranded: `port/extract-task-results.py`
   pulls full untruncated results from the session jsonl
   (`~/.pi/agent/sessions/*/*.jsonl`).
+
+- F2 (2026-01-01, liveness prover): the local explorer rejects `lock` as an
+  expression (`let x = lock g = m { .. };`) even though syntax-v3's grammar
+  table gives `lock` the block's value; the error ("`m` is protected by its
+  lock: reach it through `lock g = m { .. }`") points at the very form it
+  rejects. Workaround: statement form with a mut local assigned inside.
+  Engine lane: either accept lock-as-expression per the grammar or fix the
+  diagnostic to name the real restriction.
+- F3 (2026-01-01, liveness prover): the "kept growing: unless something
+  bounds them, no larger bound on the states is enough" heuristic fires on
+  structurally bounded packed words (record vtag bumping makes word VALUES
+  grow along the frontier while remaining bounded). Harmless but spooky;
+  engine lane could teach the heuristic about record field widths.
+- B1 (carried from recon/liveness.md section 10): `Cache.checkForStaleEntries`
+  (cache.go:338-348) writes `lastUnavailableTime` to a loop copy and never
+  back to `c.mu.lastNodeUpdate` — the suspect-window logic is a no-op at pin
+  11147ab57483. Not model-confirmable (the path has no effect on C1-C4 state);
+  cockroach_liveness.dg pins the violated contract as claim C5 +
+  `mutate_inplace` variant, and the no-op path stays omitted with an
+  `accept break_c5_omitted` note. Upstream-fix candidate, needs a real review.
+- P7 (liveness prover): design-stage sizing estimates need a proc-count x
+  per-arm multiplier, not just the shared-state product — design/liveness.md
+  projected 36 states; the measured smoke space was >8M before cuts. The
+  playbook that got it under 250k with all guards live: fold same-node
+  goroutines into one proc per node (each extra proc cost ~50x), fold the
+  clock to a monotone jump-choose daemon (hlc idiom), drop unbounded aux
+  counters (map_gen), shape gossip to cross-node delivery only (own-column
+  gossip enabled a renewal cascade: 330k -> >1M), and bound loop rounds so
+  every claim guard is reached across runs, not within one run.
