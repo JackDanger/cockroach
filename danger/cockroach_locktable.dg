@@ -1,0 +1,801 @@
+// CockroachDB's per-key lock table — the keyLocks state machine underneath the
+// concurrency manager — modeled in Danger and checked exhaustively.
+// Target pin 11147ab57483aac4bd8bf18193ff0492f409db6 (`crdb/` checkout).
+// Recon: docs/recon/locktable.md (claims C1-C8); design: docs/design/locktable.md
+// (invariant ladder L1-L8). Idiom base: examples/postgres_lmgr.dg (per-key flat
+// arrays, notify fused with the state change, queue_settled crux).
+//
+// This port covers pkg/kv/kvserver/concurrency/lock_table.go, everything one
+// keyLocks.mu critical section protects:
+//
+//   scanAndMaybeEnqueue     :2872   empty-lock / already-holds fast paths (:2876, :2975),
+//                                   enqueue + shouldRequestActivelyWait + claim
+//   insertLockingRequest    :3132   sorted insert by queueOrder.after (:1451-1462);
+//                                   isPromoting snapshotted at insert (makeQueueOrder :1436)
+//   shouldRequestActivelyWait :3173 conflict with a different-txn holder (:3011, :3038)
+//                                   or with an earlier queued guard of a DIFFERENT txn
+//                                   (same-txn skip :3196; active/inactive deliberately
+//                                   ignored :3184-3196 — the claim-breaking door)
+//   constructWaitingState   :2951   claimantTxnFor (:2623): first different-txn holder
+//                                   if any, else queue head (:2651-2655); waitSelf iff
+//                                   claimant is the own txn (:2968-2970, :2567-2574)
+//   claimBeforeProceeding   :3224   claim = mark inactive; recomputeWaitQueues (:2938)
+//   recomputeWaitQueues     :3833   strongest-mode walk: release the non-conflicting
+//                                   prefix into a joint claim, stop at first conflict
+//                                   (:3874-3878), sole-holder same-txn exemption (:3873),
+//                                   ends in informActiveWaiters (:3912)
+//   informActiveWaiters     :2527   recompute every active waiter's claimant; notify
+//                                   only on meaningful change (:2556-2564, :2576-2581)
+//   acquireLock             :3334   reacquire = strength=max (:3340-3354); fresh acquire
+//                                   releases same-txn queued requests FIRST (:3381),
+//                                   then records the holder (:2843) and recomputes (:3429)
+//   requestDone             :3953   discharge-without-acquire: remove + recompute (:3995)
+//   releaseLock             :2809   clear holder; release same-txn queued requests
+//                                   (:2837, option 2 of :2817-2833); then the caller's
+//                                   wake (:3663-3692): unheld -> releaseWaitersOnKeyUnlocked
+//                                   (:4133) = maybeReleaseCompatibleLockingRequests (:4174)
+//                                   + inform; one holder left -> recompute; more -> inform
+//   WaitOn poll             lock_table_waiter.go:150-158 + CurState :801-819: the waiter
+//                                   re-reads its waitingState under kl.mu until doneWaiting
+//
+// Conflict matrix (lock.Conflicts, lock/locking.go:85-124, None/Update excluded):
+//   Shared x Shared -> compatible (the ONLY compatible pair); every other
+//   non-None pair conflicts; an empty mode (strength 0) conflicts with nothing (:85-87).
+//
+// Requests cycle through one lock cycle: pick a key and a strength (Shared=1,
+// Exclusive=2, Intent=3 — model numbering preserves the real order None<Shared<
+// Exclusive<Intent with Update unused by the table, :3834-3837), scan, wait if
+// conflicting, claim, then either acquire or discharge (requestDone), and release
+// what they acquired (txn-finalized path, tryUpdateLockLocked :3663-3692).
+//
+// Granularity (lmgr idiom): ALL per-key state plus the per-request guard state
+// sits in ONE Mutex. In the C each key has its own keyLocks.mu and guard state is
+// mutated under the key's lock (lock order kl.mu > g.mu, :3954-3956); a request
+// waits on exactly one key, so sections on different keys touch disjoint state and
+// commute — one mutex serializes them without losing a reachable state, exactly as
+// postgres_lmgr.dg kept both lock-table partitions in one struct. The notify is
+// FUSED: every waitingState change and every signal-chan send happens inside the
+// same model step as the queue/holder change that causes it, so a whole
+// informActiveWaiters / release-compatible scan is one step — anything finer and a
+// signal store would split the scan mid-queue.
+//
+// Named omissions (design "Scope", fidelity rule: nothing dropped without a name):
+//   - treeMu/btree and doSnapshotForGuard (:4604): per-key mutexes modeled directly.
+//   - waitingReaders / non-locking reads (:3057): drops None strength and the
+//     None x Intent timestamp conflict (lock/locking.go:99-115). Phase-2 model.
+//   - Non-transactional writers (:3241-3252 claim removal, :4209-4211 head purge).
+//   - Replicated locks, tryFreeLockOnReplicatedAcquire (:4023), lock export.
+//   - Memory-pressure tryClearLock / waitElsewhere (:3573, enum :47-52).
+//   - waitQueueMaxLengthExceeded rejection (:3104-3112).
+//   - Update strength (unsupported by the table itself, :3834-3837).
+//   - VIR (resolvableLocks :558+), push/deadlock/lock-timeout timers
+//     (lock_table_waiter.go:187-245 — no lost-wakeup surface there BECAUSE notify is
+//     fused with the state change), metrics/logging.
+//   - Latch isolation (acquireLock :3356-3367): claim BREAKING is modeled (a resumed
+//     or promoting request can claim ahead of an inactive claimant); the latches
+//     that isolate a never-waited claimant from a breaker are not. With the S/X/I
+//     matrix a conflicting barge-in is unreachable anyway: the breaker needs its
+//     own txn to already hold the key (promoting) or a compatible prefix, and that
+//     acquisition is itself blocked by the very claim it would break — checked by
+//     holder_compat (C1) below, not assumed.
+//   - Per-txn lock lifetime: holders[] is per txn (heldBy map, :1826-1867), so one
+//     request's release stands for txn finalization and can drop a lock a same-txn
+//     request acquired — a permissive superset of the C's per-request usage.
+//
+// What is checked, over every interleaving (invariant ladder, declaration order =
+// consumption order):
+//   L1 queue_shape       slot < queue_len ⟹ valid unique req id, strength, and the
+//                        active⟺waiting linkage; a req queued on at most 1 key
+//   L2 queue_sorted      adjacent slots ordered by queueOrder.after (:1451)
+//   L3 holder_compat     C1: two different txns hold k ⟹ both Shared
+//                        (testingAssertCompatibleLockMode :4255; verify :4296-4306)
+//   L4 waiter_blocked    C4: every active waiter conflicts with a different-txn
+//                        holder or an EARLIER queued slot of any txn. NOT the literal
+//                        mirror of shouldRequestActivelyWait (:3196 skips same-txn):
+//                        recomputeWaitQueues accumulates same-txn slots into
+//                        strongestMode (:3902-3904), so a waiter can legitimately be
+//                        held by a same-txn earlier claim — that is the waitSelf shape
+//                        of the enum comment (:63-84)
+//   L5 claim_prefix      C2 refined: no active waiter precedes an inactive claimant
+//                        of a DIFFERENT txn, and inactive claimants of different txns
+//                        are mutually compatible (:4218-4237, :3880-3896). The same-txn
+//                        carve-out is real C behavior: the :3196 skip lets a request
+//                        claim behind its own txn's active waiter
+//   L6 claimant_correct  C3/C6: active waiter's (ws_kind, ws_txn, ws_held) ==
+//                        claimantTxnFor (:2623-2656)
+//   L7 waitself_unheld   C5: ws_kind == waitSelf ⟹ no holders on k (enum comment
+//                        :55-62; panic guard :2567-2570)
+//   L8 queue_settled     THE CRUX (lmgr analog): on every unheld key, no active
+//                        waiter sits in the compatible prefix — a run of
+//                        maybeReleaseCompatibleLockingRequests would be a no-op.
+//                        A missed release wake, phantom conflict, or wrong claimant
+//                        surfaces here with a shortest trace
+//   waiter_terminates    a request that starts waiting eventually stops (weak
+//                        fairness + fused notify; no feast of lost wakeups)
+//
+// Deliberate-break variants (proof the checks are live, lmgr style):
+//   missed_wake    releaseLock skips the entire post-release wake (:3665-3692) ->
+//                  violates queue_settled (and strands the waiter)
+//   no_self_skip   shouldRequestActivelyWait drops the same-txn skip (:3196) ->
+//                  phantom self-conflict; exercised under model full
+//
+// Sizing (design §Sizing; F3 rule: measure before freezing): smoke KEYS=2 TXNS=2
+// REQS=2 ROUNDS=1 measured below the 250k-state gate; model full KEYS=2 TXNS=2
+// REQS=3 (two requests share txn 0 — the waitSelf shape) is the prove tier,
+// follow-up noted in the final report.
+
+use std::sync::Mutex;
+
+param KEYS: u64 = 2;
+param TXNS: u64 = 2;
+param REQS: u64 = 2;            // model full: 3 (recon C3/C4: waiters 2-3)
+param ROUNDS: u64 = 1;          // one lock cycle per request in the checker
+
+model { KEYS = 2; TXNS = 2; REQS = 2; ROUNDS = 1; }           // smoke / exhaust tier
+model full { KEYS = 2; TXNS = 2; REQS = 3; ROUNDS = 1; }      // prove tier
+
+variant missed_wake;
+variant no_self_skip;
+
+// ---- state --------------------------------------------------------------------------------
+//
+// Flat arrays, lmgr idiom. Queue slots and guard arrays are sized for the FULL tier
+// (REQS=3); the smoke tier simply never touches slot 2. Queue stride is therefore a
+// literal 3, not REQS.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KL {
+    holders:   [u64; 4],   // strength held by txn t on key k, 0 = none; schema k*TXNS+t
+                           // (holders list + heldBy map :1826-1867 collapsed to per-txn
+                           //  strongest; multiple holders only Shared, checked by L3)
+    queue:     [i64; 6],   // queuedLockingRequests (:2172), compacted, ordered; stride 3
+    queue_len: [u64; 2],
+    q_active:  [bool; 6],  // queuedGuard.active (:1394): true = actively waiting,
+                           // false = holds a (possibly joint) claim
+    q_str:     [u64; 6],   // queuedGuard.mode strength (:3140-3145)
+    q_prom:    [bool; 6],  // queueOrder.isPromoting snapshot (:1428-1434)
+    ws_kind:   [u64; 3],   // 0 not-waiting / 1 waitFor / 2 waitSelf / 3 doneWaiting (:36-101)
+    ws_txn:    [i64; 3],   // waitingState.txn (:110); -1 when doneWaiting
+    ws_held:   [bool; 3],  // waitingState.held (:119)
+    notified:  [bool; 3],  // signal chan (:1001-1012), fused: written in the same
+                           // key-lock section as the waitingState change
+}
+
+shared lt: Mutex<KL> = KL {
+    holders: [0; 4],
+    queue: [-1; 6],
+    queue_len: [0; 2],
+    q_active: [false; 6],
+    q_str: [0; 6],
+    q_prom: [false; 6],
+    ws_kind: [0; 3],
+    ws_txn: [-1; 3],
+    ws_held: [false; 3],
+    notified: [false; 3],
+};
+
+// ---- indexes and small pure helpers --------------------------------------------------------
+
+fn hk(k: u64, t: u64) -> usize { (k * TXNS + t) as usize }   // (key, txn) holder slot
+fn qk(k: u64, i: u64) -> usize { (k * 3 + i) as usize }      // (key, slot) queue slot; stride 3
+
+fn txn_of(r: u64) -> u64 { r % TXNS }     // per-request txn assignment (design §Params)
+
+// lock.Conflicts (lock/locking.go:85-124) reduced to {Shared=1, Exclusive=2, Intent=3}:
+// only Shared x Shared is compatible; strength 0 is the empty mode (:85-87).
+fn conflicts_str(a: u64, b: u64) -> bool {
+    if a == 0 || b == 0 {
+        return false;
+    }
+    !(a == 1 && b == 1)
+}
+
+fn n_holders(g: &KL, k: u64) -> u64 {
+    let mut n: u64 = 0;
+    let mut t: u64 = 0;
+    while t < TXNS {
+        if g.holders[hk(k, t)] != 0 {
+            n += 1;
+        }
+        t += 1;
+    }
+    n
+}
+
+// slot of request r on key k's queue, -1 if not queued (g.mu.locks[kl] membership, :3088)
+fn qfind(g: &KL, k: u64, r: u64) -> i64 {
+    let mut i: u64 = 0;
+    while i < g.queue_len[k as usize] {
+        if g.queue[qk(k, i)] == r as i64 {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+// conflictsWithLockHolders (:3011-3051): a different-txn holder whose strength
+// conflicts with s (own-txn holders are skipped, :3038-3044).
+fn holder_conflict(g: &KL, k: u64, t: u64, s: u64) -> bool {
+    let mut t2: u64 = 0;
+    while t2 < TXNS {
+        if t2 != t && g.holders[hk(k, t2)] != 0 && conflicts_str(g.holders[hk(k, t2)], s) {
+            return true;
+        }
+        t2 += 1;
+    }
+    false
+}
+
+// claimantTxnFor (:2623-2656): first different-txn holder if the key is held by one
+// (holders iterated from the front; with TXNS=2 the different-txn holder is unique,
+// so the lowest index IS the front); own-txn holders are skipped (:2633-2642) and the
+// scan falls through to the queue head (:2651-2655).
+fn claimant_txn(g: &KL, k: u64, t: u64) -> i64 {
+    let mut t2: u64 = 0;
+    while t2 < TXNS {
+        if t2 != t && g.holders[hk(k, t2)] != 0 {
+            return t2 as i64;
+        }
+        t2 += 1;
+    }
+    let h: i64 = g.queue[qk(k, 0)];
+    if h < 0 {
+        return -1;   // unreachable for an actively waiting request; C panics (:2647)
+    }
+    txn_of(h as u64) as i64
+}
+
+fn claimant_held(g: &KL, k: u64, t: u64) -> bool {
+    let mut t2: u64 = 0;
+    while t2 < TXNS {
+        if t2 != t && g.holders[hk(k, t2)] != 0 {
+            return true;
+        }
+        t2 += 1;
+    }
+    false
+}
+
+// shouldRequestActivelyWait (:3173-3208): conflict with a holder, or with an earlier
+// queued guard of a different txn (same-txn skip :3196 — dropped by no_self_skip;
+// active/inactive deliberately ignored :3184-3196). The request must already be queued.
+fn should_wait(g: &KL, k: u64, r: u64, s: u64) -> bool {
+    let t: u64 = txn_of(r);
+    if holder_conflict(g, k, t, s) {
+        return true;
+    }
+    let mut j: u64 = 0;
+    while j < g.queue_len[k as usize] {
+        let r2: i64 = g.queue[qk(k, j)];
+        if r2 == r as i64 {
+            return false;   // found self first: no conflicting waiter ahead (:3191-3194)
+        }
+        if no_self_skip || txn_of(r2 as u64) != t {
+            if conflicts_str(g.q_str[qk(k, j)], s) {
+                return true;
+            }
+        }
+        j += 1;
+    }
+    false   // self is always in the queue here; C panics (:3208)
+}
+
+// ---- fused queue/guard mutation helpers (run inside the key's lock section) ----------------
+
+// doneActivelyWaitingAtLock (:1014-1022) + updateStateToDoneWaitingLocked (:822-826)
+// + notify (:1001-1012): the state change and the signal are one model step.
+fn done_waiting(g: &mut KL, r: u64) {
+    g.ws_kind[r as usize] = 3;
+    g.ws_txn[r as usize] = -1;
+    g.ws_held[r as usize] = false;
+    g.notified[r as usize] = true;
+}
+
+// insertLockingRequest (:3132-3170): sorted by queueOrder.after (:1451-1462);
+// isPromoting snapshotted from CURRENT holders (makeQueueOrder :1436-1443).
+fn insert_q(g: &mut KL, k: u64, r: u64, s: u64) {
+    let prom: bool = g.holders[hk(k, txn_of(r))] != 0;
+    let len: u64 = g.queue_len[k as usize];
+    let mut pos: u64 = len;
+    let mut j: u64 = 0;
+    while j < len {
+        let pj: bool = g.q_prom[qk(k, j)];
+        let sj: i64 = g.queue[qk(k, j)];
+        // does the existing slot sort after the new request? (after, :1451)
+        let j_after: bool = if pj != prom { prom } else { sj > r as i64 };
+        if j_after {
+            pos = j;
+            break;
+        }
+        j += 1;
+    }
+    let mut i: u64 = len;
+    while i > pos {
+        g.queue[qk(k, i)] = g.queue[qk(k, i - 1)];
+        g.q_active[qk(k, i)] = g.q_active[qk(k, i - 1)];
+        g.q_str[qk(k, i)] = g.q_str[qk(k, i - 1)];
+        g.q_prom[qk(k, i)] = g.q_prom[qk(k, i - 1)];
+        i -= 1;
+    }
+    g.queue[qk(k, pos)] = r as i64;
+    g.q_active[qk(k, pos)] = true;
+    g.q_str[qk(k, pos)] = s;
+    g.q_prom[qk(k, pos)] = prom;
+    g.queue_len[k as usize] = len + 1;
+}
+
+// removeLockingRequest's list surgery (:3924-3931 minus the notify, which the
+// callers do explicitly where the C does).
+fn remove_slot(g: &mut KL, k: u64, pos: u64) {
+    let len: u64 = g.queue_len[k as usize];
+    let mut i: u64 = pos;
+    while i + 1 < len {
+        g.queue[qk(k, i)] = g.queue[qk(k, i + 1)];
+        g.q_active[qk(k, i)] = g.q_active[qk(k, i + 1)];
+        g.q_str[qk(k, i)] = g.q_str[qk(k, i + 1)];
+        g.q_prom[qk(k, i)] = g.q_prom[qk(k, i + 1)];
+        i += 1;
+    }
+    g.queue[qk(k, len - 1)] = -1;
+    g.q_active[qk(k, len - 1)] = false;
+    g.q_str[qk(k, len - 1)] = 0;
+    g.q_prom[qk(k, len - 1)] = false;
+    g.queue_len[k as usize] = len - 1;
+}
+
+// informActiveWaiters (:2527-2584, locking requests only — no waitingReaders here):
+// recompute every active waiter's claimant; waitSelf iff the claimant is the own txn
+// (:2567-2574); notify only on a meaningful change (canElideWaitingStateUpdate :2556).
+fn inform(g: &mut KL, k: u64) {
+    let mut i: u64 = 0;
+    while i < g.queue_len[k as usize] {
+        if g.q_active[qk(k, i)] {
+            let r: u64 = g.queue[qk(k, i)] as u64;
+            let t: u64 = txn_of(r);
+            let ct: i64 = claimant_txn(g, k, t);
+            let hd: bool = claimant_held(g, k, t);
+            let nk: u64 = if ct == t as i64 { 2 } else { 1 };
+            if g.ws_kind[r as usize] != nk
+                || g.ws_txn[r as usize] != ct
+                || g.ws_held[r as usize] != hd
+            {
+                g.ws_kind[r as usize] = nk;
+                g.ws_txn[r as usize] = ct;
+                g.ws_held[r as usize] = hd;
+                g.notified[r as usize] = true;
+            }
+        }
+        i += 1;
+    }
+}
+
+// recomputeWaitQueues (:3833-3913): strongest-mode walk from the head; a slot that no
+// longer conflicts with holders + earlier slots is released into the (joint) claim
+// (:3891-3897); the sole-holder same-txn exemption lets promoters through (:3873);
+// stop at the first conflict (:3874-3878). Ends in informActiveWaiters (:3912).
+fn recompute(g: &mut KL, k: u64) {
+    let mut strongest: u64 = 0;
+    let mut nh: u64 = 0;
+    let mut holder_t: i64 = -1;
+    let mut t: u64 = 0;
+    while t < TXNS {
+        let h: u64 = g.holders[hk(k, t)];
+        if h != 0 {
+            nh += 1;
+            holder_t = t as i64;
+            if strongest < h {
+                strongest = h;
+            }
+        }
+        t += 1;
+    }
+    if nh != 1 {
+        holder_t = -1;   // lockHolderTxn is nil if more than one txn holds (:3847-3850)
+    }
+    let mut i: u64 = 0;
+    while i < g.queue_len[k as usize] {
+        let r: u64 = g.queue[qk(k, i)] as u64;
+        let m: u64 = g.q_str[qk(k, i)];
+        let belongs: bool = holder_t >= 0 && txn_of(r) == holder_t as u64;
+        if conflicts_str(m, strongest) && !belongs {
+            break;
+        }
+        if g.q_active[qk(k, i)] {
+            g.q_active[qk(k, i)] = false;
+            done_waiting(g, r);
+        }
+        if strongest < m {
+            strongest = m;
+        }
+        i += 1;
+    }
+    inform(g, k);
+}
+
+// maybeReleaseCompatibleLockingRequests (:4174-4247), REQUIRES the key unheld
+// (:4182-4184): mark the mutually compatible head prefix inactive + doneWaiting,
+// stop at the first conflict with the HEAD's mode (:4218-4225 — comparing against
+// the first mode only is exact for S/X/I: pairwise compatibility is transitive),
+// then inform the remaining active waiters (:4245).
+fn release_compatible(g: &mut KL, k: u64) {
+    if g.queue_len[k as usize] == 0 {
+        return;   // :4207-4209
+    }
+    let mut mode: u64 = 0;
+    let mut i: u64 = 0;
+    while i < g.queue_len[k as usize] {
+        let m: u64 = g.q_str[qk(k, i)];
+        if mode == 0 {
+            mode = m;
+        } else if conflicts_str(mode, m) {
+            break;
+        }
+        if g.q_active[qk(k, i)] {
+            let r: u64 = g.queue[qk(k, i)] as u64;
+            g.q_active[qk(k, i)] = false;
+            done_waiting(g, r);
+        }
+        i += 1;
+    }
+    inform(g, k);
+}
+
+// releaseLockingRequestsFromTxn (:2658-2673): drop every queued request of txn t;
+// an ACTIVE one is nudged (removeLockingRequest :3929-3930) and will re-scan.
+fn release_txn_requests(g: &mut KL, k: u64, t: u64) {
+    let mut i: u64 = 0;
+    while i < g.queue_len[k as usize] {
+        let r: u64 = g.queue[qk(k, i)] as u64;
+        if txn_of(r) == t {
+            if g.q_active[qk(k, i)] {
+                done_waiting(g, r);
+            }
+            remove_slot(g, k, i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// releaseLock (:2809-2837) + the finalized-update caller's wake (:3663-3692):
+// unheld -> releaseWaitersOnKeyUnlocked (:3668, :4133-4154); one holder left ->
+// recomputeWaitQueues (:3687-3689); more -> informActiveWaiters (:3690-3692).
+fn release_lock(g: &mut KL, k: u64, t: u64) {
+    if g.holders[hk(k, t)] == 0 {
+        return;   // :2811-2813
+    }
+    g.holders[hk(k, t)] = 0;
+    release_txn_requests(g, k, t);   // :2837 (option 2 of :2817-2833)
+    if missed_wake {
+        return;   // VARIANT: the post-release wake never runs
+    }
+    if n_holders(g, k) == 0 {
+        release_compatible(g, k);
+    } else if n_holders(g, k) == 1 {
+        recompute(g, k);
+    } else {
+        inform(g, k);
+    }
+}
+
+// ---- the modeled requests -------------------------------------------------------------------
+
+proc request[r in 0..REQS] {
+    let rid: u64 = r as u64;
+    let t: u64 = rid % TXNS;
+    let mut round: u64 = 0;
+    loop {
+        round += 1;
+        if round > ROUNDS { break; }
+        label req_start;
+        let k: u64 = choose(0..KEYS);
+        let s: u64 = choose(1..4);   // Shared=1, Exclusive=2, Intent=3
+        let mut acquired: bool = false;
+
+        // ---- ScanAndEnqueue / CurState / resumeScan (:1252): scan, wait, re-scan ----
+        label scan;
+        loop {
+            let mut waits: bool = false;
+            lock g = lt {
+                if n_holders(&g, k) == 0 && g.queue_len[k as usize] == 0 {
+                    // isEmptyLock (:2876): nothing here, proceed without enqueueing
+                } else if g.holders[hk(k, t)] >= s {
+                    // alreadyHoldsLockAndIsAllowedToProceed (:2975-3008)
+                } else {
+                    // enqueueLockingRequest (:3084-3113)
+                    let pos: i64 = qfind(&g, k, rid);
+                    if pos >= 0 {
+                        // re-scan of a queued (claimed) request: active again (:3094)
+                        g.q_active[qk(k, pos as u64)] = true;
+                    } else {
+                        insert_q(&mut *g, k, rid, s);
+                    }
+                    if should_wait(&g, k, rid, s) {
+                        // constructWaitingState (:2951-2972) + startWaiting (:828)
+                        let ct: i64 = claimant_txn(&g, k, t);
+                        let hd: bool = claimant_held(&g, k, t);
+                        if ct == t as i64 {
+                            g.ws_kind[r] = 2;   // waitSelf (:2968-2970)
+                        } else {
+                            g.ws_kind[r] = 1;   // waitFor
+                        }
+                        g.ws_txn[r] = ct;
+                        g.ws_held[r] = hd;
+                        waits = true;
+                    } else {
+                        // claimBeforeProceeding (:3224-3261) + recompute (:2938-2940)
+                        let p2: i64 = qfind(&g, k, rid);
+                        g.q_active[qk(k, p2 as u64)] = false;
+                        recompute(&mut *g, k);
+                    }
+                }
+            }
+            if !waits { break; }
+            label wait_entry;
+            // WaitOn (lock_table_waiter.go:150-158) + CurState (:801-819): poll the
+            // waitingState under the key lock until doneWaiting. Push/deadlock/timeout
+            // timers are named omissions (no lost-wakeup surface: notify is fused).
+            loop {
+                let mut st: u64 = 0;
+                lock g2 = lt {
+                    st = g2.ws_kind[r];
+                }
+                if st == 3 { break; }
+            }
+            label wait_done;
+            // resumeScan (:1252): loop back and re-run the scan with notify=true.
+        }
+        label proceed;
+
+        // ---- proceed: acquire (acquireLock :3334) or discharge (requestDone :3953) ----
+        if choose(0..2) == 1 {
+            label acquire;
+            lock g = lt {
+                if g.holders[hk(k, t)] != 0 {
+                    // reacquireLock (:3340-3354): strength = max; the ts-increase
+                    // recompute (:3348-3352) is omitted with timestamps.
+                    if g.holders[hk(k, t)] < s {
+                        g.holders[hk(k, t)] = s;
+                    }
+                } else {
+                    release_txn_requests(&mut *g, k, t);      // :3381
+                    g.holders[hk(k, t)] = s;                  // lockAcquiredOrDiscovered (:2843)
+                    recompute(&mut *g, k);                    // :3429
+                }
+            }
+            acquired = true;
+        } else {
+            label req_done;
+            // requestDone (:3953-4019): claim discharge without acquire; the
+            // removal can free requests blocked behind us (:3990-3996).
+            lock g = lt {
+                let pos: i64 = qfind(&g, k, rid);
+                if pos >= 0 {
+                    remove_slot(&mut *g, k, pos as u64);
+                    recompute(&mut *g, k);
+                }
+            }
+        }
+        label eval;
+
+        // ---- txn finalization releases what this txn holds (tryUpdateLockLocked
+        // :3663-3692). holders[] is per txn: this stands for the whole txn finishing.
+        if acquired {
+            label release;
+            lock g = lt {
+                release_lock(&mut *g, k, t);
+            }
+        }
+    }
+}
+
+// ---- the claim pack (ladder L1-L8, declaration order = consumption order) ------------------
+
+// L1 helpers: slot validity, uniqueness, strength domain, compaction, and the
+// queuedGuard.active ⟺ actively-waiting linkage (:1394, :36-101).
+fn shape_k(g: &KL, k: u64) -> bool {
+    let len: u64 = g.queue_len[k as usize];
+    if len > REQS {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < 3 {
+        let id: i64 = g.queue[qk(k, i)];
+        if i < len {
+            if id < 0 || id >= REQS as i64 {
+                return false;
+            }
+            if g.q_str[qk(k, i)] < 1 || g.q_str[qk(k, i)] > 3 {
+                return false;
+            }
+            let waiting: bool =
+                g.ws_kind[id as usize] == 1 || g.ws_kind[id as usize] == 2;
+            if g.q_active[qk(k, i)] != waiting {
+                return false;
+            }
+            let mut j: u64 = 0;
+            while j < i {
+                if g.queue[qk(k, j)] == id {
+                    return false;
+                }
+                j += 1;
+            }
+        } else if id != -1 {
+            return false;   // compacted: no entries past queue_len
+        }
+        i += 1;
+    }
+    true
+}
+
+invariant queue_shape:
+    forall k in 0..KEYS {
+        shape_k(&lt, k)
+    }
+    && forall r in 0..REQS {
+        !(qfind(&lt, 0, r) >= 0 && qfind(&lt, 1, r) >= 0)
+    };
+
+// L2: adjacent slots ordered by queueOrder.after (:1451-1462): promoting first,
+// then sequence number (arrival order = request id, design §Params).
+fn sorted_k(g: &KL, k: u64) -> bool {
+    let len: u64 = g.queue_len[k as usize];
+    let mut i: u64 = 0;
+    while i + 1 < len {
+        let pa: bool = g.q_prom[qk(k, i)];
+        let pb: bool = g.q_prom[qk(k, i + 1)];
+        let sa: i64 = g.queue[qk(k, i)];
+        let sb: i64 = g.queue[qk(k, i + 1)];
+        // slot i+1 must sort after slot i: (after, :1451)
+        let b_after_a: bool = if pb != pa { pa } else { sb > sa };
+        if !b_after_a {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+invariant queue_sorted:
+    forall k in 0..KEYS {
+        sorted_k(&lt, k)
+    };
+
+// L3 (C1): two different txns hold k ⟹ both Shared (testingAssertCompatibleLockMode
+// :4255-4276; verify :4296-4306; lock/locking.go:117-118).
+invariant holder_compat:
+    forall k in 0..KEYS {
+        forall t1 in 0..TXNS {
+            forall t2 in 0..TXNS {
+                !(t1 < t2
+                    && lt.holders[hk(k, t1)] != 0
+                    && lt.holders[hk(k, t2)] != 0)
+                    || (lt.holders[hk(k, t1)] == 1 && lt.holders[hk(k, t2)] == 1)
+            }
+        }
+    };
+
+// L4 (C4): every active waiter conflicts with a different-txn holder or with an
+// earlier queued slot of ANY txn — the recomputeWaitQueues accumulation condition
+// (:3870-3904), NOT the literal :3173-3208 mirror (see the header note on L4).
+fn blocked(g: &KL, k: u64, i: u64) -> bool {
+    let r: u64 = g.queue[qk(k, i)] as u64;
+    let s: u64 = g.q_str[qk(k, i)];
+    if holder_conflict(g, k, txn_of(r), s) {
+        return true;
+    }
+    let mut j: u64 = 0;
+    while j < i {
+        if conflicts_str(g.q_str[qk(k, j)], s) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+invariant waiter_blocked:
+    forall k in 0..KEYS {
+        forall i in 0..(lt.queue_len[k as usize]) {
+            !lt.q_active[qk(k, i)] || blocked(&lt, k, i)
+        }
+    };
+
+// L5 (C2 refined): no active waiter precedes an inactive claimant of a DIFFERENT
+// txn, and inactive claimants of different txns are mutually compatible
+// (:4218-4237, :3880-3896; same-txn carve-out via the :3196 skip).
+fn prefix_ok(g: &KL, k: u64) -> bool {
+    let len: u64 = g.queue_len[k as usize];
+    let mut i: u64 = 0;
+    while i < len {
+        let mut j: u64 = i + 1;
+        while j < len {
+            let ta: u64 = txn_of(g.queue[qk(k, i)] as u64);
+            let tb: u64 = txn_of(g.queue[qk(k, j)] as u64);
+            if g.q_active[qk(k, i)] && !g.q_active[qk(k, j)] && ta != tb {
+                return false;
+            }
+            if !g.q_active[qk(k, i)] && !g.q_active[qk(k, j)] && ta != tb
+                && conflicts_str(g.q_str[qk(k, i)], g.q_str[qk(k, j)])
+            {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+invariant claim_prefix:
+    forall k in 0..KEYS {
+        prefix_ok(&lt, k)
+    };
+
+// L6 (C3/C6): an active waiter's (kind, txn, held) is exactly claimantTxnFor
+// (:2623-2656): first different-txn holder if any, else the queue head; waitSelf
+// iff the claimant is the own txn (:2567-2574).
+fn claimant_right(g: &KL, k: u64, i: u64) -> bool {
+    let r: u64 = g.queue[qk(k, i)] as u64;
+    let t: u64 = txn_of(r);
+    let ct: i64 = claimant_txn(g, k, t);
+    let hd: bool = claimant_held(g, k, t);
+    let nk: u64 = if ct == t as i64 { 2 } else { 1 };
+    g.ws_kind[r as usize] == nk && g.ws_txn[r as usize] == ct && g.ws_held[r as usize] == hd
+}
+
+invariant claimant_correct:
+    forall k in 0..KEYS {
+        forall i in 0..(lt.queue_len[k as usize]) {
+            !lt.q_active[qk(k, i)] || claimant_right(&lt, k, i)
+        }
+    };
+
+// L7 (C5): waitSelf ⟹ the key has no holders (enum comment :55-62;
+// panic guard :2567-2570).
+invariant waitself_unheld:
+    forall k in 0..KEYS {
+        forall i in 0..(lt.queue_len[k as usize]) {
+            !(lt.q_active[qk(k, i)]
+                && lt.ws_kind[lt.queue[qk(k, i)] as usize] == 2)
+                || n_holders(&lt, k) == 0
+        }
+    };
+
+// L8, THE CRUX (lmgr queue_settled analog): on every unheld key, a run of
+// maybeReleaseCompatibleLockingRequests (:4174) would release NOTHING — every slot
+// in the mutually compatible head prefix is already inactive. A missed release
+// wake, a phantom conflict, or a wrong claimant surfaces here with a shortest trace.
+fn settled(g: &KL, k: u64) -> bool {
+    if n_holders(g, k) > 0 {
+        return true;   // :4182 precondition; held keys are L4/L6's job
+    }
+    let mut mode: u64 = 0;
+    let mut i: u64 = 0;
+    while i < g.queue_len[k as usize] {
+        let m: u64 = g.q_str[qk(k, i)];
+        if mode == 0 {
+            mode = m;
+        } else if conflicts_str(mode, m) {
+            return true;   // the walk stops here (:4218-4225); the tail is untouched
+        }
+        if g.q_active[qk(k, i)] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+invariant queue_settled:
+    forall k in 0..KEYS {
+        settled(&lt, k)
+    };
+
+property waiter_terminates for r in 0..REQS:
+    request[r].at(wait_entry) leads_to request[r].at(wait_done);
+
+expect [] => pass;
+expect [missed_wake] => violates queue_settled;
+expect [no_self_skip] model full => violates claim_prefix;

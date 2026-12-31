@@ -64,6 +64,42 @@
 //     median >= termCache.last().index (raft.go:1030-1040): equivalent, since only this
 //     term's leader appends entries of this term (ElectionSafe).
 // A11 `applied` cursor not modeled; StateMachineSafety is over the committed prefix.
+// A12 No `duplicating` discipline. Every handler is idempotent under redelivery: vote
+//     tally is a per-peer bitmap (RecordVote, tracker/electiontracker.go:30-59), the
+//     match guard makes App handling idempotent (log.go:151-154), MaybeUpdate only
+//     advances (tracker/progress.go:231-238) and commitTo is monotone (log.go:394-407).
+//     Real redelivery comes from retransmission, which A17 models explicitly; TCP does
+//     not duplicate.
+// A13 Replies the recipient cannot act on are not sent (their loss is also subsumed by
+//     the lossy discipline). (a) A VoteResp with granted=false at the candidate's own
+//     term: its only effect in the source is VoteLost -> becomeFollower(r.Term, None)
+//     (raft.go:2215-2218), which keeps the term, does NOT reset Vote (setTerm untouched,
+//     raft.go:1080-1088) and leaves lead at None where campaign already put it — in the
+//     model a candidate and a follower at the same term with the same vote behave
+//     identically, so the transition carries no state. (b) A reject VoteResp to a
+//     candidacy at a stale term: the only effect is the concede path (raft.go:1546-1627),
+//     which the same node reaches from any term-2 VoteReq/App or its own re-campaign.
+// A14 Progress/throttle tables are zeroed whenever a node steps down to FOLLOWER and on
+//     campaign. The source re-initializes Progress at becomeLeader (raft.go:1341-1362)
+//     and the electionTracker per campaign (raft.go:1530-1539); between those points the
+//     tables are never read, so the reset removes no behavior — it only collapses states
+//     that differed in dead cells.
+// A15 The send throttle re-arms only on an informative ack (a reject, or a match advance
+//     past matched[p]). A stale ack's only model effect was the re-arm, and the send it
+//     would unblock has the same digest as the one already sent (A8), so it is a no-op.
+// A16 A heartbeat that changes nothing gets no reply: entry_term == 0, prev_index at the
+//     follower's log tail and no commit advance means the ack's match_index equals what
+//     the leader already recorded (matched[p] == next[p] - 1, MaybeUpdate's only source,
+//     tracker/progress.go:231-238), so the ack is a no-op by A15; dropping it is subsumed
+//     by the lossy discipline. Acks still flow for entry appends, commit advances and
+//     probe replies (prev_index < log_len).
+// A17 Retransmit-on-timeout. The A8 stop-and-wait throttle without a retransmit would
+//     strand a follower whose ack was dropped (the lossy discipline's principal
+//     consequence): tickHeartbeat fires regardless of an outstanding append
+//     (raft.go:1210-1264) and maybeSendAppend re-sends the same content
+//     (raft.go:698-780). The app_timeout arm clears the per-peer throttle so send_app
+//     re-sends the identical App; this is also what makes A12 sound (re-delivery of
+//     identical content is explored here, bounded to one outstanding App per pair).
 //
 // Claims (all safety, over every interleaving):
 //   ElectionSafe          at most one leader per term
@@ -131,7 +167,7 @@ fn median3(a: u64, b: u64, c: u64) -> u64 {
     if hi < c { hi } else if c < lo { lo } else { c }
 }
 
-machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
+machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy) {
     // ---- durable (HardState + entries; survives crash) --------------------------------
     var term: u64 = 0;                     // HardState.Term (raftpb/raft.proto:117)
     var vote: u64 = 0;                     // HardState.Vote; 0 = None, else peer id (raft.proto:118)
@@ -155,10 +191,9 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
         on Msg::VoteReq { term: vterm, from_id, last_index, last_term } => {
             if from_id >= 1 && from_id <= NODES as u64 {
                 if vterm < term {
-                    // stale candidacy: reject with our term (raft.go:1630-1671)
-                    send to node[(from_id - 1) as usize]: Msg::VoteResp {
-                        term, from_id: (n + 1) as u64, granted: false,
-                    };
+                    // stale candidacy: the reject reply's only effect is the concede,
+                    // which the same-term VoteReq/App traffic or the candidate's own
+                    // re-campaign reaches anyway (abstraction A13b; raft.go:1630-1671)
                 } else {
                     if vterm > term {
                         // Step: m.Term > r.Term (raft.go:1546-1627);
@@ -167,6 +202,11 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
                         vote = 0;
                         role = FOLLOWER;
                         lead = 0;
+                        matched = [0; 3];   // progress/throttle tables are dead until the
+                        next = [0; 3];      // next becomeLeader re-init (abstraction A14,
+                        awaiting = [false; 3]; // raft.go:1341-1362)
+                        app_sent = [0; 3];
+                        vote_got = [0; 4];
                     }
                     // grant test (raft.go:1706-1717): (Vote == None && lead == None) ||
                     // Vote == from, and the candidate's log isUpToDate (log.go:508-512)
@@ -178,11 +218,11 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
                         send to node[(from_id - 1) as usize]: Msg::VoteResp {
                             term, from_id: (n + 1) as u64, granted: true,
                         };
-                    } else {
-                        send to node[(from_id - 1) as usize]: Msg::VoteResp {
-                            term, from_id: (n + 1) as u64, granted: false,
-                        };
                     }
+                    // no reject reply at the candidate's own term: its only source effect
+                    // is VoteLost -> becomeFollower(r.Term, None) (raft.go:2215-2218),
+                    // which keeps term and Vote and leaves lead at None — behaviorally
+                    // identical to remaining a candidate here (abstraction A13a)
                 }
             }
         }
@@ -195,6 +235,11 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
                     vote = 0;
                     role = FOLLOWER;
                     lead = 0;
+                    matched = [0; 3];   // dead tables (abstraction A14)
+                    next = [0; 3];
+                    awaiting = [false; 3];
+                    app_sent = [0; 3];
+                    vote_got = [0; 4];
                 } else if vterm == term && role == CANDIDATE && granted
                     && vote_got[from_id as usize] == 0
                 {
@@ -240,7 +285,16 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
                         term = aterm;
                         vote = 0;
                     }
-                    role = FOLLOWER;   // candidates concede (raft.go:2173-2180)
+                    if role != FOLLOWER {
+                        // candidates concede (raft.go:2173-2180); dead tables reset
+                        // (abstraction A14)
+                        matched = [0; 3];
+                        next = [0; 3];
+                        awaiting = [false; 3];
+                        app_sent = [0; 3];
+                        vote_got = [0; 4];
+                    }
+                    role = FOLLOWER;
                     lead = from_id;    // setLead on leader messages (raft.go:2224-2230)
                     if prev_index > log_len
                         || (prev_index > 0 && log_term[prev_index as usize] != prev_term)
@@ -272,13 +326,18 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
                         // commitTo(min(m.Commit, lastIndex)), never regressing
                         // (raft.go:2380-2385; log.go:394-407)
                         let new_commit: u64 = if leader_commit < log_len { leader_commit } else { log_len };
-                        if new_commit > committed {
+                        let commit_moved: bool = new_commit > committed;
+                        if commit_moved {
                             committed = new_commit;
                             aux { committed_mirror[n] = committed; }
                         }
-                        send to node[(from_id - 1) as usize]: Msg::AppResp {
-                            term, from_id: (n + 1) as u64, match_index: matched_to, reject: false,
-                        };
+                        // a no-op tail heartbeat gets no reply: its ack would carry
+                        // match_index == matched[p], a no-op by A15 (abstraction A16)
+                        if entry_term > 0 || commit_moved || prev_index < log_len {
+                            send to node[(from_id - 1) as usize]: Msg::AppResp {
+                                term, from_id: (n + 1) as u64, match_index: matched_to, reject: false,
+                            };
+                        }
                     }
                 }
             }
@@ -291,9 +350,16 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
                     vote = 0;
                     role = FOLLOWER;
                     lead = 0;
+                    matched = [0; 3];   // dead tables (abstraction A14)
+                    next = [0; 3];
+                    awaiting = [false; 3];
+                    app_sent = [0; 3];
+                    vote_got = [0; 4];
                 } else if rterm == term && role == LEADER {
                     let p: usize = (from_id - 1) as usize;
-                    awaiting[p] = false;   // any same-term response re-arms the throttle
+                    if reject || match_index > matched[p] {
+                        awaiting[p] = false;   // an informative response re-arms the
+                    }                          // throttle (abstraction A15)
                     if reject {
                         // MaybeDecrTo, one-entry probe backoff
                         // (tracker/progress.go:253-283; abstraction A3)
@@ -332,10 +398,10 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
                         lead = 0;
                         vote_got = [0; 4];
                         vote_got[n + 1] = 1;
-                        for p in 0..NODES {
-                            matched[p] = 0;
-                            next[p] = 0;
-                        }
+                        matched = [0; 3];   // dead tables (abstraction A14)
+                        next = [0; 3];
+                        awaiting = [false; 3];
+                        app_sent = [0; 3];
                         for p in 0..NODES {
                             if p != n {
                                 send to node[p]: Msg::VoteReq {
@@ -390,6 +456,19 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy, duplicating) {
                                     leader_commit: committed,
                                 };
                             }
+                        }
+                    }
+                }
+                app_timeout => {
+                    // tickHeartbeat fires regardless of an outstanding append
+                    // (raft.go:1210-1264) and maybeSendAppend re-sends the same content
+                    // (raft.go:698-780): clear the per-peer throttle so send_app
+                    // retransmits the identical App (abstraction A17)
+                    if role == LEADER {
+                        let p: usize = choose(0..NODES);
+                        if p != n {
+                            awaiting[p] = false;
+                            app_sent[p] = 0;
                         }
                     }
                 }
