@@ -240,8 +240,10 @@ proc node[i in 0..NODES] {
                         let new_epoch: u64 = if inc { e_epoch + 1 } else { e_epoch };
                         // HB-2 the CPut (storage.go:110-150).
                         expected_stale = liv_expiration(e_word) <= t1;
-                        let new_word: u64 = liv_pack(true, new_epoch, t1 + THRESHOLD, liv_vtag(e_word) + 1);
-                        cas_ok = (cas kv[ui]: e_word => new_word).is_ok();
+                        // hb_word (not new_word): block lets flatten into proc locals by name,
+                        // so the beat and fence arms must not share one (proof facts address them)
+                        let hb_word: u64 = liv_pack(true, new_epoch, t1 + THRESHOLD, liv_vtag(e_word) + 1);
+                        cas_ok = (cas kv[ui]: e_word => hb_word).is_ok();
                         if cas_ok {
                             wrote_epoch = new_epoch;
                         } else {
@@ -287,8 +289,8 @@ proc node[i in 0..NODES] {
                     // FE-1: newLiveness is the old record with only Epoch++
                     // (liveness.go:1027-1030), so the expiration is unchanged — that is what
                     // makes the epoch the fence.
-                    let new_word: u64 = liv_pack(true, liv_epoch(cw) + 1, liv_expiration(cw), liv_vtag(cw) + 1);
-                    let ok: bool = (cas kv[uj]: cw => new_word).is_ok();
+                    let fe_word: u64 = liv_pack(true, liv_epoch(cw) + 1, liv_expiration(cw), liv_vtag(cw) + 1);
+                    let ok: bool = (cas kv[uj]: cw => fe_word).is_ok();
                     if ok {
                         aux { increment_won[widx(j, liv_epoch(cw))] += 1; }
                     } else {
