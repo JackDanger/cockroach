@@ -1,0 +1,752 @@
+// CockroachDB closed timestamps: the per-replica side-transport container, the
+// side-transport Sender/Receiver protocol, and the reader-side get() promotion —
+// modeled in Danger and checked exhaustively.
+//
+// Sources: crdb/ checkout pinned @ 11147ab57483aac4cbd8bf18193ff0492f409db6.
+// Design of record: docs/design/closedts.md (DESIGN-COMPLETE); recon of record:
+// docs/recon/closedts.md (claims 1-5).
+//
+// Transitions and their citations (recon §2-§4 verified each against the tree):
+//   T1 raft_flush      replica_proposal_buf.go:762-811 (propBuf flush/insert
+//                      assigns the raft-transport closed ts, forward-only);
+//                      evaluation/proposal churn between rounds
+//                      (replica_closedts.go:117-136)
+//   T2 raft_apply      replica_app_batch.go:650-682 (applied batch forwards
+//                      RaftClosedTimestamp from the command footer, forward-only,
+//                      ReportOrPanic on regression; app_batch.go:278-282)
+//   T3 bump_gates      replica_closedts.go:83-136 (BumpSideTransportClosed's
+//                      ordered fail chain) -> replica_proposal_buf.go:1000-1015
+//                      (MaybeForwardClosedLocked: evalTracker lower bound and the
+//                      target <= assignedClosedTimestamp no-publish-regression
+//                      gate, :990-1000 comment)
+//   T4 forward         replica_closedts.go:260-291 (sidetransportAccess.forward:
+//                      :275-278 lai<=cur.lai reclassifies to known-applied,
+//                      :279-286 known-applied merges into cur and clears a
+//                      dominated next, :287-289 else merges into next; merge at
+//                      :238-246; regression predicate at :225-236)
+//   T5 publish_round   sidetransport/sender.go:337-508 (publish: :353-357
+//                      seq/snapshot, :359-377 per-policy targets via
+//                      closedts/policy.go:106-124, :400-406 untrack+Removed,
+//                      :423-429 fail untrack+Removed, :432-462 explicit iff
+//                      newly tracked / lai advanced / policy changed, :503 Push)
+//   T6 receive_process sidetransport/receiver.go:235-303 (processUpdate:
+//                      :251-269 Removed forwarded BEFORE consuming — the
+//                      deadlock-avoidance RLock comment is honored by reading
+//                      the stream under its lock and forwarding after release;
+//                      this receiver is the only writer of the stream, so the
+//                      values are stable — :279-282 snapshot re-init, :283-287
+//                      seqnum discipline Fatalf, :291-303 apply)
+//   T7 follower_apply  receiver.go:201-207 -> stores.go:124-136 ->
+//                      replica_closedts.go:166-172 (ForwardSideTransportClosed-
+//                      Timestamp, knownApplied = false); folded into T6's arm —
+//                      in Go the forward runs under the same stream lock on the
+//                      following consume (design §5 T7 simplification)
+//   T8 get_serve       replica_closedts.go:308-374 (get: :319-322 RLock snapshot,
+//                      :324-327 sufficient short-circuit, :329-341 next->cur
+//                      promotion iff next.lai <= appliedLAI, :348-367 receiver
+//                      consult with knownApplied = recLAI <= appliedLAI; callers
+//                      may pass a stale-low appliedLAI, :309-313)
+//
+// Named abstractions (each omission outside the checked core, by name):
+//  A1 Policies: the 19 ctpb buckets collapse to 2 — LAG (policy 0) and LEAD
+//     (policy 1) (ctpb/service.proto:39-80; recon §6). TargetForPolicy
+//     (closedts/policy.go:106-124) becomes LAG -> now - 1 (saturating),
+//     LEAD -> min(now + 1, TS_CAP) on a bounded logical clock.
+//  A2 Timestamps: HLC collapses to a logical counter 0..TS_CAP; only ordering
+//     matters (recon §6).
+//  A3 LAI: values 1..LAI_CAP for live ranges; lai 0 is reserved as the
+//     container's "empty" sentinel (replica_closedts.go:266-269 tests lai != 0),
+//     so applied_lai starts at 1 — a live range has applied its initial entries
+//     before it can leasehold and bump (replica_closedts.go:87 reads that applied
+//     LAI as the bump's). The wire carries added_present so list membership is
+//     never conflated with lai 0.
+//  A4 updatesBuf / rpcConn / taskpacer (sender.go:559-605, 856-1020): the 50-deep
+//     delta buffer and reconnect re-snapshot collapse into Danger's default
+//     FIFO-per-sender mailbox, which already gives the ordered delivery whose
+//     seqnum discipline the receiver asserts (receiver.go:283-287). Stream
+//     teardown/re-snapshot is out of scope (design §9 risk 2).
+//  A5 Lease/merge/destroyed dynamics: the first four fail reasons of
+//     BumpSideTransportClosed (destroyed -> invalid lease -> lease-expiration ->
+//     merge, sender.go:188-213) are choose branches; the last two
+//     (ProposalsInFlight, RequestsEvaluatingBelowTarget) read real model state.
+//  A6 evalTracker: Tracker.LowerBound (tracker/tracker.go:29-73) is one boolean
+//     per range, "a request is evaluating at or below target".
+//  A7 Static topology: leaseholder of range r = node r % NODES
+//     (postgres_group's leader_member idiom); every node holds a replica of every
+//     range. Cross-store same-node followers (sender.go:420-429) collapse into
+//     the single per-(range, node) container; the leaseholder's own replica is
+//     bumped directly with knownApplied = true (replica_closedts.go:138-142).
+//  A8 Range policy per round: the span-config policy of a range is a choose per
+//     publish round, which also exercises the policy-changed explicit-update
+//     path (sender.go:449-454).
+//  A9 The shared clock `now` advances by monotone jump-choose at each publish
+//     round (the hlc model's folded-oracle idiom, findings F2) instead of a
+//     free-running ticker daemon.
+// A10 Param types: NODES and RANGES are usize (the raft model's idiom for index
+//     params); the design text wrote u64. The default (anonymous) model block
+//     carries the mandated smoke shape so the verify command runs it; the
+//     design's larger default is the named model `full`.
+//
+// Claims (recon §5; declaration order = prove consumption order):
+//   container_shape        L1 lemma: non-empty next sits strictly ahead of cur
+//                          (merge semantics, replica_closedts.go:238-246)
+//   stream_lai_leq_applied support: a tracked range's stream LAI never exceeds
+//                          the leaseholder's applied LAI (published lai =
+//                          applied_lai at bump, replica_closedts.go:87; applied
+//                          is forward-only, replica_app_batch.go:650-682)
+//   stream_ts_leq_leader   support: a tracked range's stream closed ts never
+//                          exceeds the leaseholder container's cur.ts (the T3
+//                          publish gate merged it there first,
+//                          replica_closedts.go:140-142)
+//   lai_gating             L2 lemma (recon claim 4): cur never carries an LAI the
+//                          local replica hasn't applied
+//   no_regression          L3 transition (recon claims 1+5): the (lai, ts) pair
+//                          of cur and next never satisfies regression()
+//                          (replica_closedts.go:225-236) and is forward-only
+//                          within one lai; the engine stands in for the
+//                          log.KvExec.Fatalf of replica_closedts.go:294-299
+//   follower_leq_leaseholder L4 invariant (recon claim 2): a follower's cur.ts
+//                          never exceeds the leaseholder container's cur.ts
+//   stream_consistent      L5 invariant (recon claim 3): the receiver's tracked
+//                          set shrinks only via an explicit Removed in flight,
+//                          and a tracked (lai, policy) is the sender's last
+//                          published pair or its explicit update is in flight
+//   get_never_regresses    transition on the served ghost: the ts returned by
+//                          get never regresses across sequential calls
+//                          (replica_closedts.go:304-312 doc comment)
+//
+// Engine commands:
+//   danger check  .../cockroach_closedts.dg -- --max-states 250000
+//       (this phase: exhaust the smoke shape NODES=2 RANGES=1 ROUNDS=1 TS_CAP=2
+//        LAI_CAP=1)
+//   danger check  .../cockroach_closedts.dg --model full -- --max-states ...
+//       (follow-up: the design's exhaust projection NODES=2 RANGES=2 ROUNDS=2
+//        TS_CAP=3 LAI_CAP=2)
+//   DANGER_PROVE_WORK=1000000000 danger prove .../cockroach_closedts.dg
+//       (follow-up: Z3 induction over the lemma ladder; per-claim --only L4.
+//        Note: the publish round's per-range loop repeats interleaving points,
+//        which the prover declines per the cookbook; the loop reads/writes each
+//        range's state once per round.)
+//
+// Verdict rows (this box, danger @ 72435143b):
+//   (filled in by the author lane — see the report at the bottom of the file)
+
+use std::sync::Mutex;
+
+param NODES: usize = 2;    // side-transport nodes; leaseholder of r = node r % NODES
+param RANGES: usize = 2;   // ranges (model blocks cap at 2; 3 deferred per design §2)
+param TS_CAP: u64 = 3;     // logical timestamps 0..TS_CAP (abstraction A2)
+param LAI_CAP: u64 = 2;    // lease applied indexes 1..LAI_CAP (abstraction A3)
+param ROUNDS: u64 = 2;     // publish rounds per sender; bounds in-flight messages
+
+model { NODES = 2; RANGES = 1; ROUNDS = 1; TS_CAP = 2; LAI_CAP = 1;
+    constraint NODES < 4; constraint RANGES < 3;
+    constraint TS_CAP < 5; constraint LAI_CAP < 3; constraint ROUNDS < 4; }
+model full { NODES = 2; RANGES = 2; ROUNDS = 2; TS_CAP = 3; LAI_CAP = 2;
+    constraint NODES < 4; constraint RANGES < 3;
+    constraint TS_CAP < 5; constraint LAI_CAP < 3; constraint ROUNDS < 4; }
+model three { NODES = 3; RANGES = 2; ROUNDS = 2; TS_CAP = 3; LAI_CAP = 2;
+    constraint NODES < 4; constraint RANGES < 3;
+    constraint TS_CAP < 5; constraint LAI_CAP < 3; constraint ROUNDS < 4; }
+
+// ---- indexes ------------------------------------------------------------------------------
+
+fn cidx(r: usize, n: usize) -> usize { r * 3 + n }              // container of (range, node)
+fn rsi(n: usize, s: usize) -> usize { n * 3 + s }               // receiver n's stream from s
+fn pidx(s: usize, n: usize, r: usize) -> usize { (s * 3 + n) * 2 + r } // in-flight counts
+fn sidx(s: usize, r: usize) -> usize { s * 2 + r }              // sender s's published (range)
+
+// ---- the wire -----------------------------------------------------------------------------
+
+// ctpb.Update (ctpb/service.proto:82-140); arrays are range-indexed at the model cap,
+// added_present encodes membership in the AddedOrUpdated list (abstraction A3).
+#[derive(Clone, Copy)]
+enum Wire {
+    Update {
+        from_id: usize,
+        seq: u64,
+        snapshot: bool,
+        removed: [bool; 2],
+        added_present: [bool; 2],
+        added_lai: [u64; 2],
+        added_pol: [u64; 2],
+        closed: [u64; 2],       // lastClosed per policy bucket (LAG, LEAD)
+    },
+}
+
+// ---- shared state --------------------------------------------------------------------------
+
+// T4's container: sidetransportAccess.mu.{cur,next} (replica_closedts.go:189-222).
+// lai 0 = empty (abstraction A3). Level 1: taken under repl (level 2) on the bump
+// path, which is itself taken under sstate (level 3) during publish — the Go lock
+// order trackedMu -> replica.mu -> container (sender.go:337-508,
+// replica_closedts.go:74-143, 260-263).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cont {
+    cur_ts: u64,
+    cur_lai: u64,
+    next_ts: u64,
+    next_lai: u64,
+}
+shared cont: [Mutex<Cont>; 6] level 1 =
+    [Cont { cur_ts: 0, cur_lai: 0, next_ts: 0, next_lai: 0 }; 6];
+
+// Per-range leaseholder-side replica state (written only by leaseholder[r] and by
+// sender bumps, both under replica.mu in Go).
+#[derive(Clone, Copy)]
+struct Repl {
+    assigned_closed: u64,   // propBuf.assignedClosedTimestamp (replica_proposal_buf.go:1006-1015)
+    raft_closed: u64,       // r.mu.state.RaftClosedTimestamp (replica_app_batch.go:650-682)
+    eval_below: bool,       // evalTracker.LowerBound <= target (tracker.go:29-73, abstraction A6)
+    inflight: bool,         // len(r.mu.proposals)>0 || applyingEntries (replica_closedts.go:117-127)
+}
+shared repl: [Mutex<Repl>; 2] level 2 =
+    [Repl { assigned_closed: 0, raft_closed: 0, eval_below: false, inflight: false }; 2];
+
+// shMu.state.LeaseAppliedIndex (replica_closedts.go:87): one atomic word per range —
+// get()'s callers read it without replica.mu (replica_closedts.go:309-313).
+shared applied_lai: [u64; 2] = [1; 2];   // live ranges start at LAI 1 (abstraction A3)
+
+// the shared logical clock, advanced by sender rounds (abstraction A9)
+shared now: u64 = 0;
+
+// Sender.trackedMu.streamState per node (sender.go:99-111); publish holds trackedMu
+// for the whole round (sender.go:353-503).
+#[derive(Clone, Copy)]
+struct SState {
+    tracked_present: [bool; 2],
+    tracked_lai: [u64; 2],
+    tracked_pol: [u64; 2],
+    last_closed: [u64; 2],   // lastClosed per policy bucket
+    seq: u64,                // lastSeqNum (sender.go:353-357)
+}
+shared sstate: [Mutex<SState>; 3] level 3 =
+    [SState { tracked_present: [false; 2], tracked_lai: [0; 2], tracked_pol: [0; 2],
+              last_closed: [0; 2], seq: 0 }; 3];
+
+// incomingStream.mu.streamState per (receiver, sender) pair (receiver.go:177-192);
+// never nested with other model locks (T6 reads it and forwards after release).
+#[derive(Clone, Copy)]
+struct RStream {
+    tracked_present: [bool; 2],
+    tracked_lai: [u64; 2],
+    tracked_pol: [u64; 2],
+    last_closed: [u64; 2],
+    last_seq: u64,
+}
+shared rstream: [Mutex<RStream>; 9] =
+    [RStream { tracked_present: [false; 2], tracked_lai: [0; 2], tracked_pol: [0; 2],
+               last_closed: [0; 2], last_seq: 0 }; 9];
+
+// ---- ghosts (never read by transitions) -----------------------------------------------------
+
+// the sender-book values as of the last SENT update per (sender, range): claims
+// compare receiver state against what was published, not against mid-publish
+// sender state (publish updates its books before the send, sender.go:432-503)
+aux pub_tracked: [bool; 6] = [false; 6];
+aux pub_lai: [u64; 6] = [0; 6];
+aux pub_pol: [u64; 6] = [0; 6];
+// in-flight message counts per (sender, receiver, range), for the L5 disjuncts
+aux removed_pend: [u64; 18] = [0; 18];
+aux added_pend: [u64; 18] = [0; 18];
+// the last ts each reader served (replica_closedts.go:304-312 doc comment's witness)
+aux served: [u64; 2] = [0; 2];
+
+// ---- T4: the container's forward, verbatim ---------------------------------------------------
+
+// closedTimestamp.regression (replica_closedts.go:225-236): illegal iff the lai
+// changes and the ts moves in the opposite direction; equal-lai pairs can't regress.
+fn regression(a_lai: u64, a_ts: u64, b_lai: u64, b_ts: u64) -> bool {
+    if a_lai == b_lai {
+        false
+    } else if a_lai < b_lai {
+        b_ts < a_ts
+    } else {
+        a_ts < b_ts
+    }
+}
+
+// closedTimestamp.merge (replica_closedts.go:238-246): equal lai -> ts.Forward;
+// larger lai -> replace both; smaller lai -> nothing. Pure form: returns the
+// merged (lai, ts); callers assign back (the dialect auto-derefs &mut params).
+fn merge_pair(a_lai: u64, a_ts: u64, b_lai: u64, b_ts: u64) -> (u64, u64) {
+    if a_lai == b_lai {
+        if b_ts > a_ts {
+            (a_lai, b_ts)
+        } else {
+            (a_lai, a_ts)
+        }
+    } else if a_lai < b_lai {
+        (b_lai, b_ts)
+    } else {
+        (a_lai, a_ts)
+    }
+}
+
+// sidetransportAccess.forward (replica_closedts.go:260-291). The assertNoRegression
+// sanity checks of :264-273 (Fatalf at :294-299) are NOT re-checked here — the
+// no_regression transition claim below stands in for them over every interleaving.
+fn ctforward(i: usize, ts: u64, lai: u64, known_applied: bool) {
+    lock c = cont[i] {
+        let mut u_ts: u64 = ts;
+        let mut u_lai: u64 = lai;
+        let mut ka: bool = known_applied;
+        if u_lai <= c.cur_lai {
+            // the caller doesn't know this lai was applied, but we do (:275-278)
+            ka = true;
+        }
+        if ka {
+            // known applied: merge into cur and merge + clear a dominated next (:279-286)
+            if u_lai >= c.next_lai {
+                let m: (u64, u64) = merge_pair(u_lai, u_ts, c.next_lai, c.next_ts);
+                u_lai = m.0;
+                u_ts = m.1;
+                c.next_lai = 0;
+                c.next_ts = 0;
+            }
+            let m2: (u64, u64) = merge_pair(c.cur_lai, c.cur_ts, u_lai, u_ts);
+            c.cur_lai = m2.0;
+            c.cur_ts = m2.1;
+        } else {
+            // not known applied: merge into next (:287-289)
+            let m3: (u64, u64) = merge_pair(c.next_lai, c.next_ts, u_lai, u_ts);
+            c.next_lai = m3.0;
+            c.next_ts = m3.1;
+        }
+    }
+}
+
+// ---- T1/T2: the leaseholder, one per range ----------------------------------------------------
+
+proc leaseholder[r in 0..RANGES] {
+    for _round in 0..(LAI_CAP + ROUNDS) {
+        choose {
+            flush => {
+                label lh_flush;
+                // T1 raft_flush: the raft transport assigns a closed ts at
+                // flush/insert (replica_proposal_buf.go:762-811), forward-only;
+                // evaluation/proposal churn toggles between rounds
+                // (replica_closedts.go:117-136)
+                let t: u64 = load now;
+                lock rp = repl[r] {
+                    if t > rp.assigned_closed {
+                        rp.assigned_closed = t;
+                    }
+                    rp.eval_below = choose(0..2) == 1;
+                    rp.inflight = choose(0..2) == 1;
+                }
+            }
+            apply => {
+                label lh_apply;
+                // T2 raft_apply: one command applies; the batch forwards
+                // RaftClosedTimestamp from the carried footer, forward-only
+                // (replica_app_batch.go:650-682; app_batch.go:278-282)
+                let lai: u64 = load applied_lai[r];
+                if lai < LAI_CAP {
+                    store applied_lai[r] = lai + 1;
+                    lock rp2 = repl[r] {
+                        let f: u64 = choose(rp2.raft_closed..(rp2.assigned_closed + 1));
+                        if f > rp2.raft_closed {
+                            rp2.raft_closed = f;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- T3/T5: the sender, one per node -----------------------------------------------------------
+
+proc sender[n in 0..NODES] {
+    for _round in 0..ROUNDS {
+        label publish;
+        // the clock advances before targets are computed (abstraction A9)
+        let cur_now: u64 = load now;
+        let new_now: u64 = choose(cur_now..(TS_CAP + 1));
+        if new_now != cur_now {
+            store now = new_now;
+        }
+        // TargetForPolicy (closedts/policy.go:106-124; abstraction A1)
+        let tgt_lag: u64 = if new_now > 0 { new_now - 1 } else { 0 };
+        let tgt_lead: u64 = if new_now < TS_CAP { new_now + 1 } else { TS_CAP };
+        let mut m_removed: [bool; 2] = [false; 2];
+        let mut m_added_present: [bool; 2] = [false; 2];
+        let mut m_added_lai: [u64; 2] = [0; 2];
+        let mut m_added_pol: [u64; 2] = [0; 2];
+        let mut seq: u64 = 0;
+        let mut snapshot: bool = false;
+        let mut post_tracked: [bool; 2] = [false; 2];
+        lock ss = sstate[n] {
+            // publish (sender.go:337-508): trackedMu is held for the whole round
+            ss.seq += 1;                       // :353-357
+            seq = ss.seq;
+            snapshot = seq == 1;
+            ss.last_closed[0] = tgt_lag;       // :359-377, per policy bucket
+            ss.last_closed[1] = tgt_lead;
+            for r in 0..RANGES {
+                if r % NODES == n {
+                    // this node leaseholds range r (abstraction A7)
+                    let pol: u64 = choose(0..2);   // the range's policy (abstraction A8)
+                    let target: u64 = if pol == 0 { tgt_lag } else { tgt_lead };
+                    // T3 bump_gates: BumpSideTransportClosed's ordered fail chain
+                    // (replica_closedts.go:83-136); the first four reasons are choose
+                    // branches (abstraction A5), the last two read real state.
+                    let env_fail: bool = choose(0..2) == 1;
+                    let mut ok: bool = !env_fail;
+                    let mut lai: u64 = 0;
+                    if ok {
+                        lock rp = repl[r] {
+                            // ProposalsInFlight (replica_closedts.go:117-127)
+                            // RequestsEvaluatingBelowTarget via MaybeForwardClosedLocked
+                            // (replica_proposal_buf.go:1000-1005)
+                            if rp.inflight || rp.eval_below || target <= rp.assigned_closed {
+                                // the last disjunct is the no-publish-regression gate
+                                // (replica_proposal_buf.go:1006-1015, comment :990-1000)
+                                ok = false;
+                            }
+                            if ok {
+                                // forwardClosedTimestampLocked (replica_proposal_buf.go:1014)
+                                rp.assigned_closed = target;
+                                lai = load applied_lai[r];   // replica_closedts.go:87
+                            }
+                        }
+                    }
+                    if ok {
+                        // the leaseholder's own replica is bumped directly,
+                        // knownApplied = true (replica_closedts.go:138-142)
+                        ctforward(cidx(r, n), target, lai, true);
+                        // AddedOrUpdated iff newly tracked / lai advanced / policy
+                        // changed, else implicit (sender.go:432-462)
+                        if !ss.tracked_present[r] || lai > ss.tracked_lai[r] || pol != ss.tracked_pol[r] {
+                            m_added_present[r] = true;
+                            m_added_lai[r] = lai;
+                            m_added_pol[r] = pol;
+                        }
+                        ss.tracked_present[r] = true;
+                        ss.tracked_lai[r] = lai;
+                        ss.tracked_pol[r] = pol;
+                    } else if ss.tracked_present[r] {
+                        // can't close: untrack and tell the connections (sender.go:423-429)
+                        ss.tracked_present[r] = false;
+                        m_removed[r] = true;
+                    }
+                    post_tracked[r] = ss.tracked_present[r];
+                }
+            }
+        }
+        // Push -> per-conn fan-out (sender.go:503, :856-1020; abstraction A4)
+        for k in 0..NODES {
+            if k != n {
+                send to receiver[k]: Wire::Update {
+                    from_id: n,
+                    seq,
+                    snapshot,
+                    removed: m_removed,
+                    added_present: m_added_present,
+                    added_lai: m_added_lai,
+                    added_pol: m_added_pol,
+                    closed: [tgt_lag, tgt_lead],
+                };
+                aux {
+                    for r in 0..RANGES {
+                        if r % NODES == n {
+                            pub_tracked[sidx(n, r)] = post_tracked[r];
+                            if m_added_present[r] {
+                                pub_lai[sidx(n, r)] = m_added_lai[r];
+                                pub_pol[sidx(n, r)] = m_added_pol[r];
+                                added_pend[pidx(n, k, r)] += 1;
+                            }
+                            if m_removed[r] {
+                                removed_pend[pidx(n, k, r)] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- T6/T7: the receiver, one per node ---------------------------------------------------------
+
+proc receiver[n in 0..NODES] daemon mailbox<Wire> {
+    loop {
+        receive {
+            Wire::Update { from_id: s, seq, snapshot, removed, added_present,
+                           added_lai, added_pol, closed } => {
+                // processUpdate (receiver.go:235-303)
+                let mut fwd_ts: [u64; 2] = [0; 2];
+                let mut fwd_lai: [u64; 2] = [0; 2];
+                // Removed ranges are forwarded BEFORE the message is consumed, with the
+                // pre-update lastClosed — "by definition, the closed timestamps in this
+                // message don't apply to the Removed ranges" (receiver.go:251-269; the
+                // RLock there is Go's deadlock-avoidance with get(): the model reads
+                // under the stream lock and forwards after release, and this receiver is
+                // the stream's only writer, so the values are stable).
+                lock rs = rstream[rsi(n, s)] {
+                    for r in 0..RANGES {
+                        if removed[r] {
+                            // the Go Fatalf of receiver.go:259-261: a removed range must
+                            // be tracked — recon claim 3 in crash form
+                            assert!(rs.tracked_present[r], "removed range was not tracked");
+                            fwd_ts[r] = rs.last_closed[rs.tracked_pol[r] as usize];
+                            fwd_lai[r] = rs.tracked_lai[r];
+                        }
+                    }
+                }
+                for r in 0..RANGES {
+                    if removed[r] {
+                        // ForwardSideTransportClosedTimestamp, knownApplied = false
+                        // (receiver.go:264 -> stores.go:124-136 -> replica_closedts.go:166-172)
+                        ctforward(cidx(r, n), fwd_ts[r], fwd_lai[r], false);
+                    }
+                }
+                // T7's read of the post-consume stream state is folded into the consume
+                // section (design §5 T7: the Go forward runs under the same stream lock).
+                let mut t7_on: [bool; 2] = [false; 2];
+                let mut t7_ts: [u64; 2] = [0; 2];
+                let mut t7_lai: [u64; 2] = [0; 2];
+                lock rs2 = rstream[rsi(n, s)] {
+                    if snapshot {
+                        // snapshots re-initialize the stream state (receiver.go:279-282)
+                        rs2.tracked_present = [false; 2];
+                        rs2.tracked_lai = [0; 2];
+                        rs2.tracked_pol = [0; 2];
+                        rs2.last_closed = [0; 2];
+                    } else {
+                        // the seqnum discipline the stream Fatalfs on
+                        // (receiver.go:283-287) — the gRPC stream's ordered delivery,
+                        // here the FIFO mailbox (abstraction A4)
+                        assert!(seq == rs2.last_seq + 1, "side-transport message seq gap");
+                    }
+                    rs2.last_seq = seq;
+                    // apply added/removed/closedTimestamps (receiver.go:291-303)
+                    for r in 0..RANGES {
+                        if added_present[r] {
+                            rs2.tracked_present[r] = true;
+                            rs2.tracked_lai[r] = added_lai[r];
+                            rs2.tracked_pol[r] = added_pol[r];
+                        }
+                        if removed[r] {
+                            rs2.tracked_present[r] = false;
+                        }
+                    }
+                    rs2.last_closed[0] = closed[0];
+                    rs2.last_closed[1] = closed[1];
+                    aux {
+                        for r in 0..RANGES {
+                            if removed[r] {
+                                removed_pend[pidx(s, n, r)] -= 1;
+                            }
+                            if added_present[r] {
+                                added_pend[pidx(s, n, r)] -= 1;
+                            }
+                        }
+                    }
+                    // T7 follower_apply: every tracked range's closed ts goes to the
+                    // local container, knownApplied = false (receiver.go:201-207 ->
+                    // stores.go:124-136 -> replica_closedts.go:166-172)
+                    for r in 0..RANGES {
+                        if rs2.tracked_present[r] {
+                            t7_on[r] = true;
+                            t7_ts[r] = rs2.last_closed[rs2.tracked_pol[r] as usize];
+                            t7_lai[r] = rs2.tracked_lai[r];
+                        }
+                    }
+                }
+                for r in 0..RANGES {
+                    if t7_on[r] {
+                        ctforward(cidx(r, n), t7_ts[r], t7_lai[r], false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- T8: the reader, one per range, on a follower node -----------------------------------------
+
+proc reader[r in 0..RANGES] {
+    let f: usize = (r + 1) % NODES;   // a follower replica (recon §1: follower reads)
+    let l: usize = r % NODES;         // its leaseholder — the stream get() consults
+    for _round in 0..(ROUNDS + 1) {
+        label get_serve;
+        // callers may pass an appliedLAI lower than a previous caller's
+        // (replica_closedts.go:309-313)
+        let al: u64 = load applied_lai[r];
+        let apl: u64 = choose(0..(al + 1));
+        // the sufficient hint (:324-327): 0 = empty, 1 = "ts 1 suffices"
+        let suff: u64 = choose(0..2);
+        let i: usize = cidx(r, f);
+        // get(): the RLock snapshot (replica_closedts.go:319-322)
+        let mut cur_ts: u64 = 0;
+        let mut nxt_ts: u64 = 0;
+        let mut nxt_lai: u64 = 0;
+        lock c = cont[i] {
+            cur_ts = c.cur_ts;
+            nxt_ts = c.next_ts;
+            nxt_lai = c.next_lai;
+        }
+        let mut serve: u64 = cur_ts;
+        let mut consult: bool = true;
+        if suff != 0 && suff <= cur_ts {
+            consult = false;                 // sufficient short-circuit (:324-327)
+        } else if nxt_lai != 0 {
+            if nxt_lai > apl {
+                // the local replica hasn't caught up; the receiver can only have an
+                // even higher LAI (:333-336)
+                consult = false;
+            } else {
+                // the replica has caught up: promote next to cur (:338-341)
+                ctforward(i, nxt_ts, nxt_lai, true);
+                lock c2 = cont[i] {
+                    serve = c2.cur_ts;
+                }
+                if suff != 0 && suff <= serve {
+                    consult = false;
+                }
+            }
+        }
+        if consult {
+            // GetClosedTimestamp from the leaseholder's stream
+            // (:348-367 -> receiver.go:216-230); empty when the range is untracked
+            let mut rec_ts: u64 = 0;
+            let mut rec_lai: u64 = 0;
+            lock rs4 = rstream[rsi(f, l)] {
+                if rs4.tracked_present[r] {
+                    rec_ts = rs4.last_closed[rs4.tracked_pol[r] as usize];
+                    rec_lai = rs4.tracked_lai[r];
+                }
+            }
+            if rec_ts > serve {
+                // forward-merge with knownApplied = recLAI <= appliedLAI (:363-367)
+                ctforward(i, rec_ts, rec_lai, rec_lai <= apl);
+                lock c3 = cont[i] {
+                    serve = c3.cur_ts;
+                }
+            }
+        }
+        aux {
+            served[r] = serve;
+        }
+    }
+}
+
+// ---- the invariant ladder (declaration order = prove consumption order) -----------------------
+
+// L1 (lemma): a non-empty next sits strictly ahead of cur — purely local to T4's
+// merge semantics (replica_closedts.go:238-246, 275-289).
+lemma container_shape by ():
+    forall r in 0..RANGES {
+        forall n in 0..NODES {
+            cont[cidx(r, n)].next_lai == 0
+                || cont[cidx(r, n)].next_lai > cont[cidx(r, n)].cur_lai
+                || (cont[cidx(r, n)].next_lai == cont[cidx(r, n)].cur_lai
+                    && cont[cidx(r, n)].next_ts >= cont[cidx(r, n)].cur_ts)
+        }
+    };
+
+// Support lemma: a range tracked on a stream carries an LAI the leaseholder had
+// already applied when it published (replica_closedts.go:87), and applied LAI is
+// forward-only (replica_app_batch.go:650-682).
+lemma stream_lai_leq_applied by ():
+    forall n in 0..NODES {
+        forall s in 0..NODES {
+            forall r in 0..RANGES {
+                !rstream[rsi(n, s)].tracked_present[r]
+                    || rstream[rsi(n, s)].tracked_lai[r] <= applied_lai[r]
+            }
+        }
+    };
+
+// Support lemma: a range tracked on a stream has its closed ts bounded by the
+// leaseholder container's cur.ts — the T3 gate published only what the bump first
+// merged into the leader's own cur (replica_proposal_buf.go:1000-1015,
+// replica_closedts.go:138-142), and a tracked range was never published at a
+// target its bump failed (sender.go:423-429 untracks it).
+lemma stream_ts_leq_leader by ():
+    forall n in 0..NODES {
+        forall s in 0..NODES {
+            forall r in 0..RANGES {
+                !rstream[rsi(n, s)].tracked_present[r]
+                    || rstream[rsi(n, s)].last_closed[rstream[rsi(n, s)].tracked_pol[r] as usize]
+                        <= cont[cidx(r, r % NODES)].cur_ts
+            }
+        }
+    };
+
+// L2 (lemma, recon claim 4): cur never carries an LAI the local replica hasn't
+// applied — the known-applied bump path (replica_closedts.go:138-142, 275-286) and
+// get()'s promotion guard (:333-341) are the only sources of cur.
+lemma lai_gating by container_shape, stream_lai_leq_applied:
+    forall r in 0..RANGES {
+        forall n in 0..NODES {
+            cont[cidx(r, n)].cur_lai <= applied_lai[r]
+        }
+    };
+
+// L3 (transition, recon claims 1+5): across every step the (lai, ts) pair of cur
+// and of next never satisfies regression() (replica_closedts.go:225-236), and
+// within one lai the ts is forward-only. The engine stands in for the
+// log.KvExec.Fatalf of replica_closedts.go:294-299.
+transition no_regression:
+    forall r in 0..RANGES {
+        forall n in 0..NODES {
+            !regression(
+                old.cont[cidx(r, n)].cur_lai, old.cont[cidx(r, n)].cur_ts,
+                cont[cidx(r, n)].cur_lai, cont[cidx(r, n)].cur_ts)
+                && !regression(
+                    old.cont[cidx(r, n)].next_lai, old.cont[cidx(r, n)].next_ts,
+                    cont[cidx(r, n)].next_lai, cont[cidx(r, n)].next_ts)
+                && (old.cont[cidx(r, n)].cur_lai != cont[cidx(r, n)].cur_lai
+                    || old.cont[cidx(r, n)].cur_ts <= cont[cidx(r, n)].cur_ts)
+                && (cont[cidx(r, n)].next_lai == 0
+                    || old.cont[cidx(r, n)].next_lai != cont[cidx(r, n)].next_lai
+                    || old.cont[cidx(r, n)].next_ts <= cont[cidx(r, n)].next_ts)
+        }
+    };
+
+// L4 (invariant, recon claim 2): a follower's cur.ts never exceeds the leaseholder
+// container's cur.ts — T5 publishes only targets that passed the T3 gate and were
+// merged into the leader's cur (replica_proposal_buf.go:1000-1015,
+// replica_closedts.go:140-142); T6/T7/T8 deliver a subset of what was published.
+invariant follower_leq_leaseholder:
+    forall r in 0..RANGES {
+        forall n in 0..NODES {
+            cont[cidx(r, n)].cur_ts <= cont[cidx(r, r % NODES)].cur_ts
+        }
+    };
+
+// L5 (invariant, recon claim 3): the receiver's tracked set shrinks only via an
+// explicit Removed still in flight, and a tracked range's (lai, policy) is the
+// sender's last published pair or its explicit AddedOrUpdated is still in flight
+// (sender.go:400-406, 432-462; receiver.go:220-258). pub_* ghosts record the books
+// as of the last SENT update, so a mid-publish sender (books updated, send not yet
+// made, sender.go:432-503) cannot falsify the match.
+invariant stream_consistent:
+    forall n in 0..NODES {
+        forall s in 0..NODES {
+            forall r in 0..RANGES {
+                (!rstream[rsi(n, s)].tracked_present[r]
+                    || pub_tracked[sidx(s, r)]
+                    || removed_pend[pidx(s, n, r)] > 0)
+                    && (!rstream[rsi(n, s)].tracked_present[r]
+                        || (rstream[rsi(n, s)].tracked_lai[r] == pub_lai[sidx(s, r)]
+                            && rstream[rsi(n, s)].tracked_pol[r] == pub_pol[sidx(s, r)])
+                        || added_pend[pidx(s, n, r)] > 0)
+            }
+        }
+    };
+
+// The served ghost: the ts get() returns never regresses across sequential calls
+// (replica_closedts.go:304-312 doc comment) — one reader per range is the caller.
+transition get_never_regresses:
+    forall r in 0..RANGES {
+        old.served[r] <= served[r]
+    };
+
+expect [] => pass;
+
+// ---- author-lane report ----------------------------------------------------------------------
+// (appended after the runs; see the header "Verdict rows" slot)

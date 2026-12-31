@@ -1,0 +1,859 @@
+// CockroachDB range split/merge ring model, in Danger, checked exhaustively.
+//
+// Source: crdb/ @ 11147ab57483aac4cbd8bf18193ff0492f409db6. Recon:
+// docs/recon/splitmerge.md (RECON-COMPLETE); design: docs/design/splitmerge.md
+// (DESIGN-COMPLETE, L0-L5 ladder). The modeled surface is the keyspace ring's
+// cooldown under admin split and admin merge: descriptor CPut optimistic
+// concurrency, trigger evaluation, RHS freeze/blocker, atomic apply under
+// s.mu, and abort/unfreeze — over every interleaving of a split orchestrator,
+// a merge orchestrator, and a request path that must never be served by a
+// frozen or merged-away RHS:
+//
+//   AdminSplit / splitTxnAttempt   replica_command.go:335-464, :197-275
+//                                  validate, prepareSplitDescs (:170-195), one KV txn:
+//                                  CPut LHS expected current (:210-213), CPut RHS
+//                                  expected-nil (:247), EndTxn{SplitTrigger} (:258-273)
+//   splitTrigger                   cmd_end_transaction.go:1155-1237   eval asserts local
+//                                  desc bounds == (Left.Start, Right.End) (:1167-1174)
+//   Store.SplitRange               store_split.go:433-493             under s.mu: shorten
+//                                  LHS end->splitKey, mark RHS initialized (:486-490);
+//                                  validateAndPrepareSplit :67-160
+//   runMergeTxn                    replica_command.go:721-1003        prepareMergeDescs
+//                                  (:818-857): left end->RHS.end, IncrementGeneration
+//                                  past RHS (:836-841); CPut both descs (:918-922),
+//                                  EndTxn{MergeTrigger} (:928-937); txn record pinned to
+//                                  LHS (:902-914, range-merges.md:238-262)
+//   mergeTrigger                   cmd_end_transaction.go:1586-1717   asserts local
+//                                  leftDesc matches expected (:1601-1610), RHS matches
+//                                  (:1612-1621)
+//   Subsume                        batcheval/cmd_subsume.go:48-264    freeze RHS: mu,
+//                                  raftMu, remove from replicasByKey (:134-144), insert
+//                                  ReplicaPlaceholder (:146-166), park replica pointer
+//   merge blocker                  replica.go:647-649, :2388-2497     mergeTxnID /
+//                                  mergeComplete; shouldWaitForPendingMerge
+//   handleMergeInProgressError     replica_send.go:895-937            block on
+//                                  mergeComplete, THEN RangeMetadataConflictError
+//                                  (design F1 fix), client retry re-evaluates location
+//                                  (replica_command.go:1129-1188)
+//   Store.MergeRange               store_merge.go:132-262             under s.mu: extend
+//                                  LHS end->RHS end (:178-186), remove RHS (:210-220),
+//                                  placeholder lifecycle (:155-166, :229-235)
+//   destroyReplica                 replica_gc_queue.go:268-414        folded into the
+//                                  merge apply step (named abstraction 9)
+//
+// Named abstractions (each omission outside the checked core, by name; design §Scope):
+//   1. Single store, single apply step: replicasByKey is modeled once; per-replica
+//      application collapses into one apply step per committed txn under the store
+//      lock (one atomic Pebble batch, store_split.go:166-291,
+//      replica_app_batch.go:214-244; DoTimelyApplicationToAllReplicas
+//      cmd_end_transaction.go:1586-1597). Replica-to-replica apply skew carries no
+//      ring-level interleaved state.
+//   2. MVCC stats coherent (batcheval/split_stats_helper.go): abstracted away.
+//   3. Snapshot/delay helpers are environment (split_delay_helper.go:75-203,
+//      split_trigger_helper.go:57-104, store_snapshot.go:386-450): timing only.
+//   4. Lease/lock-table handoff inside the apply step (store_split.go:451-474)
+//      runs under s.mu: no new interleavings at this granularity.
+//   5. RangeID is a monotone counter (store.go:3216) allocated at txn commit;
+//      the modeled anti-ABA primitive is generation (range-merges.md:472-556),
+//      and ids are never reused, so the classic uninitialized-RHS phantom race
+//      (cmd_end_transaction.go:1063-1140, splitPreApply's rhsDestroyed branch
+//      store_split.go:166-291) is unreachable here — it needs RangeID reuse.
+//   6. Meta addressing folded into descriptors (addressing.go:30-44,
+//      replica_command.go:3254-3275): the kv view IS the meta2 copy.
+//   7. Commit-wait / parallel-commit preconditions assumed
+//      (cmd_end_transaction.go:451-456, :893-897).
+//   8. Txn record pinned to LHS (replica_command.go:218-235, :744-763): triggers
+//      always evaluate on the LHS range.
+//   9. GC destroy (replica_gc_queue.go:268-414, kvstorage/destroy.go:221-259) is
+//      folded into the merge apply step: the RHS slot is emptied atomically with
+//      the apply. This narrows the envelope — a request arriving between the real
+//      apply and the real destroy finds the replica by RangeID, sees mergeComplete
+//      closed and gets the same retry error the model's id-lookup miss gives.
+//
+// Modeling decisions (deviations from a naive reading, each deliberate):
+//   - TWO VIEWS, as in the sources: `kv` is the descriptor store the txn CPuts
+//     land on atomically (the txn commit + trigger eval is ONE step: EndTxn with
+//     a trigger evaluates as part of the commit, and the trigger's descriptor
+//     asserts, cmd_end_transaction.go:1167-1174 and :1601-1621, are revalidated
+//     there as shape+generation checks). `bt` is the store's replicasByKey btree,
+//     mutated only at Subsume and at the replicated applies under s.mu.
+//   - RAFT ORDER AS A POLL: applies of committed triggers on one store are
+//     Raft-log ordered, so each apply polls until the btree shows the descriptor
+//     generation its own txn committed against. Any interleaving that would
+//     skip an earlier-committed apply simply has the poll wait — the commit-time
+//     CPut revalidation makes every other order impossible (a conflicting txn
+//     committed in between fails the expected-generation check and aborts).
+//   - ABORT IS A LIVE ARM: a merge txn that loses the CPut race after Subsume
+//     unfreezes the RHS (placeholder out, blocker cleared, replica reinstated —
+//     replica.go:2388-2497 on an aborted merge txn). This is the abort/unfreeze
+//     path the design scope requires.
+//   - SUBSUME READS THE BTREE, SPURIOUSLY FAILING WHEN IT LAGS: a split committed
+//     but not yet applied leaves the btree generation behind the kv one, and the
+//     modeled Subsume declines (round ends) where the real serializable txn
+//     would see post-split state. Envelope narrowing, named: the dropped runs
+//     are prefixes of runs where the merge orchestrator starts after the pending
+//     apply lands, which the round loop reaches.
+//   - READER BLOCKS BY POLLING (design F1): handleMergeInProgressError waits for
+//     mergeComplete before returning the retry error. mergeComplete-closed IS
+//     blocker-cleared (apply or abort), so the poll is the channel wait; the
+//     blocked reader cannot proceed until the merger finishes the round, which
+//     weak fairness guarantees (the merger never waits on the reader).
+//   - BOUNDED ROUNDS: each orchestrator runs ROUNDS_S/ROUNDS_M attempts and the
+//     reader ROUNDS_R requests (bounded-environment tier: every bounded run is a
+//     prefix of a real run, so any violation found is real). One round per
+//     orchestrator still pairs the split and the merge in every interleaved
+//     order — split-then-merge (CPut-loser aborts), merge-then-split (apply
+//     ordering), and the concurrent subsume race; a second round only re-pairs
+//     the same shapes. GEN_MAX caps the anti-ABA counter domain, not the shape
+//     of any run.
+//   - SLOTS = 3 with a sorted live-prefix layout: split inserts, merge compacts,
+//     both inside one locked step. bt live can never need a 4th slot (bt grows
+//     only at a split apply, only one split is ever outstanding, and the kv
+//     ndescs < 3 guard at split init bounds commits); split apply asserts the
+//     free slot to catch any hole in that argument.
+//
+// What is checked, over every interleaving of the three procs:
+//   invariants (safety, every reachable state):
+//     ring_coverage             C1: live replicas + placeholders partition
+//                               [0,KEYS): no gap, no overlap
+//     kv_coverage               C1 meta side: the descriptor store partitions
+//                               the keyspace too
+//     placeholder_only_in_merge C3/design F2: placeholders exist only during a
+//                               merge freeze, blocked, on the merge span
+//                               (store_merge.go:155-166, :229-235)
+//     merge_atomic              C3: mid-merge the span stays covered; outside a
+//                               merge there is no placeholder and no blocker
+//     split_no_ghost            C2/L3: between split commit and split apply the
+//                               span is covered by the old replica or the two
+//                               halves — never by neither (no ghost range)
+//   transitions (every step):
+//     gen_monotonic             C2 anti-ABA: same id => generation never
+//                               decreases (range-merges.md:472-556)
+//     serve_legal               C4/C5: a served request sees a live, unblocked
+//                               replica whose CURRENT descriptor covers the key
+//   asserts (panics, every run):
+//     serve on a merge-blocked replica is a panic (C4, replica_send.go:895-937)
+//     split/merge apply descriptor drift is a panic (validateAndPrepareSplit
+//                               store_split.go:67-160 analogues)
+//   property (liveness, weak fairness default):
+//     reader_unblocked          a merge-blocked reader eventually reaches the
+//                               retry point (replica_send.go:895-937 wait ends)
+//
+// Engine commands:
+//   danger check .../cockroach_splitmerge.dg -- --max-states 250000
+//       (this phase: exhaustive smoke; RESULT line recorded below after the run)
+//   DANGER_PROVE_WORK=1000000000 danger prove .../cockroach_splitmerge.dg
+//       (FOLLOW-UP phase: Z3 induction over the lemma ladder, seed
+//       cockroach_splitmerge.proof; not run in this phase — no prove-storm)
+
+use std::sync::Mutex;
+
+const KEYS: u64 = 4;        // keyspace is [0, KEYS); two initial ranges [0,2), [2,4)
+param GEN_MAX: u64 = 3;     // generation cap (anti-ABA counter domain, not a run shape)
+param ROUNDS_S: u64 = 1;    // admin split attempts
+param ROUNDS_M: u64 = 1;    // admin merge attempts
+param ROUNDS_R: u64 = 2;    // reader requests
+
+model {
+    GEN_MAX = 3; ROUNDS_S = 1; ROUNDS_M = 1; ROUNDS_R = 2;
+    constraint GEN_MAX < 8;
+    constraint ROUNDS_S < 5;
+    constraint ROUNDS_M < 5;
+    constraint ROUNDS_R < 6;
+}
+
+const K_EMPTY: u64 = 0;
+const K_REPLICA: u64 = 1;
+const K_PLACEHOLDER: u64 = 2;
+const KV_MISS: u64 = 3;   // kv_find miss: descriptor slots are indexed 0..2
+const MISS: u64 = 4;        // find_slot miss: btree slots are indexed 0..3 (kv uses KV_MISS)
+
+// One btree slot or descriptor: (start, end, RangeID, generation) plus the
+// store-local kind and the merge blocker (replica.mu.mergeTxnID,
+// replica.go:647-649). kind: EMPTY (no replica), REPLICA (initialized),
+// PLACEHOLDER (ReplicaPlaceholder, merge freeze only — design F2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    start: u64,
+    end: u64,
+    gen: u64,
+    id: u64,
+    kind: u64,
+    blocker: bool,
+}
+
+const ZERO_SLOT: Slot = Slot { start: 0, end: 0, gen: 0, id: 0, kind: K_EMPTY, blocker: false };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Bt {
+    slots: [Slot; 4],   // live slots (REPLICA/PLACEHOLDER) are a sorted prefix
+}
+
+// the store's replicasByKey (btree of initialized replicas + placeholders)
+shared bt: Mutex<Bt> level 1 = Bt { slots: [
+    Slot { start: 0, end: 2, gen: 1, id: 1, kind: K_REPLICA, blocker: false },
+    Slot { start: 2, end: 4, gen: 1, id: 2, kind: K_REPLICA, blocker: false },
+    ZERO_SLOT,
+    ZERO_SLOT,
+] };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Kv {
+    descs: [Slot; 3],   // kind is only EMPTY/REPLICA; blocker always false
+    next_id: u64,       // AllocateRangeID (store.go:3216), monotone
+}
+
+// the descriptor store the txns CPut (local descriptor keys + meta2 folded,
+// named abstraction 6)
+shared kv: Mutex<Kv> level 1 = Kv {
+    descs: [
+        Slot { start: 0, end: 2, gen: 1, id: 1, kind: K_REPLICA, blocker: false },
+        Slot { start: 2, end: 4, gen: 1, id: 2, kind: K_REPLICA, blocker: false },
+        ZERO_SLOT,
+    ],
+    next_id: 3,
+};
+
+// ghost witnesses for the commit->apply windows (never read by transitions):
+// a split/merge txn has committed in kv and its replicated apply is outstanding.
+aux split_pending: bool = false;
+aux split_lo: u64 = 0;
+aux split_hi: u64 = 0;
+aux merge_pending: bool = false;
+aux merge_lo: u64 = 0;
+aux merge_hi: u64 = 0;
+// serve witness for the serve_legal transition claim (C4/C5)
+aux served_just: bool = false;
+aux served_id: u64 = 0;
+aux served_key: u64 = 0;
+
+// ---- helpers (pure; used by transitions and predicates alike) -----------------------------
+
+fn find_slot(g: &Bt, id: u64) -> u64 {
+    let mut j: u64 = MISS;
+    for i in 0..4u64 {
+        if g.slots[i as usize].kind != K_EMPTY && g.slots[i as usize].id == id {
+            j = i;
+        }
+    }
+    j
+}
+
+fn kv_find(v: &Kv, id: u64) -> u64 {
+    let mut j: u64 = KV_MISS;
+    for i in 0..3u64 {
+        if v.descs[i as usize].kind == K_REPLICA && v.descs[i as usize].id == id {
+            j = i;
+        }
+    }
+    j
+}
+
+fn kv_ndescs(v: &Kv) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..3u64 {
+        if v.descs[i as usize].kind == K_REPLICA {
+            n = i + 1;
+        }
+    }
+    n
+}
+
+fn slot_live(g: &Bt, i: u64) -> bool {
+    g.slots[i as usize].kind == K_REPLICA || g.slots[i as usize].kind == K_PLACEHOLDER
+}
+
+fn bt_nlive(g: &Bt) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..4u64 {
+        if slot_live(g, i) {
+            n = i + 1;
+        }
+    }
+    n
+}
+
+// the span [lo,hi) is partitioned by live btree slots: some live slot starts at
+// lo and the adjacency chain reaches hi exactly
+fn span_covered_bt(g: &Bt, lo: u64, hi: u64) -> bool {
+    let mut cur: u64 = lo;
+    let mut started: bool = false;
+    let mut reached: bool = false;
+    for i in 0..4u64 {
+        if slot_live(g, i) && g.slots[i as usize].start == cur && !reached {
+            started = true;
+            cur = g.slots[i as usize].end;
+            if cur == hi {
+                reached = true;
+            }
+        }
+    }
+    started && reached
+}
+
+// C1 for the btree: live slots (replicas + placeholders) partition [0,KEYS)
+fn bt_covers_all(g: &Bt) -> bool {
+    let n: u64 = bt_nlive(g);
+    if n == 0 {
+        return false;
+    }
+    if g.slots[0].start != 0 {
+        return false;
+    }
+    if g.slots[(n - 1) as usize].end != KEYS {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i + 1 < n {
+        if g.slots[i as usize].end != g.slots[(i + 1) as usize].start {
+            return false;
+        }
+        i += 1;
+    }
+    for i in 0..4u64 {
+        if slot_live(g, i) != (i < n) {
+            return false;
+        }
+    }
+    true
+}
+
+// C1 for the descriptor store
+fn kv_covers_all(v: &Kv) -> bool {
+    let n: u64 = kv_ndescs(v);
+    if n == 0 {
+        return false;
+    }
+    if v.descs[0].start != 0 {
+        return false;
+    }
+    if v.descs[(n - 1) as usize].end != KEYS {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i + 1 < n {
+        if v.descs[i as usize].end != v.descs[(i + 1) as usize].start {
+            return false;
+        }
+        i += 1;
+    }
+    for i in 0..3u64 {
+        if (v.descs[i as usize].kind == K_REPLICA) != (i < n) {
+            return false;
+        }
+    }
+    true
+}
+
+fn no_placeholder_or_blocker(g: &Bt) -> bool {
+    let mut ok: bool = true;
+    for i in 0..4u64 {
+        if g.slots[i as usize].kind == K_PLACEHOLDER || g.slots[i as usize].blocker {
+            ok = false;
+        }
+    }
+    ok
+}
+
+// DistSender descriptor lookup: cache -> meta2, folded into one read of the
+// descriptor store (replica_command.go:1129-1188). Returns the RangeID whose
+// descriptor covers the key, 0 when none does (never, while kv_coverage holds).
+fn route(rk: u64) -> u64 {
+    let mut id: u64 = 0;
+    lock v = kv {
+        for i in 0..3u64 {
+            if v.descs[i as usize].kind == K_REPLICA
+                && v.descs[i as usize].start <= rk && rk < v.descs[i as usize].end
+            {
+                id = v.descs[i as usize].id;
+            }
+        }
+    }
+    id
+}
+
+// One Store.Send attempt (replica_send.go:624-630): the store resolves the
+// RangeID the client's cache named and checks the request against the LIVE
+// descriptor — a stale cache can only produce an error, never a wrong serve.
+// Outcomes: 1 served, 2 merge-blocked, 3 retry-class error.
+fn send_req(rk: u64, id: u64) -> u64 {
+    let mut outcome: u64 = 3;
+    lock g = bt {
+        let j: u64 = find_slot(&g, id);
+        if j == MISS {
+            outcome = 3; // replica gone (merged away): NotLeaseHolder-class error, retry
+        } else if g.slots[j as usize].kind == K_PLACEHOLDER {
+            if g.slots[j as usize].blocker {
+                outcome = 2; // merge in progress: wait on mergeComplete
+            } else {
+                outcome = 3;
+            }
+        } else if g.slots[j as usize].kind == K_REPLICA
+            && g.slots[j as usize].start <= rk && rk < g.slots[j as usize].end
+        {
+            // C4/C5: served by a live replica whose CURRENT descriptor covers the
+            // key — never by a merge-blocked one (replica_send.go:895-937)
+            assert!(!g.slots[j as usize].blocker, "request served by a merge-blocked replica");
+            aux {
+                served_just = true;
+                served_id = id;
+                served_key = rk;
+            }
+            outcome = 1;
+        } else {
+            outcome = 3; // RangeKeyMismatchError: stale cache, refresh and retry
+        }
+    }
+    outcome
+}
+
+// ---- procs -----------------------------------------------------------------------------------
+
+// AdminSplit orchestrator (replica_command.go:335-578). One KV txn whose
+// commit + trigger eval is one step; the replicated apply is a later,
+// Raft-ordered step.
+proc splitter {
+    let mut tid: u64 = 0;
+    let mut tstart: u64 = 0;
+    let mut tend: u64 = 0;
+    let mut tgen: u64 = 0;
+    let mut sk: u64 = 0;
+    let mut nid: u64 = 0;
+    let mut committed: bool = false;
+    for _round in 0..ROUNDS_S {
+        label s_begin;
+        committed = false;
+        // S0 init (replica_command.go:335-464): pick a range with room to split,
+        // validate the split key is strictly inside it (prepareSplitDescs :170-195)
+        let mut go: bool = false;
+        lock v = kv {
+            let i: u64 = choose(0..3);
+            if v.descs[i as usize].kind == K_REPLICA
+                && v.descs[i as usize].gen < GEN_MAX
+                && v.descs[i as usize].start + 2 <= v.descs[i as usize].end
+                && kv_ndescs(&v) < 3
+            {
+                tid = v.descs[i as usize].id;
+                tstart = v.descs[i as usize].start;
+                tend = v.descs[i as usize].end;
+                tgen = v.descs[i as usize].gen;
+                sk = choose(tstart + 1..tend);
+                go = true;
+            }
+        }
+        if !go {
+            continue;
+        }
+        label s_commit;
+        // S1 txn + S2 trigger, one atomic KV commit (splitTxnAttempt :197-275,
+        // splitTrigger cmd_end_transaction.go:1155-1237): CPut LHS expected the
+        // descriptor init read (:210-213); a changed descriptor aborts the txn
+        // (ConditionFailedError; the :663-719 retry wrapper is a later round)
+        lock v = kv {
+            let j: u64 = kv_find(&v, tid);
+            if j < KV_MISS && v.descs[j as usize].gen == tgen {
+                nid = v.next_id;
+                v.next_id += 1;
+                // left end->sk, IncrementGeneration; right inherits the bumped
+                // generation (:185-193); splitRangeAddressing (:252) keeps the
+                // descriptor store sorted
+                v.descs[j as usize].end = sk;
+                v.descs[j as usize].gen = tgen + 1;
+                let mut i: u64 = 2;
+                while i > j + 1 {
+                    v.descs[i as usize] = v.descs[(i - 1) as usize];
+                    i -= 1;
+                }
+                v.descs[(j + 1) as usize] = Slot {
+                    start: sk, end: tend, gen: tgen + 1, id: nid,
+                    kind: K_REPLICA, blocker: false,
+                };
+                committed = true;
+                aux {
+                    split_pending = true;
+                    split_lo = tstart;
+                    split_hi = tend;
+                }
+            }
+        }
+        if !committed {
+            continue;
+        }
+        label s_apply;
+        // S3 replicated apply (store_split.go:67-160 validateAndPrepareSplit,
+        // Store.SplitRange :433-493 under s.mu). Raft-ordered after every
+        // earlier-committed trigger on this range: poll for the pre-split
+        // descriptor generation this txn committed against.
+        let mut applied: bool = false;
+        loop {
+            if applied {
+                break;
+            }
+            lock g = bt {
+                let j: u64 = find_slot(&g, tid);
+                if j < MISS && g.slots[j as usize].kind == K_REPLICA
+                    && g.slots[j as usize].gen == tgen
+                {
+                    assert!(
+                        g.slots[j as usize].start == tstart && g.slots[j as usize].end == tend,
+                        "split apply: descriptor drifted from the committed txn"
+                    );
+                    assert!(bt_nlive(&g) < 4, "split apply: no free slot in the btree");
+                    g.slots[j as usize].end = sk;
+                    g.slots[j as usize].gen = tgen + 1;
+                    let mut i: u64 = 3;
+                    while i > j + 1 {
+                        g.slots[i as usize] = g.slots[(i - 1) as usize];
+                        i -= 1;
+                    }
+                    g.slots[(j + 1) as usize] = Slot {
+                        start: sk, end: tend, gen: tgen + 1, id: nid,
+                        kind: K_REPLICA, blocker: false,
+                    };
+                    applied = true;
+                    aux {
+                        split_pending = false;
+                    }
+                }
+            }
+        }
+        label s_done;
+    }
+}
+
+// AdminMerge orchestrator (runMergeTxn replica_command.go:721-1003). Subsume
+// freezes the RHS before the commit; the abort arm unfreezes it.
+proc merger {
+    let mut lid: u64 = 0;
+    let mut lstart: u64 = 0;
+    let mut lend: u64 = 0;
+    let mut lgen: u64 = 0;
+    let mut rid: u64 = 0;
+    let mut rend: u64 = 0;
+    let mut rgen: u64 = 0;
+    let mut subsumed: bool = false;
+    let mut committed: bool = false;
+    for _round in 0..ROUNDS_M {
+        label m_begin;
+        subsumed = false;
+        committed = false;
+        // M0 init (replica_command.go:721-870): validate an adjacent pair
+        let mut go: bool = false;
+        lock v = kv {
+            let i: u64 = choose(0..2);
+            let gmax: u64 = if v.descs[i as usize].gen > v.descs[(i + 1) as usize].gen {
+                v.descs[i as usize].gen
+            } else {
+                v.descs[(i + 1) as usize].gen
+            };
+            if v.descs[i as usize].kind == K_REPLICA
+                && v.descs[(i + 1) as usize].kind == K_REPLICA
+                && v.descs[i as usize].end == v.descs[(i + 1) as usize].start
+                && gmax < GEN_MAX
+            {
+                lid = v.descs[i as usize].id;
+                lstart = v.descs[i as usize].start;
+                lend = v.descs[i as usize].end;
+                lgen = v.descs[i as usize].gen;
+                rid = v.descs[(i + 1) as usize].id;
+                rend = v.descs[(i + 1) as usize].end;
+                rgen = v.descs[(i + 1) as usize].gen;
+                go = true;
+            }
+        }
+        if !go {
+            continue;
+        }
+        label m_subsume;
+        // Subsume (batcheval/cmd_subsume.go:48-264): freeze the RHS — remove it
+        // from replicasByKey (:134-144), insert the ReplicaPlaceholder that keeps
+        // its span covered (:146-166), set the merge blocker (mergeTxnID /
+        // mergeComplete, replica.go:647-649)
+        lock g = bt {
+            let j: u64 = find_slot(&g, rid);
+            if j < MISS && g.slots[j as usize].kind == K_REPLICA
+                && !g.slots[j as usize].blocker
+                && g.slots[j as usize].gen == rgen
+                && g.slots[j as usize].start == lend && g.slots[j as usize].end == rend
+            {
+                g.slots[j as usize].kind = K_PLACEHOLDER;
+                g.slots[j as usize].blocker = true;
+                subsumed = true;
+                aux {
+                    merge_pending = true;
+                    merge_lo = lend;
+                    merge_hi = rend;
+                }
+            }
+        }
+        if !subsumed {
+            // the RHS drifted before the txn reached it; the merge txn fails
+            // there and the round ends (spurious-fail narrowing, see header)
+            continue;
+        }
+        label m_commit;
+        // runMergeTxn CPuts + EndTxn{MergeTrigger} (replica_command.go:918-937),
+        // one atomic KV commit. Both descriptors must still match what init read
+        // in shape AND generation — the trigger reasserts the local left
+        // descriptor and the RHS (cmd_end_transaction.go:1601-1621)
+        lock v = kv {
+            let jl: u64 = kv_find(&v, lid);
+            let jr: u64 = kv_find(&v, rid);
+            if jl < KV_MISS && jr < KV_MISS
+                && v.descs[jl as usize].gen == lgen && v.descs[jr as usize].gen == rgen
+                && v.descs[jl as usize].start == lstart && v.descs[jl as usize].end == lend
+                && v.descs[jr as usize].start == lend && v.descs[jr as usize].end == rend
+            {
+                // prepareMergeDescs (:818-857): left end->RHS.end,
+                // IncrementGeneration past RHS (:836-841); RHS desc deleted
+                let mg: u64 = if lgen > rgen { lgen } else { rgen };
+                v.descs[jl as usize].end = rend;
+                v.descs[jl as usize].gen = mg + 1;
+                let mut i: u64 = jr;
+                while i + 1 < 3 {
+                    v.descs[i as usize] = v.descs[(i + 1) as usize];
+                    i += 1;
+                }
+                v.descs[2] = ZERO_SLOT;
+                committed = true;
+            }
+        }
+        if !committed {
+            label m_abort;
+            // merge txn aborted after Subsume: unfreeze the RHS — mergeComplete
+            // closed with an error, placeholder out, replica reinstated
+            // (replica.go:2388-2497 on an aborted merge txn)
+            lock g = bt {
+                let j: u64 = find_slot(&g, rid);
+                if j < MISS && g.slots[j as usize].kind == K_PLACEHOLDER
+                    && g.slots[j as usize].gen == rgen
+                {
+                    g.slots[j as usize].kind = K_REPLICA;
+                    g.slots[j as usize].blocker = false;
+                    aux {
+                        merge_pending = false;
+                    }
+                }
+            }
+            continue;
+        }
+        label m_apply;
+        // Store.MergeRange (store_merge.go:132-262) under s.mu, Raft-ordered
+        // after every earlier-committed trigger touching these descriptors:
+        // poll for the descriptor state this txn committed against. GC destroy
+        // (replica_gc_queue.go:268-414) is folded into this step (abstraction 9).
+        let mut applied: bool = false;
+        loop {
+            if applied {
+                break;
+            }
+            lock g = bt {
+                let jl: u64 = find_slot(&g, lid);
+                let jr: u64 = find_slot(&g, rid);
+                if jl < MISS && jr < MISS
+                    && g.slots[jl as usize].kind == K_REPLICA
+                    && g.slots[jl as usize].gen == lgen
+                    && g.slots[jl as usize].start == lstart && g.slots[jl as usize].end == lend
+                    && g.slots[jr as usize].kind == K_PLACEHOLDER
+                    && g.slots[jr as usize].blocker
+                    && jl + 1 == jr
+                {
+                    let mg: u64 = if lgen > rgen { lgen } else { rgen };
+                    g.slots[jl as usize].end = rend;
+                    g.slots[jl as usize].gen = mg + 1;
+                    // RHS removed from the btree (:210-220); placeholder lifecycle
+                    // ends here (:229-235); replica destroyed (folded GC)
+                    g.slots[jr as usize] = ZERO_SLOT;
+                    let mut i: u64 = jr;
+                    while i + 1 < 4 {
+                        g.slots[i as usize] = g.slots[(i + 1) as usize];
+                        i += 1;
+                    }
+                    g.slots[3] = ZERO_SLOT;
+                    applied = true;
+                    aux {
+                        merge_pending = false;
+                    }
+                }
+            }
+        }
+        label m_done;
+    }
+}
+
+// Request path (replica_send.go:624-630, :895-937): route by descriptor, send
+// to the store, block on mergeComplete when the RHS is frozen, retry with a
+// fresh descriptor on retry-class errors.
+proc reader {
+    let mut rk: u64 = 0;
+    let mut cid: u64 = 0;
+    let mut outcome: u64 = 0;
+    let mut cleared: bool = false;
+    for _round in 0..ROUNDS_R {
+        label r_route;
+        rk = choose(0..KEYS);
+        aux {
+            served_just = false;
+        }
+        cid = route(rk);
+        if cid == 0 {
+            continue;
+        }
+        label r_send;
+        outcome = send_req(rk, cid);
+        if outcome == 2 {
+            label r_blocked;
+            // handleMergeInProgressError (replica_send.go:895-937): block on
+            // mergeComplete, THEN return the retry error (design F1);
+            // mergeComplete-closed is blocker-cleared, by apply or by abort
+            cleared = false;
+            loop {
+                if cleared {
+                    break;
+                }
+                lock g = bt {
+                    let j: u64 = find_slot(&g, cid);
+                    if j == MISS || g.slots[j as usize].kind != K_PLACEHOLDER
+                        || !g.slots[j as usize].blocker
+                    {
+                        cleared = true;
+                    }
+                }
+            }
+            label r_retry;
+            // client re-evaluates the key location and resends once
+            // (replica_command.go:1129-1188); deeper retries are later rounds
+            cid = route(rk);
+            if cid != 0 {
+                aux {
+                    served_just = false;
+                }
+                outcome = send_req(rk, cid);
+            }
+        } else if outcome == 3 {
+            label r_refresh;
+            cid = route(rk);
+            if cid != 0 {
+                aux {
+                    served_just = false;
+                }
+                outcome = send_req(rk, cid);
+            }
+        }
+        label r_done;
+    }
+}
+
+// ---- the lemma ladder (declaration order = consumption order) ------------------------------
+
+// L0: descriptor bounds — every live slot is a non-empty in-keyspace span with
+// an in-cap generation and a real RangeID; the kv side holds replicas only
+lemma slot_bounds:
+    (forall i in 0..4 {
+        bt.slots[i].kind == K_EMPTY
+            || (bt.slots[i].start < bt.slots[i].end
+                && bt.slots[i].end <= KEYS
+                && bt.slots[i].gen <= GEN_MAX + 1
+                && bt.slots[i].id != 0)
+    }) && (forall i in 0..3 {
+        kv.descs[i].kind == K_EMPTY
+            || (kv.descs[i].kind == K_REPLICA
+                && kv.descs[i].start < kv.descs[i].end
+                && kv.descs[i].end <= KEYS
+                && kv.descs[i].gen <= GEN_MAX + 1
+                && kv.descs[i].id != 0
+                && !kv.descs[i].blocker)
+    });
+
+// L1: live slots are a sorted prefix, in both views (empties only at the tail)
+lemma live_prefix:
+    (forall i in 0..4 {
+        forall j in 0..4 {
+            !(i < j)
+                || !(bt.slots[i].kind == K_EMPTY)
+                || bt.slots[j].kind == K_EMPTY
+        }
+    }) && (forall i in 0..3 {
+        forall j in 0..3 {
+            !(i < j)
+                || !(kv.descs[i].kind == K_EMPTY)
+                || kv.descs[j].kind == K_EMPTY
+        }
+    });
+
+// L2: the merge blocker rides only on a placeholder (M2 blocker lifetime,
+// replica.go:647-649): a blocker can never sit on a serving replica
+lemma blocker_shape:
+    forall i in 0..4 {
+        !bt.slots[i].blocker || bt.slots[i].kind == K_PLACEHOLDER
+    };
+
+// CLAIM 1 (ring coverage): live replicas + placeholders partition the keyspace,
+// no gap, no overlap (replicasByKey invariant, recon §2; Store.SplitRange
+// store_split.go:433-493, Store.MergeRange store_merge.go:132-262)
+invariant ring_coverage: bt_covers_all(&bt);
+
+// CLAIM 1, meta side: the descriptor store partitions the keyspace too
+// (splitRangeAddressing/merge addressing, addressing.go:30-44)
+invariant kv_coverage: kv_covers_all(&kv);
+
+// CLAIM 3, placeholder half (design F2): placeholders exist only during a merge
+// freeze — blocked, and exactly on the merge span (store_merge.go:155-166,
+// :229-235)
+invariant placeholder_only_in_merge:
+    forall i in 0..4 {
+        bt.slots[i].kind != K_PLACEHOLDER
+            || (merge_pending
+                && bt.slots[i].blocker
+                && bt.slots[i].start == merge_lo
+                && bt.slots[i].end == merge_hi)
+    };
+
+// CLAIM 3 (merge atomicity): mid-merge the frozen span stays covered; outside a
+// merge there is no placeholder and no blocker — the ring sees either both
+// ranges independent or the merge fully applied (store_merge.go:132-262,
+// replica_app_batch.go:214-244)
+invariant merge_atomic:
+    (!merge_pending || span_covered_bt(&bt, merge_lo, merge_hi))
+        && (merge_pending || no_placeholder_or_blocker(&bt));
+
+// CLAIM 2 / L3 (no ghost range): between split commit and split apply the span
+// is covered — by the old replica or by the two halves, never by neither
+// (splitTriggerHelper cmd_end_transaction.go:1438-1584 writes both halves with
+// the same splitKey; the apply is atomic under s.mu)
+invariant split_no_ghost:
+    !split_pending || span_covered_bt(&bt, split_lo, split_hi);
+
+// CLAIM 2, anti-ABA (generation, range-merges.md:472-556): same RangeID =>
+// generation never decreases, in either view
+transition gen_monotonic:
+    (forall i in 0..4 {
+        old.bt.slots[i].id != bt.slots[i].id
+            || bt.slots[i].id == 0
+            || bt.slots[i].gen >= old.bt.slots[i].gen
+    }) && (forall i in 0..3 {
+        old.kv.descs[i].id != kv.descs[i].id
+            || kv.descs[i].id == 0
+            || kv.descs[i].gen >= old.kv.descs[i].gen
+    });
+
+// CLAIM 4+5 (blocker prevents reads; no stale descriptor reads): a served
+// request sees a live, unblocked replica whose CURRENT btree descriptor covers
+// the key (replica_send.go:895-937; the store-side range check is what makes a
+// stale client cache harmless). The assert in send_req is the same fact as a
+// panic; this transition is the claim-form of it.
+transition serve_legal:
+    !served_just || old.served_just
+        || (exists i in 0..4 {
+            bt.slots[i].id == served_id
+                && bt.slots[i].kind == K_REPLICA
+                && !bt.slots[i].blocker
+                && bt.slots[i].start <= served_key && served_key < bt.slots[i].end
+        });
+
+// CLAIM L5 (reader eventually retries): a merge-blocked reader reaches the
+// retry point — the merger never waits on the reader, so weak fairness closes
+// mergeComplete (replica_send.go:895-937 wait ends, replica.go:1717-1729)
+property reader_unblocked: reader.at(r_blocked) leads_to reader.at(r_retry);
+
+expect [] => pass;

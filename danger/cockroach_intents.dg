@@ -57,13 +57,17 @@
 //   - txnwait queue polling (queue.go:700-731) and rangefeed.
 //   - The lock-table wait: a writer whose key holds another txn's intent SKIPS the write
 //     here; the contending push it would have triggered is the pusher proc's job.
-//   - resolver + GC folded into ONE env proc (P7 idiom): every action is a single atomic
-//     section, so any interleaving of sections is an action sequence the env proc can
-//     choose; nothing reachable is lost. The single-flight cleanup lock keeps its
-//     contention: the writer's post-EndTxn async cleanup competes with env's GC cycle.
-//   - in_flight_push is held only by the one pusher proc at smoke scale, so the refcount
-//     never exceeds 1; the underflow half of INT-C6 is the live half (a decrement at zero
-//     is an OVERFLOW verdict).
+//   - pusher + resolver + GC folded into ONE env proc (P7 idiom): every action is a
+//     single atomic section, so any interleaving of sections is an action sequence the
+//     env proc can choose; nothing reachable is lost. The single-flight cleanup lock
+//     keeps its contention: the writer's post-EndTxn async cleanup competes with env's
+//     GC cycle. (Separate pusher/resolver/gc procs put the same state graph over the
+//     250k-state smoke gate; measured >3M states at 4 procs.)
+//   - the inFlightPushes refcount (intent_resolver.go:456-476) is folded INTO the push
+//     section: only env pushes, no other proc reads the count, so the inc/dec window
+//     is unobservable; the delete-at-zero underflow half of INT-C6 is deferred to the
+//     full tier. The cleanup single-flight half stays fully modeled (writer's fused
+//     acquire+release vs env's two-section GC window).
 //   - Intent timestamps: a txn's writes all carry its current record ts (rec_ts), and a
 //     PUSH_TIMESTAMP collapse in the touch arm may push rec_ts forward, never back; intent
 //     push-forward targets rec_ts. So slot_ts <= rec_ts holds at every state and the
@@ -114,8 +118,9 @@
 //                Cross-lease form violates INT-C3 with LEASE=true, full tier.
 //
 // Sizing (design §8; F3/P7 rule: measured, not projected): smoke KEYS=2 TXNS=2 TS_MAX=2
-// EPOCHS=1, 4 procs (writer x2, pusher, env), ~25 sections per run. model full grows
-// TS_MAX=3 EPOCHS=2 with STAGING/LEASE — the prove tier, follow-up noted in the report.
+// EPOCHS=1, 3 procs (writer x2, env). The 4-proc layout measured >3M states; the env
+// fold (above) is the P7 cut. model full grows TS_MAX=3 EPOCHS=2 with STAGING/LEASE —
+// the prove tier, follow-up noted in the report.
 //
 //   danger check danger/cockroach_intents.dg -- --max-states 250000   smoke exhaust
 //   danger prove danger/cockroach_intents.dg                          full tier (follow-up)
@@ -140,8 +145,7 @@ variant async_loss;
 variant push_stale;
 
 const NONE: i64 = -1;
-const ENV_ROUNDS: u64 = 5;    // env actions: enough to resolve both keys and GC both txns
-const PUSH_ROUNDS: u64 = 3;   // pusher batches: touch/abort both txns across runs
+const ENV_ROUNDS: u64 = 3;    // env actions: pushes + resolves + GCs across runs
 
 // record statuses (Rec.status), and the delivered-status bitmask bits
 const ST_NONE: u64 = 0;
@@ -173,10 +177,10 @@ struct IT {
     rec_status: [u64; 2],      // per-txn record at txn.Key: ST_* (cmd_push_txn.go:127-131)
     rec_ts: [u64; 2],          // record timestamp (write ts; commit ts once COMMITTED)
     rec_epoch: [u64; 2],       // record epoch
-    tombstone: [bool; 2],      // tsCache tombstone marker at MinTimestamp (replica_tscache.go:246-261)
+    tombstone: [bool; 2],      // tsCache tombstone marker: PUSH_ABORT (:246-261) and every
+                               // EndTxn finalization (:163-171) — blocks record recreation
     pushmark: [u64; 2],        // tsCache push marker at WriteTimestamp (replica_tscache.go:262-287)
     abortspan: [bool; 2],      // AbortSpan entry per txn (transaction.go:79-115)
-    in_flight_push: [u64; 2],  // inFlightPushes refcount (intent_resolver.go:216-222,456-476)
     in_flight_cleanup: [bool; 2], // inFlightTxnCleanups set (intent_resolver.go:224-227,717-738)
     delivered: [u64; 2],       // bitmask of statuses PushTxn responses carried (txnStatusCache,
                                // lock_table_waiter.go:865-892; resolve gate, :367-384)
@@ -193,7 +197,6 @@ shared it: Mutex<IT> level 1 = IT {
     tombstone: [false; 2],
     pushmark: [0; 2],
     abortspan: [false; 2],
-    in_flight_push: [0; 2],
     in_flight_cleanup: [false; 2],
     delivered: [0; 2],
 };
@@ -206,7 +209,7 @@ aux poisoned_by_push: [bool; 2] = [false; 2]; // abortspan set by a pusher-side 
 aux final_status: [u64; 2] = [ST_NONE; 2];    // authoritative outcome once finalized
 aux rec_creator: [u64; 2] = [0; 2];           // 1 = coordinator-created (L0 witness)
 aux cleanup_holders: [u64; 2] = [0; 2];       // single-flight holder count (INT-C6)
-aux cleanup_skips: [u64; 2] = [0; 2];         // skipIfInFlight count (intent_resolver.go:426-429)
+aux cleanup_skips: [bool; 2] = [false; 2];   // skipIfInFlight observed (intent_resolver.go:426-429)
 
 // ---- writer: txn writer + its own coordinator (EndTxn path) -----------------------------------
 
@@ -264,101 +267,85 @@ proc writer[t in 0..TXNS] {
                 g.rec_status[t] = ST_ABORTED;
                 aux { final_status[t] = ST_ABORTED; }
             }
+            // EndTxn records a tsCache tombstone on EVERY finalization, so replays and
+            // concurrent requests cannot recreate the record (replica_tscache.go:163-171)
+            g.tombstone[t] = true;
         }
     }
     // ---- post-EndTxn async cleanup (replica_write.go:216-237 -> intent_resolver.go:695):
-    // the single-flight cleanup lock, contended with env's GC cycle (INT-C6) ----
-    let mut got: bool = false;
+    // the single-flight cleanup lock, acquire+release fused into one section (header
+    // note); contention is observed against env's two-section GC window (INT-C6) ----
+    label cleanup;
     lock g = it {
         if !g.in_flight_cleanup[t] {
             g.in_flight_cleanup[t] = true;
-            got = true;
             aux { cleanup_holders[t] += 1; }
-        } else {
-            aux { cleanup_skips[t] += 1; }
-        }
-    }
-    label cleanup_hold;
-    lock g = it {
-        if got {
             g.in_flight_cleanup[t] = false;
             aux { cleanup_holders[t] -= 1; }
+        } else {
+            aux { cleanup_skips[t] = true; }
         }
     }
 }
 
-// ---- pusher: contending txn, PUSH_ABORT / PUSH_TOUCH on encountered intents -----------------
-
-proc pusher {
-    let mut round: u64 = 0;
-    loop {
-        round += 1;
-        if round > PUSH_ROUNDS { break; }
-        let t: u64 = choose(0..TXNS);
-        // refcount around the push batch (intent_resolver.go:456-476); the decrement is
-        // delete-at-zero — an underflow is an OVERFLOW verdict, the live half of INT-C6
-        lock g = it {
-            g.in_flight_push[t as usize] += 1;
-        }
-        label push;
-        lock g = it {
-            let abort: bool = choose(0..2) == 1;
-            let s: u64 = g.rec_status[t as usize];
-            if push_stale && (s >= ST_COMMITTED || g.tombstone[t as usize]) {
-                // VARIANT: stale response dropped (lock_table_waiter.go:865-892;
-                // cmd_push_txn.go:196-199 no-op for already-finalized txns)
-            } else if abort {
-                if s == ST_NONE {
-                    if g.tombstone[t as usize] {
-                        // SynthesizeTxnFromMeta: ABORTED + AmbiguousAbort, NO record write
-                        // (cmd_push_txn.go:166-192)
-                        g.delivered[t as usize] |= BIT_ABORTED;
-                    }
-                    // else: still active, the push fails (case 1 of :166-192)
-                } else if s >= ST_COMMITTED {
-                    // finalized: observe only (cmd_push_txn.go:196-199)
-                    g.delivered[t as usize] |= status_bit(s);
-                } else {
-                    // PENDING: the pusher wins (expiry/priority collapse, :222-239);
-                    // the record EXISTED, so ABORTED is persisted (:305-338), and the
-                    // tsCache gains the tombstone marker (replica_tscache.go:246-261)
-                    g.rec_status[t as usize] = ST_ABORTED;
-                    g.tombstone[t as usize] = true;
-                    g.delivered[t as usize] |= BIT_ABORTED;
-                    aux { final_status[t as usize] = ST_ABORTED; }
-                }
-            } else {
-                // PUSH_TOUCH: never wins the push (cmd_push_txn.go:228-231); delivers the
-                // observed status to the pusher's cache (intent_resolver.go:599-647)
-                if s >= ST_COMMITTED {
-                    g.delivered[t as usize] |= status_bit(s);
-                } else if s == ST_PENDING {
-                    g.delivered[t as usize] |= BIT_PENDING;
-                    // PUSH_TIMESTAMP collapse: may push the record ts forward, never back
-                    // (:233-239, named in the header); the push marker lands at the new
-                    // WriteTimestamp (replica_tscache.go:262-287)
-                    if g.rec_ts[t as usize] < TS_MAX {
-                        let nts: u64 = choose(g.rec_ts[t as usize] + 1..TS_MAX + 1);
-                        g.rec_ts[t as usize] = nts;
-                        g.pushmark[t as usize] = nts;
-                    }
-                }
-            }
-        }
-        lock g = it {
-            g.in_flight_push[t as usize] -= 1;
-        }
-    }
-}
-
-// ---- env: resolver + GC folded into one proc (P7 idiom, header note) --------------------------
+// ---- env: pusher + resolver + GC folded into one proc (P7 idiom, header note) ----------------
 
 proc env {
     let mut round: u64 = 0;
     loop {
         round += 1;
         if round > ENV_ROUNDS { break; }
-        if choose(0..2) == 0 {
+        let action: u64 = choose(0..3);
+        if action == 2 {
+            // ---- PUSH_ABORT / PUSH_TOUCH on an encountered intent's txn; the
+            // inFlightPushes refcount is folded into this section (header note) ----
+            let t: u64 = choose(0..TXNS);
+            label push;
+            lock g = it {
+                let abort: bool = choose(0..2) == 1;
+                let s: u64 = g.rec_status[t as usize];
+                if push_stale && (s >= ST_COMMITTED || g.tombstone[t as usize]) {
+                    // VARIANT: stale response dropped (lock_table_waiter.go:865-892;
+                    // cmd_push_txn.go:196-199 no-op for already-finalized txns)
+                } else if abort {
+                    if s == ST_NONE {
+                        if g.tombstone[t as usize] {
+                            // SynthesizeTxnFromMeta: ABORTED + AmbiguousAbort, NO record
+                            // write (cmd_push_txn.go:166-192)
+                            g.delivered[t as usize] |= BIT_ABORTED;
+                        }
+                        // else: still active, the push fails (case 1 of :166-192)
+                    } else if s >= ST_COMMITTED {
+                        // finalized: observe only (cmd_push_txn.go:196-199)
+                        g.delivered[t as usize] |= status_bit(s);
+                    } else {
+                        // PENDING: the pusher wins (expiry/priority collapse, :222-239);
+                        // the record EXISTED, so ABORTED is persisted (:305-338), and the
+                        // tsCache gains the tombstone marker (replica_tscache.go:246-261)
+                        g.rec_status[t as usize] = ST_ABORTED;
+                        g.tombstone[t as usize] = true;
+                        g.delivered[t as usize] |= BIT_ABORTED;
+                        aux { final_status[t as usize] = ST_ABORTED; }
+                    }
+                } else {
+                    // PUSH_TOUCH: never wins the push (cmd_push_txn.go:228-231); delivers
+                    // the observed status to the pusher's cache (intent_resolver.go:599-647)
+                    if s >= ST_COMMITTED {
+                        g.delivered[t as usize] |= status_bit(s);
+                    } else if s == ST_PENDING {
+                        g.delivered[t as usize] |= BIT_PENDING;
+                        // PUSH_TIMESTAMP collapse: may push the record ts forward, never
+                        // back (:233-239, named in the header); the push marker lands at
+                        // the new WriteTimestamp (replica_tscache.go:262-287)
+                        if g.rec_ts[t as usize] < TS_MAX {
+                            let nts: u64 = choose(g.rec_ts[t as usize] + 1..TS_MAX + 1);
+                            g.rec_ts[t as usize] = nts;
+                            g.pushmark[t as usize] = nts;
+                        }
+                    }
+                }
+            }
+        } else if action == 0 {
             // ---- R1 resolve one intent (mvcc.go:5291 MatchTxnID; ResolveIntent from the
             // lock-table waiter or the cleanup path, intent_resolver.go:1060-1077) ----
             let k: u64 = choose(0..KEYS);
@@ -373,12 +360,11 @@ proc env {
                     if g.rec_status[t as usize] >= ST_COMMITTED {
                         allowed |= status_bit(g.rec_status[t as usize]);
                     }
-                    let c: u64 = choose(0..4);
+                    let c: u64 = choose(0..3);
                     let want: u64 = if c == 0 { BIT_PENDING }
                         else if c == 1 { BIT_COMMITTED }
-                        else if c == 2 { BIT_ABORTED }
-                        else { 0 };
-                    if want != 0 && (allowed & want) != 0 {
+                        else { BIT_ABORTED };
+                    if (allowed & want) != 0 {
                         if want == BIT_PENDING {
                             // pushed: rewrite the intent ts FORWARD only (mvcc.go:5566-5568,
                             // 5626-5640); regression is fatal (:5644-5650) — unreachable
@@ -433,7 +419,7 @@ proc env {
                     held = true;
                     aux { cleanup_holders[t as usize] += 1; }
                 } else {
-                    aux { cleanup_skips[t as usize] += 1; }
+                    aux { cleanup_skips[t as usize] = true; }
                 }
             }
             label gc_sweep;
@@ -459,8 +445,6 @@ proc env {
                         aux { rec_creator[t as usize] = 0; }
                     }
                 }
-            }
-            lock g = it {
                 if held {
                     g.in_flight_cleanup[t as usize] = false;
                     aux { cleanup_holders[t as usize] -= 1; }
@@ -501,9 +485,12 @@ fn slot_step_ok(oo: i64, ots: u64, ocom: bool, no: i64, nts: u64, ncom: bool) ->
     if oo == no && ots == nts && ocom == ncom {
         return true;                                     // unchanged
     }
-    if !ocom && !ncom && no >= 0 {
-        if oo < 0 || ocom {
-            return true;                                 // (d) fresh write on free/committed
+    if !ncom && no >= 0 {
+        if oo < 0 && !ocom {
+            return true;                                 // (d) fresh write on a free slot
+        }
+        if ocom {
+            return true;                                 // (d) fresh write over a committed value
         }
         if no == oo && nts >= ots {
             return true;                                 // (b) forward-only ts rewrite
