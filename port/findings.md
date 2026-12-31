@@ -37,3 +37,9 @@ fixed in the engine. Protocol: prototype in a private build tree
   stranded.
 - P3: parallel dispatch of 8 subagents hit one 429 rate limit on T1; a
   retry lane (T9) succeeded — transient, no rate-cap change recommended.
+- P4 (settled rule): scouts AND planners are read-only. Every file-producing
+  task (recon, design, model, review verdict, audit) goes to a write-enabled
+  agent (worker/prover); read-only agents only feed reasoning text. Recovery
+  harness for anything already stranded: `port/extract-task-results.py`
+  pulls full untruncated results from the session jsonl
+  (`~/.pi/agent/sessions/*/*.jsonl`).
