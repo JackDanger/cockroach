@@ -149,8 +149,11 @@
 //        which the prover declines per the cookbook; the loop reads/writes each
 //        range's state once per round.)
 //
-// Verdict rows (this box, danger @ 72435143b):
-//   (filled in by the author lane — see the report at the bottom of the file)
+// Verdict rows (this box, danger @ 72435143b, 2026-12-31):
+//   smoke base                 PASS    82360 states, 8/8 claims settled
+//   smoke skip_leader_bump     FAIL    violates follower_leq_leaseholder (expected)
+//   smoke no_publish_gate      PASS    81832 states (inert at smoke; see variant note)
+// (run detail in the author-lane report at the bottom of the file)
 
 use std::sync::Mutex;
 
@@ -165,7 +168,7 @@ use std::sync::Mutex;
 //                      range's published targets forward-only. INERT AT THE SMOKE
 //                      SHAPE: LAI_CAP=1 pins every lai at 1, so all container merges
 //                      are same-lai and forward-only with or without the gate — its
-//                      role is cross-LAI (checked 2026-01-02: PASS, 81832 states,
+//                      role is cross-LAI (checked 2026-12-31: PASS, 81832 states,
 //                      smoke). Kept for the full/prove tier, where lai advances.
 variant skip_leader_bump;
 variant no_publish_gate;
@@ -875,4 +878,36 @@ expect [] => pass;
 expect [skip_leader_bump] => violates follower_leq_leaseholder;
 
 // ---- author-lane report ----------------------------------------------------------------------
-// (appended after the runs; see the header "Verdict rows" slot)
+//
+// Runs on this box, danger @ 72435143b (aarch64), 2026-12-31, DANGER_CHECK_THREADS=4,
+// `-- --max-states 250000` (cap never approached):
+//   smoke (default model block, NODES=2 RANGES=1 ROUNDS=1 TS_CAP=2 LAI_CAP=1):
+//     RESULT: PASS, 82360 states, 8 of 8 claims settled (no invariant, assertion,
+//     deadlock or refinement violation). Lemmas container_shape /
+//     stream_lai_leq_applied / stream_ts_leq_leader / lai_gating are prove-only by
+//     construction; the two invariants, two transitions and the four engine verdicts
+//     all hold over the full exhaust.
+//   --variant skip_leader_bump (smoke):
+//     RESULT: FAIL, 73208 states — violates follower_leq_leaseholder exactly as the
+//     expect block demands: with the leaseholder's own merge dropped
+//     (replica_closedts.go:138-142), a follower promotes past the leader's cur. The
+//     check is live; the base model's passing verdict is not vacuous.
+//   --variant no_publish_gate (smoke):
+//     RESULT: PASS, 81832 states — inert at the smoke shape by construction (the
+//     header note above: LAI_CAP=1 pins every lai at 1, so all merges are same-lai
+//     and forward-only either way). Its discriminating tier is `full`/`three`, where
+//     LAI_CAP=2 lets cross-LAI regressions reach the container.
+//
+// Follow-ups (not run in this lane, to avoid a prove-storm):
+//   1. Exhaust the design's projection: --model full (NODES=2 RANGES=2 ROUNDS=2
+//      TS_CAP=3 LAI_CAP=2), then --model three (NODES=3).
+//   2. Z3 induction tier: DANGER_PROVE_WORK=1000000000 danger prove (seed facts in
+//      cockroach_closedts.proof). Watch item: the publish round's per-range loop and
+//      the sender's unrolled peer fan-out — the prover declines loops whose body can
+//      lack an interleaving point; the unrolls are written to satisfy that, but only
+//      the prove run confirms it.
+//   3. no_publish_gate at --model full: expected to violate no_regression or
+//      follower_leq_leaseholder; if it stays inert there too, the variant needs a
+//      sharper reduced algorithm (cross-LAI target flip).
+//   4. danger audit: gap-hunt the claim set (stream teardown / re-snapshot is the
+//      named out-of-scope hole, design §9 risk 2).
