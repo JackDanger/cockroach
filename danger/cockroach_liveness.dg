@@ -146,8 +146,11 @@ shared live: Mutex<LivTab> level 1 = LivTab {
 };
 
 shared now: u64 = 0;          // the HLC as a monotone shared scalar (header note)
-shared islive_map: u64 = 0;   // the store snapshot bitmask (store_raft.go:786): replaced wholesale
-aux map_gen: u64 = 0;         // witnesses each wholesale replacement for C5
+shared islive_map: u64 = 0;   // the store snapshot bitmask (store_raft.go:786): replaced
+                              // wholesale. C5 witnesses the replacement by comparing old/new
+                              // islive_map against one atomic cache read; the design's map_gen
+                              // generation counter was dropped: it is unbounded aux state, which
+                              // makes every snapshot a fresh explored state forever.
 // increment_won[widx(m, e)]: successful IncrementEpoch CPuts moving node m off epoch e — the C2
 // uniqueness witness (storage.go:81-95, liveness.go:1036-1048).
 aux increment_won: [u64; 9] = [0; 9];
@@ -170,7 +173,6 @@ proc hb[i in 0..NODES] {
     loop {
         tick += 1;
         if tick > TICKS { break; }
-        label hb_tick;
         // reset the attempt ghosts: C4 speaks only of a CAS that succeeded in THIS attempt
         cas_ok = false;
         // HB-0 pre-check (liveness.go:793-823): read the own cache entry; the minExpiration
@@ -195,7 +197,6 @@ proc hb[i in 0..NODES] {
         }
         let t0: u64 = load now;
         if present && t0 + 1 <= e_expiration && choose(0..2) == 1 {
-            label hb_skipped;
             continue;
         }
         // HB-1 first-tick increment (liveness.go:653, 696-700, 834-837): once per incarnation,
@@ -219,7 +220,6 @@ proc hb[i in 0..NODES] {
         cas_ok = ok;
         if ok {
             wrote_epoch = new_epoch;
-            label hb_renewed;
         } else {
             // HB-3 handleCondFailed (liveness.go:869-875, 1150-1178): the failed put is the
             // cache invalidation channel — refresh the own entry from the KV-actual record,
@@ -231,9 +231,7 @@ proc hb[i in 0..NODES] {
                 l.c_expiration[own] = l.kv_expiration[ui];
                 l.c_vtag[own] = l.kv_vtag[ui];
             }
-            label hb_cond_failed;
         }
-        label hb_done;
     }
 }
 
@@ -245,7 +243,6 @@ proc fence[j in 0..NODES] {
     loop {
         attempt += 1;
         if attempt > EPOCH_MAX + 1 { break; }
-        label fe_attempt;
         // A claimant n builds the obligation from its cached record of j (leases/build.go:655-668).
         let n: u64 = choose(0..NODES);
         let cx: usize = cidx(n, j as u64);
@@ -276,7 +273,6 @@ proc fence[j in 0..NODES] {
         }
         if ok {
             aux { increment_won[widx(j as u64, e_epoch)] += 1; }
-            label fe_incremented;
         } else {
             // FE-2 ErrEpochAlreadyIncremented / ErrEpochCondFailed (liveness.go:1036-1048):
             // maybeUpdate the claimant's entry from the KV-actual record; stop or retry.
@@ -287,7 +283,6 @@ proc fence[j in 0..NODES] {
                 l.c_vtag[cx] = l.kv_vtag[uj];
             }
             if choose(0..2) == 1 { break; }
-            label fe_cond_failed;
         }
     }
 }
@@ -302,7 +297,6 @@ proc env daemon {
                 let t: u64 = load now;
                 if t < T_CAP {
                     store now = t + 1;
-                    label env_ticked;
                 }
             }
             gossip => {
@@ -334,7 +328,6 @@ proc env daemon {
                         l.c_vtag[cx] = l.kv_vtag[um];
                     }
                 }
-                label env_gossiped;
             }
             snapshot => {
                 // ENV-3: GetIsLiveMap + the wholesale atomic Store (store_raft.go:1068-1088, tick
@@ -351,8 +344,6 @@ proc env daemon {
                     }
                     store islive_map = mask;
                 }
-                aux { map_gen += 1; }
-                label env_snapshotted;
             }
         }
     }

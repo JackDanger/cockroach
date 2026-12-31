@@ -37,6 +37,19 @@ fixed in the engine. Protocol: prototype in a private build tree
   stranded.
 - P3: parallel dispatch of 8 subagents hit one 429 rate limit on T1; a
   retry lane (T9) succeeded — transient, no rate-cap change recommended.
+- P5: user steering aborts running goal waves gracefully (T33-T40 prover
+  wave aborted mid-flight on a queued message; partial model artifacts on
+  disk; tasks revert to pending and re-dispatch resumes them). Waves should
+  expect re-dispatch and be resumable from artifacts — the harness now
+  persists full task results to ~/.pi/goal-results/<agent>-<slug>.txt and
+  auto-retries 429s (goal extension patch, session must reload to pick it
+  up; headless lanes get it on next start).
+- P6: campaign tooling now lives in port/: briefs/<s>.txt (per-subsystem
+  pinned context), gen-tasks.sh (briefs -> pilot task files), run-model.sh
+  (engine wrapper: nice/threads/timeout/verdict.tsv), run-gates.sh,
+  status.sh (STATUS.md matrix), engine-lane.sh (private danger trees + land
+  protocol), pilot/subsystems.tsv (registry for ops/pilot.sh with
+  PORT_ROOT=<this repo>).
 - P4 (settled rule): scouts AND planners are read-only. Every file-producing
   task (recon, design, model, review verdict, audit) goes to a write-enabled
   agent (worker/prover); read-only agents only feed reasoning text. Recovery
