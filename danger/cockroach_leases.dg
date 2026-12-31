@@ -185,9 +185,19 @@
 // acquisition born@2 and still VALID at the cap — is present; measured 21.9M states at
 // TICKS=3 SEQ=2 with the earlier structure. Growth N=3 SEQ=3 TICKS=6 is the prove tier.
 //
+// Measured (this revision): smoke exhausts at 5,493 states / 20,274 transitions with all 10
+// claims settled; `danger test` matches 12/12 expectations (each expect x coarse/fine);
+// `danger prove` settles seq_monotone and cas_rejects_stale for runs of every length and
+// every SEQ/EPOCH/TICKS/SKEW/KINDS at N=2; the remaining four claims need a relational lemma
+// ladder (the prover's --try suggestions chase param-dependent numeric bounds that do not
+// generalize — the ladder wants relations, e.g. min_proposed vs clock; follow-up below).
+//
 //   danger check danger/cockroach_leases.dg                          smoke exhaust
 //   danger check danger/cockroach_leases.dg --model growth           growth exhaust
 //   danger test  danger/cockroach_leases.dg                          variant expectations
+//   danger prove danger/cockroach_leases.dg --only acquisition_disjoint   prove-tier ladder
+//     (then one_valid_holder, leader_when_epoch, transfer_never_strands; seed relational
+//      lemmas ahead of the rung that needs them — declaration order is consumption order)
 
 // ---- params -----------------------------------------------------------------------------------
 
