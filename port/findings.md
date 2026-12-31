@@ -1,0 +1,39 @@
+# findings.md — CockroachDB → Danger port
+
+Numbered registry of (a) bugs found in CockroachDB via models/audit,
+(b) engine capabilities hit as named hand-offs, (c) process findings.
+Numbering: B<n> = CRDB bug/x-risk, F<n> = danger-engine hand-off, P<n> = process.
+
+## B-series — CockroachDB findings
+
+(none yet)
+
+## F-series — danger engine hand-offs
+
+Standing user rule: **improve danger wherever you can.** Engine friction
+encountered during this port is not silently worked around in models; it is
+fixed in the engine. Protocol: prototype in a private build tree
+(`/tmp/<tag>-danger`), verify against the existing gate suite, land in
+`~/danger` (`git pull --rebase` first; never `git add -A`), record here.
+
+- F1 (2025-12-31): `danger fast` requires the Rattle backend; `danger toolchain
+  install` releases have no `aarch64-unknown-linux-gnu` Rattle tarball (404 on
+  v0.2.2; doctor suggests building clang-19 too). Engine lane task: teach
+  `danger toolchain install` to build Rattle from the in-repo `rattle/` fork
+  on aarch64 hosts (or ship the artifact), so syntax-turns work on this box.
+  Interim: models go through `danger check`/`danger prove` directly.
+
+## P-series — process findings
+
+- P1: `goal_dispatch` transport truncates each subagent result at ~12 KB —
+  long documents passed as chat output arrive cut mid-sentence (~54% of a
+  recon doc). Rule: any subagent that produces a FILE (recon/design/findings)
+  must also WRITE it itself — use `worker` agents (not read-only `scout`s)
+  when the deliverable is a file. Recover seed text from the session jsonl
+  (`~/.pi/agent/sessions/*/*.jsonl`, task results in `message/details.state`)
+  and have workers verify+complete from the seed.
+- P2: scouts are read-only (read/grep/find/ls only). Recon docs they author
+  must be handed to a write-enabled agent for deposition, or the content is
+  stranded.
+- P3: parallel dispatch of 8 subagents hit one 429 rate limit on T1; a
+  retry lane (T9) succeeded — transient, no rate-cap change recommended.
