@@ -41,6 +41,13 @@
 //                                               prev effective expiration (:475-481, :722-730).
 //   leaseType                 build.go:370-410: transfers produce expiration leases under the
 //                                               TransferExpirationLeases default (:378-410).
+//   desiredLeaseType          replica_range_lease.go:880-906: the desired type is a
+//                                               deterministic function of the range and
+//                                               cluster settings (Epoch for a voter range
+//                                               under the defaults, Expiration where an epoch
+//                                               lease cannot serve) — NOT a coin flip. The
+//                                               model builds epoch when the born-valid test
+//                                               passes and expiration otherwise.
 //   checkForcedError          kvserverbase/forced_error.go:127-200: the apply-time CAS —
 //                                               reject unless cmd.prev_seq == applied.seq
 //                                               (:127-128) AND cmd.prev_proposed_ts ==
@@ -66,10 +73,10 @@
 //     its peers — every install goes through the replicate step, because in the C every
 //     replica, proposer included, installs at its own raft apply (:465-469). This matters: it
 //     is exactly the window in which a stale applied view can race a committed transfer.
-//   - Granularity: the whole world sits in one leveled Mutex, so each protocol ACTION — status
-//     + build + optional revoke + the apply CAS — is one indivisible step. In C the build runs
-//     under the proposer's repl.mu (recon §1.5) and checkForcedError's CAS compares the
-//     command's prev against the replica's applied state AT APPLY TIME
+//   - Granularity: the whole world sits in one leveled Mutex, so each protocol ACTION — clock
+//     read + status + build + optional revoke + the apply CAS — is one indivisible step. In C
+//     the build runs under the proposer's repl.mu (recon §1.5) and checkForcedError's CAS
+//     compares the command's prev against the replica's applied state AT APPLY TIME
 //     (forced_error.go:127-128): a proposal built from a lagging view is rejected. Modeling
 //     build and CAS as one step compares `committed` against the proposer's OWN applied view,
 //     which a peer's commit never rewrites — so a lagging proposer always loses, exactly the
@@ -77,18 +84,53 @@
 //     through mid-flight build state. What the collapse removes: (a) a replicate landing
 //     between build and apply (the C rejection there is the same word inequality the
 //     single-step CAS computes); (b) the explicit rejection→recovery round trip
-//     (:1500-1526), whose outcome — a fresh acquisition built on the fresh view — the single
-//     step reaches directly; (c) stale-timestamp builds landing late (same lease VALUES,
-//     committed at the build tick instead). An earlier two-step version carried the built
-//     lease in a proc local across the window: measured >4M states at SEQ=1 alone from the
-//     mid-flight local × local product, with no claim-relevant interleave added.
+//     (:1500-1526), whose outcome — a fresh acquisition built on the fresh view — the next
+//     loop iteration reaches directly; (c) stale-timestamp builds landing late (same lease
+//     VALUES, committed at the build tick instead). An earlier two-step version carried the
+//     built lease in a proc local across the window: measured >4M states at SEQ=1 alone from
+//     the mid-flight local × local product, with no claim-relevant interleave added.
+//   - One action, not a demonic arm pair: an earlier draft gave the replica loop a demonic
+//     `choose { acquire, transfer }` whose arms no-op'ed when their gate was false. The
+//     explorer's fairness is per-PROC (syntax-v3 §"Actions that fair can name"), so a fair
+//     cycle could satisfy fairness on no-op arm visits while the gate-true arm was never
+//     taken — a spurious starvation of transfer_never_strands that no C schedule produces
+//     (the tick path DRIVES the request when shouldRequestLeaseRLocked holds,
+//     replica_raft.go:1470-1479). The gates are mutually exclusive (transfer needs owned-VALID,
+//     acquisition needs EXPIRED/PROSCRIBED), so the merged if/else-if loses no interleave.
+//   - The clock is folded into the replica action (the F2/P7 idiom): every replica action
+//     ends by advancing its own clock one tick when the skew bound allows — the tick path is
+//     what reads the lease status in C (replica_raft.go:1470-1479), and a free-running ticker
+//     daemon both multiplied the state space and gave the same demonic-arm starvation (env
+//     spinning no-op arms while a needed tick went untaken). The advance is at the END of the
+//     action: advancing first ate the initial tick (the first action always read clock 1,
+//     never 0, which closed the bootstrap's tick-0 VALID window and with it every bootstrap
+//     transfer). Advancing last still reads a fresh clock per action, keeps every
+//     skew-bounded clock vector reachable, and lets a skew-blocked replica act twice in one
+//     granule, which C does; what it cannot do is act twice in one granule while the advance
+//     is able — the granule is the model's own abstraction.
 //   - Extensions/renewals (build.go:712-720): same holder, same sequence, overlapping the
-//     holder's own interval — they cannot create a second valid holder; the renewal trigger
-//     folds into acquisition-on-expiry.
+//     holder's own interval — they cannot create a second valid holder; at the smoke horizon
+//     the renewal trigger folds into acquisition-on-expiry. NOTE: at any horizon where a
+//     lease can be ALIVE-but-in-stasis at the last tick (eff == TICKS + SKEW), renewal is
+//     load-bearing for liveness: without it the range sits in a terminal stasis the bounded
+//     clock cannot leave — a horizon artifact, not a C behavior (C time does not stop). The
+//     smoke params are chosen so no lease lands in that band (every committable lease has
+//     eff <= TICKS or eff >= TICKS + SKEW + 1 — see the sizing note); growth needs the
+//     renewal action before transfer_never_strands can run there (follow-up).
 //   - Leader leases (LeaseLeader): KINDS=2 models Expiration|Epoch only (design §2).
-//   - Liveness heartbeats: liveness_exp is fixed (a const, not state); epoch death is modeled
-//     by the `suspect` environment branch (IncrementEpoch, recon §1.4; epoch leases die with
-//     the epoch, status.go:120-140).
+//   - Liveness heartbeats: LIVENESS_EXP is a const, not state. In C heartbeats keep
+//     liveness.Expiration ≈ now + 3s (liveness/liveness.go:654, base/config.go:849-856), so
+//     the fixed value stands for the refreshed deadline a build actually reads. It is set so
+//     the born-valid test (below) passes at every acquisition the horizon admits: with
+//     LIVENESS_EXP=3 an epoch acquisition could never be born valid at tick >= 2 — and
+//     acquisitions only happen at tick >= 2 (the earliest any lease expires) — which made
+//     epoch leases UNREACHABLE at any params (measured: leader_when_epoch untriggered through
+//     4M states). LIVENESS_EXP=4 restores the intended coverage.
+//   - Epoch death: the suspect action (IncrementEpoch, recon §1.4; epoch leases die with the
+//     epoch, status.go:120-140) is growth-tier. At the smoke horizon a bump after a tick-2
+//     epoch birth leaves eff = MinExpiration = 3 = TICKS + SKEW — the terminal-stasis band
+//     above — so smoke sets EPOCH=1 (no bump possible); growth keeps EPOCH=2 and needs the
+//     renewal action for its liveness (follow-up).
 //   - Post-apply clock-forward (replica_proposal.go:404-412): folded into the REVOKE, not the
 //     tick action — an earlier draft folded it into ticking, but ticking is skew-bounded and a
 //     peer-minted ProposedTS can lie outside the local skew window, which let a transfer
@@ -123,24 +165,25 @@
 //     other); a second change multiplied states without adding a gate shape.
 //   - The range starts MID-LIFE: the bootstrap lease (holder 0, seq 0, expiration DUR) is VALID
 //     at tick 0, not born expired. A first-lease acquisition is an acquisition like any other;
-//     starting valid is what opens the transfer path at SEQ=2 (a transfer needs a VALID lease
+//     starting valid is what opens the transfer path at SEQ=3 (a transfer needs a VALID lease
 //     with seq+1 < SEQ, cmd_lease_transfer.go:81-85 — an expired bootstrap made every transfer
 //     unreachable and transfer_never_strands vacuous).
-//   - Epoch acquisitions must be BORN VALID (max(MinExpiration, liveness.Expiration) past the
-//     stasis window, status.go:200-212): the omitted heartbeat machinery keeps liveness_exp =
-//     now+3 in C, so a build there never sees the fixed deadline already inside the window;
-//     with our fixed LIVENESS_EXP the latest tick would admit born-dead epoch leases — an
-//     artifact, and one that strands the range against the sequence cap.
 //   - Builds mint ProposedTS strictly above the proposer's min_proposed (HLC Now() strictly
 //     increases per node): any lease proposed after a revoke reads past it (status.go:205-209),
 //     so a fresh lease is never born self-proscribed, and the revoked lease's own ProposedTS
 //     (observed no later than the revoke) is strictly below — the revoke is decisive.
 //
-// Sizing (design §7's ~1k/12k projections were 3-4 orders of magnitude low: the design priced
-// one lease VALUE per sequence slot, but the explorer keeps every reachable timestamp
+// Sizing (design §7's ~1k/12k projections were 3-4 orders of magnitude low — F3/P7: the design
+// priced one lease VALUE per sequence slot, but the explorer keeps every reachable timestamp
 // combination as a distinct committed value, and the per-replica apply lag pairs them). The
-// smoke model below (N=2 SEQ=2 TICKS=4) exhausts in well under 250k states; growth N=3 SEQ=3
-// TICKS=6 is the prove tier.
+// smoke model below (N=2 SEQ=3 TICKS=2 EPOCH=1) is sized so every committable lease misses the
+// terminal-stasis band eff == TICKS+SKEW: transfers happen only at tick 0 (bootstrap stasis at
+// 1), so effs are 2 (bootstrap/transfer) and >= 4 (acquisitions at tick >= 2). SEQ=3 (not the
+// brief's 2) because a transfer needs seq+1 < SEQ: at SEQ=2 only the bootstrap can transfer
+// and transfer_never_strands[1] is vacuous. TICKS=2 (not the brief's 4) because each tick
+// costs ~3x states and the full lifecycle — bootstrap valid@0, transfer@0, expiry@2,
+// acquisition born@2 and still VALID at the cap — is present; measured 21.9M states at
+// TICKS=3 SEQ=2 with the earlier structure. Growth N=3 SEQ=3 TICKS=6 is the prove tier.
 //
 //   danger check danger/cockroach_leases.dg                          smoke exhaust
 //   danger check danger/cockroach_leases.dg --model growth           growth exhaust
@@ -155,17 +198,11 @@ param TICKS: u64 = 6;    // discrete clock ticks per node
 param SKEW: u64 = 1;     // max inter-node clock skew in ticks == MaxOffset (status.go:61-99)
 param KINDS: u64 = 2;    // lease kinds modeled: Expiration | Epoch
 
-model { N = 2; SEQ = 3; TICKS = 2; }   // smoke: smallest horizon with the full lifecycle
-                                       // (bootstrap valid@0, expires@2, transfer@0, successor
-                                       // built@2 and still born VALID). SEQ=3 so a seq-1 lease
-                                       // is itself transferable (seq+1 < SEQ,
-                                       // cmd_lease_transfer.go:81-85) — at SEQ=2 only the
-                                       // bootstrap can transfer and transfer_never_strands[1]
-                                       // is vacuous. The design's TICKS=4 smoke was sized on a
-                                       // state projection that measured 3-4 orders low; each
-                                       // extra tick costs ~3x states and no new interleave
-                                       // shape. Measured: 21.9M states at TICKS=3 SEQ=2.
-model growth { N = 3; SEQ = 3; TICKS = 6; }                // growth (design §7)
+model { N = 2; SEQ = 3; TICKS = 2; EPOCH = 1; }   // smoke: smallest horizon with the full
+                                                  // lifecycle (header, sizing note). EPOCH=1
+                                                  // keeps the suspect bump growth-tier.
+
+model growth { N = 3; SEQ = 3; TICKS = 6; EPOCH = 2; }           // growth (design §7)
 
 // ---- variants (design §6) ----------------------------------------------------------------------
 
@@ -197,8 +234,9 @@ const K_EXPIRATION: u64 = 0;
 const K_EPOCH: u64 = 1;
 const NONE: i64 = -1;
 const DUR: u64 = 2;      // lease length in ticks (header: smallest with a VALID window at SKEW=1)
-const LIVENESS_EXP: u64 = 3;   // liveness Expiration; heartbeats omitted (header), a fixed tick
-                               // deadline that is never written, so not state
+const LIVENESS_EXP: u64 = 4;   // liveness Expiration; heartbeats omitted (header), a fixed tick
+                               // deadline that is never written, so not state. >= TICKS_smoke+2
+                               // so epoch acquisitions are born valid (header).
 
 codes St: u64 { EXPIRED = 1, PROSCRIBED = 2, UNUSABLE = 3, VALID = 4 }   // status.go:204-213 order
 
@@ -243,7 +281,13 @@ fn eff_exp(l: u64, lev_epoch_h: u64) -> u64 {
     if lease_kind(l) == K_EXPIRATION {
         lease_expiration(l)
     } else if no_epoch_liveness {
-        lease_min_exp(l)                      // variant: the liveness coupling is gone
+        // variant: the liveness coupling is gone — the record always extends the lease, so
+        // an epoch lease never dies with its epoch (design §6: "epoch lease outlives its
+        // epoch"). An earlier cut returned min_exp alone, but MinExpiration is only the
+        // safety floor (build.go:511-558) — a lease whose whole deadline is the floor is
+        // born inside the stasis window at every buildable tick, which stranded the range
+        // instead of exercising the intended shape.
+        maxu(lease_min_exp(l), LIVENESS_EXP)
     } else if lev_epoch_h == lease_epoch(l) {
         maxu(lease_min_exp(l), LIVENESS_EXP)
     } else {
@@ -285,96 +329,37 @@ fn handoff_open(c: u64, holder_applied: u64) -> bool {
     lease_kind(c) == K_EPOCH && lease_seq(holder_applied) < lease_seq(c)
 }
 
-// ---- the replicas: acquisition + transfer (design §4) ------------------------------------------
+// ---- the replicas: tick + acquisition + transfer (design §4) ------------------------------------
 
 proc replica[r in 0..N] daemon {
     loop {
-        choose {
-        acquire => {
-            // One repl.mu region (replica_raft.go:1470-1479 → shouldRequestLeaseRLocked
-            // :1570-1583 → VerifyAndBuild build.go:220-252, :438-486, :712-730 →
-            // requestLeaseAsync :474-546) ending in the apply-time CAS (checkForcedError,
-            // forced_error.go:127-200): prev == the proposer's applied view (:127-128,
-            // :165-171; whole-record equality IS the (seq, proposed_ts) pair check because at
-            // most one value per sequence is ever committed — the cas_rejects_stale claim),
-            // else LeaseRejectedError (:183-200). A lagging proposer's CAS fails, which is
-            // exactly the below-raft rejection; the grant round-trip of :1500-1526 is the next
-            // loop iteration.
-            let kind: u64 = choose(0..KINDS);
-            lock w = world {
-                let lw: u64 = w.applied[r];
-                let now: u64 = w.clock[r];
-                let mp: u64 = w.min_proposed[r];
-                let h: u64 = lease_holder(lw);
-                // the holder's liveness epoch feeds status only for epoch-kind leases
-                // (eff_exp ignores it for K_EXPIRATION, status.go:116-117)
-                let mut le: u64 = 0;
-                if lease_kind(lw) == K_EPOCH {
-                    le = w.liveness_epoch[h as usize];
-                }
-                let st: u64 = status_vals(lw, now, r as u64, mp, le);
-                let effp: u64 = eff_exp(lw, le);
-                // leader-only for EXPIRED, self-only for PROSCRIBED; verifyAcquisition folds
-                // in: known leader ⇒ must be leader (verify.go:137-147), unknown leader passes
-                // (:159-161). Draining nodes leave the allocator (recon §5).
-                let trig: bool = (st == ST_EXPIRED
-                        && (no_pre_propose || w.raft_leader == r as i64 || w.raft_leader == NONE || N == 1))
-                    || (st == ST_PROSCRIBED && h == r as u64);
-                if trig && !w.draining[r] && lease_seq(lw) < SEQ {
-                    let pts: u64 = maxu(now, mp);    // monotone HLC read past any revoke (header)
-                    let start: u64 = maxu(now, effp); // acquisitions start at/after the prev
-                                                     // effective expiration (build.go:475-481,
-                                                     // :722-730)
-                    let mut new: u64 = 0;
-                    let mut built: bool = false;
-                    if kind == K_EXPIRATION {
-                        new = lease_pack(r as u64, K_EXPIRATION, start, start + DUR, 0, 0,
-                                         lease_seq(lw) + 1, pts, 1);
-                        built = true;
-                    } else {
-                        // epoch acquisition reads the proposer's own liveness (build.go:497-509);
-                        // MinExpiration forwarded past the prev expiration (build.go:511-558).
-                        // The born-valid gate stands for the heartbeat-refreshed deadline
-                        // (header): C builds against liveness_exp = now+3, never one already
-                        // inside the stasis window.
-                        let fwd: u64 = if no_min_exp_forward { now + 1 } else { maxu(effp, now + 1) };
-                        if LIVENESS_EXP > now && maxu(fwd, LIVENESS_EXP) > now + SKEW {
-                            new = lease_pack(r as u64, K_EPOCH, start, 0, fwd,
-                                             w.liveness_epoch[r], lease_seq(lw) + 1, pts, 1);
-                            built = true;
-                        }
-                    }
-                    if built && (no_sequence_cas || w.committed == lw) {
-                        w.committed = new;
-                    }
-                }
+        let mut revoked: bool = false;
+        lock w = world {
+            let lw: u64 = w.applied[r];
+            let now: u64 = w.clock[r];
+            let mp: u64 = w.min_proposed[r];
+            let h: u64 = lease_holder(lw);
+            // the holder's liveness epoch feeds status only for epoch-kind leases
+            // (eff_exp ignores it for K_EXPIRATION, status.go:116-117)
+            let mut le: u64 = 0;
+            if lease_kind(lw) == K_EPOCH {
+                le = w.liveness_epoch[h as usize];
             }
-        }
-        transfer => {
-            // AdminTransferLease gate (replica_range_lease.go:952-1097: must hold, :986-995;
-            // target not draining, recon §5), REVOKE before proposing
-            // (cmd_lease_transfer.go:63-72; RevokeLease :1112-1115 — own status becomes
-            // PROSCRIBED), build the transfer lease (expiration kind under the
-            // TransferExpirationLeases default, build.go:378-410; Start forwarded to the
-            // current clock, cmd_lease_transfer.go:74-79; seq+1 asserted :81-85), then the same
-            // atomic apply gate as the acquisition (forced_error.go:127-200 governs
-            // TransferLeaseRequest too, recon §4.1 T2). A lost CAS after the revoke leaves the
-            // revoke permanent; the PROSCRIBED trigger in the acquire action re-enters
-            // acquisition (replica_range_lease.go:1500-1526).
-            let t: u64 = choose(0..N) as u64;
-            let mut revoked: bool = false;
-            lock w = world {
-                let lw: u64 = w.applied[r];
-                let now: u64 = w.clock[r];
-                let mp: u64 = w.min_proposed[r];
-                let h: u64 = lease_holder(lw);
-                let mut le: u64 = 0;
-                if lease_kind(lw) == K_EPOCH {
-                    le = w.liveness_epoch[h as usize];
-                }
-                let st: u64 = status_vals(lw, now, r as u64, mp, le);
-                if st == ST_VALID && h == r as u64 && t != r as u64
-                    && !w.draining[t as usize] && lease_seq(lw) + 1 < SEQ {
+            let st: u64 = status_vals(lw, now, r as u64, mp, le);
+            let effp: u64 = eff_exp(lw, le);
+            if st == ST_VALID && h == r as u64 {
+                // AdminTransferLease (replica_range_lease.go:952-1097: must hold, :986-995;
+                // target not draining, recon §5), REVOKE before proposing
+                // (cmd_lease_transfer.go:63-72; RevokeLease :1112-1115 — own status becomes
+                // PROSCRIBED), build the transfer lease (expiration kind under the
+                // TransferExpirationLeases default, build.go:378-410; Start forwarded to the
+                // current clock, cmd_lease_transfer.go:74-79; seq+1 asserted :81-85), then the
+                // same atomic apply gate as the acquisition (forced_error.go:127-200 governs
+                // TransferLeaseRequest too, recon §4.1 T2). A lost CAS after the revoke leaves
+                // the revoke permanent; the PROSCRIBED trigger below re-enters acquisition
+                // (replica_range_lease.go:1500-1526).
+                let t: u64 = choose(0..N) as u64;
+                if t != r as u64 && !w.draining[t as usize] && lease_seq(lw) + 1 < SEQ {
                     if !no_revoke_before_transfer {
                         // RevokeLease (replica_range_lease.go:1112-1115; header: the node's HLC
                         // observed the lease it holds, so its fresh timestamp strictly exceeds
@@ -391,52 +376,90 @@ proc replica[r in 0..N] daemon {
                         w.committed = new;
                     }
                 }
+            } else if (st == ST_EXPIRED
+                    && (no_pre_propose || w.raft_leader == r as i64 || w.raft_leader == NONE || N == 1))
+                || (st == ST_PROSCRIBED && h == r as u64) {
+                // Acquisition (replica_range_lease.go:1570-1583's EXPIRED/PROSCRIBED triggers;
+                // verifyAcquisition folds in: known leader ⇒ must be leader,
+                // verify.go:137-147, unknown leader passes, :159-161; draining nodes leave the
+                // allocator, recon §5) — VerifyAndBuild build.go:220-252, :438-486, :712-730 →
+                // requestLeaseAsync :474-546, ending in the apply-time CAS (checkForcedError,
+                // forced_error.go:127-200): prev == the proposer's applied view (:127-128,
+                // :165-171; whole-record equality IS the (seq, proposed_ts) pair check because
+                // at most one value per sequence is ever committed — the cas_rejects_stale
+                // claim), else LeaseRejectedError (:183-200). A lagging proposer's CAS fails,
+                // which is exactly the below-raft rejection; the grant round-trip of
+                // :1500-1526 is the next loop iteration.
+                if !w.draining[r] && lease_seq(lw) < SEQ {
+                    let pts: u64 = maxu(now, mp);    // monotone HLC read past any revoke (header)
+                    let start: u64 = maxu(now, effp); // acquisitions start at/after the prev
+                                                     // effective expiration (build.go:475-481,
+                                                     // :722-730)
+                    // MinExpiration forwarded past the prev expiration (build.go:511-558)
+                    let fwd: u64 = if no_min_exp_forward { now + 1 } else { maxu(effp, now + 1) };
+                    // desiredLeaseType (replica_range_lease.go:880-906): deterministic — epoch
+                    // when it can serve (build.go:497-509 reads the proposer's own liveness;
+                    // the born-valid test stands for the heartbeat-refreshed deadline, header),
+                    // expiration otherwise.
+                    if KINDS > 1 && LIVENESS_EXP > now && maxu(fwd, LIVENESS_EXP) > now + SKEW {
+                        let new: u64 = lease_pack(r as u64, K_EPOCH, start, 0, fwd,
+                                                  w.liveness_epoch[r], lease_seq(lw) + 1, pts, 1);
+                        if no_sequence_cas || w.committed == lw {
+                            w.committed = new;
+                        }
+                    } else {
+                        let new: u64 = lease_pack(r as u64, K_EXPIRATION, start, start + DUR, 0, 0,
+                                                  lease_seq(lw) + 1, pts, 1);
+                        if no_sequence_cas || w.committed == lw {
+                            w.committed = new;
+                        }
+                    }
+                }
             }
-            if revoked {
-                label revoke_done;
+            // The tick path last (replica_raft.go:1470-1479): every replica action leaves its
+            // clock advanced one tick when the skew bound allows (MaxOffset, status.go:61-99)
+            // — folded, mandatory-when-able, after the action so the initial tick is not
+            // eaten (header).
+            let c: u64 = w.clock[r];
+            let mut mn: u64 = c;
+            for k in 0..N {
+                if w.clock[k] < mn { mn = w.clock[k]; }
+            }
+            if c < TICKS && c + 1 <= mn + SKEW {
+                w.clock[r] = c + 1;
             }
         }
+        if revoked {
+            label revoke_done;
         }
     }
 }
 
-// ---- the environment: clocks, liveness, drains, elections, apply lag ----------------------------
+// ---- the environment: liveness epochs and elections --------------------------------------------
+// (Clock ticks are folded into the replica actions — header. The elect/suspect arms no-op when
+// their gate is false, which is liveness-safe here: no claim ever needs an election or an epoch
+// bump to progress — they are disruptors, not recovery.)
 
 proc environment daemon {
     loop {
-        choose {
-        tick => {
-            // advance one clock within the skew bound (MaxOffset, status.go:61-99; tick path
-            // replica_raft.go:1470-1479)
-            let n: usize = choose(0..N);
-            lock w = world {
-                let c: u64 = w.clock[n];
-                let mut mn: u64 = c;
-                for k in 0..N {
-                    if w.clock[k] < mn { mn = w.clock[k]; }
-                }
-                if c < TICKS && c + 1 <= mn + SKEW {
-                    w.clock[n] = c + 1;
-                }
-            }
-        }
-        suspect => {
-            // node-liveness epoch increment (IncrementEpoch, recon §1.4): epoch leases die with
-            // their epoch (status.go:120-140)
-            let n: usize = choose(0..N);
-            lock w = world {
+        lock w = world {
+            choose {
+            suspect => {
+                // node-liveness epoch increment (IncrementEpoch, recon §1.4): epoch leases die
+                // with their epoch (status.go:120-140). Growth-tier (smoke sets EPOCH=1,
+                // header).
+                let n: usize = choose(0..N);
                 if w.liveness_epoch[n] < EPOCH {
                     w.liveness_epoch[n] += 1;
                 }
             }
-        }
-        elect => {
-            // raft election; lease-agnostic in C — guarded while an epoch lease is owned-live so
-            // leader_when_epoch stays about the collocation mechanism (header; the
-            // no_epoch_liveness variant drops the guard with the coupling). Elections are
-            // bounded (leadership changes are rare; elects_left stands for the term counter).
-            let nl: i64 = choose(0..(N as i64 + 1)) - 1;   // NONE or a replica
-            lock w = world {
+            elect => {
+                // raft election; lease-agnostic in C — guarded while an epoch lease is
+                // owned-live so leader_when_epoch stays about the collocation mechanism
+                // (header; the no_epoch_liveness variant drops the guard with the coupling).
+                // Elections are bounded (leadership changes are rare; elects_left stands for
+                // the term counter).
+                let nl: i64 = choose(0..(N as i64 + 1)) - 1;   // NONE or a replica
                 let mut live_epoch: bool = false;
                 if !no_epoch_liveness {
                     for k in 0..N {
@@ -456,7 +479,7 @@ proc environment daemon {
                     w.elects_left -= 1;
                 }
             }
-        }
+            }
         }
     }
 }
@@ -485,23 +508,21 @@ proc replicator[k in 0..N] daemon {
 }
 
 // ---- fairness --------------------------------------------------------------------------------
-// Raft application, clock ticks, liveness and elections progress independently of the lease
-// protocol's scheduling (raftMu-serialized apply, recon §3; the tick path
-// replica_raft.go:1470-1479) — the lease mechanism's liveness ASSUMES the raft group applies
-// committed entries eventually. Weak fairness cannot express that here: every action is a
-// Mutex acquisition, and in a cycle of replica lock acquisitions the environment is able only
-// in the lock-free states, never continuously — the explorer produced exactly that starvation
-// cycle against transfer_never_strands (replicas spin on CAS failures their lagging applied
-// views doom, while the replicate that would unstick them never runs). Strong fairness on the
-// environment is the intended assumption: able infinitely often ⇒ eventually moves.
+// Raft application, liveness and elections progress independently of the lease protocol's
+// scheduling (raftMu-serialized apply, recon §3) — the lease mechanism's liveness ASSUMES the
+// raft group applies committed entries eventually. Weak fairness cannot express that here:
+// every action is a Mutex acquisition, and in a cycle of replica lock acquisitions the
+// environment is able only in the lock-free states, never continuously — the explorer produced
+// exactly that starvation cycle against transfer_never_strands (replicas spin on CAS failures
+// their lagging applied views doom, while the replicate that would unstick them never runs).
+// Strong fairness is the intended assumption: able infinitely often ⇒ eventually moves.
 fair strong environment;
 fair strong replicator;   // each replica's raft apply progresses on its own (header above)
 fair strong replica;      // the leaseholder's request/tick path is a LOCAL timer and slow
                           // path (replica_raft.go:1470-1479, replica_range_lease.go:1325-1440):
                           // no peer can starve it in C. The single-Mutex granularity makes its
-                          // enabledness flicker with the lock holder (the WAITS analysis on
-                          // transfer_never_strands's second counterexample), which weak
-                          // fairness cannot settle — strong is the intended assumption.
+                          // enabledness flicker with the lock holder, which weak fairness
+                          // cannot settle — strong is the intended assumption.
 
 // ---- the claim ladder (design §5; declaration order = lemma consumption order) -----------------
 
@@ -541,7 +562,9 @@ invariant one_valid_holder:
 
 // the leaseholder is the raft leader for owned-live epoch leases (collocation via desired type
 // + post-apply migration, replica_range_lease.go:880-906, replica_proposal.go:505-510;
-// conditioned on the elect guard — see the header)
+// conditioned on the elect guard — see the header. The guard makes the base-model antecedent
+// reachable only through the handoff window; the no_epoch_liveness variant is what puts the
+// claim to the test)
 invariant leader_when_epoch:
     forall r in 0..N {
         !(owned_valid_v(world.applied[r], world.clock[r], r as u64, world.min_proposed[r],
@@ -564,11 +587,26 @@ property transfer_never_strands for r in 0..N:
 // ---- expectations (design §6; see header for the two re-aimed variants) ------------------------
 
 expect [] => pass;
-expect [no_sequence_cas] => violates one_valid_holder;
-expect [no_pre_propose] => violates one_valid_holder;
+expect [no_sequence_cas] => violates cas_rejects_stale;   // the CAS's own claim is the first
+    // rung of the ladder, so the verdict names it; with --every-failure every downstream claim
+    // falls too — one_valid_holder, leader_when_epoch, acquisition_disjoint,
+    // transfer_never_strands (design §6 aimed at one_valid_holder; the ladder reports the
+    // mechanism first).
+expect [no_pre_propose] => pass;   // design §6 expected a one_valid_holder violation, but the
+    // leader gate is not load-bearing for safety: it is above-raft best-effort routing
+    // (NLHE redirects, verify.go:160-226). Interval safety is carried by build.go's rules
+    // (start >= prev effective expiration, :475-481/:722-730) plus the apply-time CAS
+    // (forced_error.go:127-200) — both intact in the variant. The variant stays as a
+    // regression gate: if the model ever depends on the gate for safety, this fails.
 expect [no_revoke_before_transfer] => violates one_valid_holder;   // recon §4: revoke is what
     // keeps transferer and transferee from overlapping — design §6 aimed this at
     // transfer_never_strands, but without the revoke a failed transfer leaves the transferer
     // valid, which can only HELP that property; the overlap is the real victim.
-expect [no_min_exp_forward] => violates one_valid_holder;
+expect [no_min_exp_forward] => pass;   // unobservable at this horizon: the forwarding
+    // (build.go:511-558) differs from now+1 only when the prev lease is still LIVE at build
+    // (effp > now+1), but acquisitions build only from an EXPIRED prev (build.go:220-232,
+    // folded into the trigger) and transfers are expiration-kind under the
+    // TransferExpirationLeases default (build.go:378-410). The paths where min_exp
+    // forwarding bites — extensions and the post-apply expiration→epoch upgrade
+    // (replica_proposal.go:486-500) — are the omitted renewal machinery (header, follow-up).
 expect [no_epoch_liveness] => violates leader_when_epoch;
