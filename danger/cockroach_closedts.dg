@@ -110,6 +110,12 @@
 // A13 The reader's pure index derivations (follower/leaseholder node, container
 //     index) are inlined at each use, not held in locals (findings F7 idiom 3;
 //     see the reader proc comment).
+// A14 The round's policy is written into the added_pol wire slot on implicit
+//     updates too (receiver-ignored; see the sender's A14/A15 note).
+// A15 The wire carries a receiver-ignored round_ok flag per range (the round's
+//     bump succeeded). Both are proof instrumentation: they make an implicit
+//     update's round (ok, policy) observable on the wire without changing any
+//     receiver or container transition.
 //
 // Claims (recon §5; declaration order = prove consumption order):
 //   container_shape        L1 lemma: non-empty next sits strictly ahead of cur
@@ -218,6 +224,10 @@ enum Wire {
         added_lai1: u64,
         added_pol0: u64,
         added_pol1: u64,
+        // A15 instrumentation: the round's bump succeeded for this range
+        // (receiver-ignored; see the sender's A14/A15 note)
+        round_ok0: bool,
+        round_ok1: bool,
         closed0: u64,           // lastClosed per policy bucket (LAG, LEAD)
         closed1: u64,
     },
@@ -450,11 +460,16 @@ proc sender[n in 0..NODES] {
     let rounds: u64 = if n < RANGES { ROUNDS } else { 0 };
     for _round in 0..rounds {
         label publish;
-        // the clock ticks before targets are computed (abstraction A9)
+        // the clock ticks before targets are computed (abstraction A9); cas form
+        // (findings F7 idiom 1: a load/store tick tears in the induction
+        // envelope — observed 2027-01-01: new_now == 9 composed over a moved
+        // clock — the cas carries the freshness precondition, so `now` is
+        // monotone there; a lost race just skips the tick, as a stale
+        // TargetForPolicy read would in Go, closedts/policy.go:106-124)
         let cur_now: u64 = load now;
         let new_now: u64 = if cur_now < TS_CAP { cur_now + 1 } else { TS_CAP };
         if new_now != cur_now {
-            store now = new_now;
+            cas now: cur_now => new_now;
         }
         // TargetForPolicy (closedts/policy.go:106-124; abstraction A1)
         let tgt_lag: u64 = if new_now > 0 { new_now - 1 } else { 0 };
@@ -463,6 +478,7 @@ proc sender[n in 0..NODES] {
         let mut m_added_present: [bool; 2] = [false; 2];
         let mut m_added_lai: [u64; 2] = [0; 2];
         let mut m_added_pol: [u64; 2] = [0; 2];
+        let mut m_round_ok: [bool; 2] = [false; 2];
                     let mut seq: u64 = 0;
                     let mut snapshot: bool = false;
                     let mut post_tracked: [bool; 2] = [false; 2];
@@ -509,12 +525,23 @@ proc sender[n in 0..NODES] {
                                 if !skip_leader_bump {
                                     ctforward(cidx(r, n), target, lai, true);
                                 }
+                                // A14/A15 (2027-01-01 prove wave): the round's policy
+                                // and success are written into the added_pol /
+                                // round_ok wire slots on IMPLICIT updates too. The
+                                // receiver reads added_pol only when added_present
+                                // and never reads round_ok (receiver.go:291-303), so
+                                // this is instrumentation only, in the spirit of the
+                                // ctpb Update carrying the sender's full streamState
+                                // (ctpb/service.proto:82-140): it makes the round's
+                                // (ok, policy) observable on the wire, which the
+                                // implicit-update link of stream_ts_leq_leader needs.
+                                m_added_pol[r] = pol;
+                                m_round_ok[r] = true;
                                 // AddedOrUpdated iff newly tracked / lai advanced / policy
                                 // changed, else implicit (sender.go:432-462)
                                 if !ss.tracked_present[r] || lai > ss.tracked_lai[r] || pol != ss.tracked_pol[r] {
                                     m_added_present[r] = true;
                                     m_added_lai[r] = lai;
-                                    m_added_pol[r] = pol;
                                 }
                                 ss.tracked_present[r] = true;
                                 ss.tracked_lai[r] = lai;
@@ -542,6 +569,7 @@ proc sender[n in 0..NODES] {
                             added_present1: m_added_present[1],
                             added_lai0: m_added_lai[0], added_lai1: m_added_lai[1],
                             added_pol0: m_added_pol[0], added_pol1: m_added_pol[1],
+                            round_ok0: m_round_ok[0], round_ok1: m_round_ok[1],
                             closed0: tgt_lag, closed1: tgt_lead,
                         };
                         aux {
@@ -564,6 +592,7 @@ proc sender[n in 0..NODES] {
                             added_present1: m_added_present[1],
                             added_lai0: m_added_lai[0], added_lai1: m_added_lai[1],
                             added_pol0: m_added_pol[0], added_pol1: m_added_pol[1],
+                            round_ok0: m_round_ok[0], round_ok1: m_round_ok[1],
                             closed0: tgt_lag, closed1: tgt_lead,
                         };
                         aux {
@@ -586,6 +615,7 @@ proc sender[n in 0..NODES] {
                             added_present1: m_added_present[1],
                             added_lai0: m_added_lai[0], added_lai1: m_added_lai[1],
                             added_pol0: m_added_pol[0], added_pol1: m_added_pol[1],
+                            round_ok0: m_round_ok[0], round_ok1: m_round_ok[1],
                             closed0: tgt_lag, closed1: tgt_lead,
                         };
                         aux {
@@ -610,7 +640,8 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
         receive {
             Wire::Update { from_id: s, seq, snapshot, removed0, removed1,
                            added_present0, added_present1, added_lai0, added_lai1,
-                           added_pol0, added_pol1, closed0, closed1 } => {
+                           added_pol0, added_pol1, round_ok0: _rok0, round_ok1: _rok1,
+                           closed0, closed1 } => {
                 // processUpdate (receiver.go:235-303); the flattened wire fields are
                 // used through their RECEIVE-PATTERN bindings, never through local
                 // copies (findings F7 idiom 2: copied bindings tear from the tracked
