@@ -574,6 +574,11 @@ lemma holder_range by ():
     lease_holder(world.committed) < N as u64
         && forall r in 0..N { lease_holder(world.applied[r]) < N as u64 };
 
+// the raft lead is NONE or a voter index (elect chooses from -1..N-1; the replicator's
+// collocation arm sets a replica index, replica_proposal.go:505-510)
+lemma leader_range by ():
+    world.raft_leader >= NONE && world.raft_leader < N as i64;
+
 // sequence monotonicity (replica_proposal.go:348-371)
 transition seq_monotone:
     forall r in 0..N { lease_seq(world.applied[r]) >= lease_seq(old.world.applied[r]) };
@@ -597,7 +602,7 @@ lemma applied_matches:
 
 // at most one lease value lives at each sequence number: two applied views with the same
 // sequence are the same word (one committed word per sequence, applied_matches)
-lemma seq_coherent by applied_matches:
+lemma seq_coherent by applied_matches, holder_range:
     forall a in 0..N {
         forall b in 0..N {
             lease_seq(world.applied[a]) != lease_seq(world.applied[b])
@@ -608,6 +613,9 @@ lemma seq_coherent by applied_matches:
 // the sequence cap the build gates assert (seq(lw) < SEQ; seq+1 < SEQ asserted for transfers,
 // cmd_lease_transfer.go:81-85)
 lemma seq_cap by (): lease_seq(world.committed) <= SEQ;
+
+// the bands of every minted lease word; reads holders, so it rests on holder_range for the
+// claim's own indexing (the panic the induction otherwise meets mid-claim)
 
 // an applied acquisition starts at/after the effective expiration of the lease it replaces
 // (build.go:722-730, leaseStart :475-481; the min_exp/prev coupling of
@@ -624,7 +632,7 @@ transition acquisition_disjoint:
 // now+1) with now <= start) and LIVENESS_EXP == 2*DUR <= start + DUR because every
 // acquisition starts at/after the bootstrap's expiration DUR (the chain floor,
 // acquisition_disjoint). An epoch bump only lowers the effective expiration onto min_exp.
-lemma lease_bands by ():
+lemma lease_bands by holder_range, liveness_range:
     eff_exp(world.committed,
             world.liveness_epoch[lease_holder(world.committed) as usize])
         >= lease_start(world.committed)
@@ -648,7 +656,7 @@ lemma lease_bands by ():
 // either proscribed off it (the transferer's revoke, cmd_lease_transfer.go:63-72 — the only
 // way to go stale while the record is still live) or its record's window closed at/below the
 // current start (acquisition_disjoint chained over the band lease_bands)
-lemma stale_owned_is_dead:
+lemma stale_owned_is_dead by lease_bands, applied_matches, holder_range:
     forall r in 0..N {
         !(lease_holder(world.applied[r]) == r as u64
             && lease_seq(world.applied[r]) < lease_seq(world.committed))
@@ -660,7 +668,7 @@ lemma stale_owned_is_dead:
 
 // the pairwise form: any two applied views an older-owned apart obey the same death (the
 // replicator step lifts the committed form through applied_matches)
-lemma stale_owned_pairwise:
+lemma stale_owned_pairwise by stale_owned_is_dead, applied_matches, holder_range:
     forall r in 0..N {
         forall s in 0..N {
             !(lease_holder(world.applied[r]) == r as u64
@@ -690,7 +698,7 @@ invariant one_valid_holder:
 // (replica_proposal.go:505-510) and the elect guard blocks every later leadership change
 // while the owned-valid status holds (reading min_proposed as 0 only makes the guard's
 // validity test weaker, so a genuinely owned-valid holder always trips it)
-lemma leader_collocation by ():
+lemma leader_collocation by holder_range, leader_range:
     forall r in 0..N {
         !(owned_valid_v(world.applied[r], world.clock[r], r as u64, world.min_proposed[r],
                         world.liveness_epoch[lease_holder(world.applied[r]) as usize])
