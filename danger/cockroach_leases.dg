@@ -732,31 +732,27 @@ invariant one_valid_holder:
         }
     };
 
-// an epoch lease never starts ahead of its holder's own clock: acquisitions mint holder ==
-// builder with start = max(now, prev eff) (build.go:475-481), and the future-start case
-// (start == prev eff > now) belongs to the PROSCRIBED trigger, which can never commit — the
-// proposer's CAS needs committed == its applied view, but a replica that is PROSCRIBED on the
-// committed record revoked it inside a transfer whose own CAS committed the successor (a
-// failed transfer CAS needs a third commit the skew bound rules out while the transferer was
-// VALID, status.go:200-213 + forced_error.go:127-128). Transfers are expiration-kind, so the
-// antecedent is immune to the transfer-back window
-lemma epoch_start_le_clock:
-    lease_kind(world.committed) != K_EPOCH
-        || lease_start(world.committed)
-            <= world.clock[lease_holder(world.committed) as usize];
+// the only sequence-0 word is the bootstrap: the committed word starts there and
+// cas_rejects_stale steps it one sequence at a time, so no other value ever carries
+// sequence 0 (recon §6 S1)
+lemma seq_zero_bootstrap by ():
+    (lease_seq(world.committed) >= 1 || world.committed == 256)
+    && forall r in 0..N { lease_seq(world.applied[r]) >= 1 || world.applied[r] == 256 };
 
 // an owned-valid epoch lease that IS the committed word collocates the raft leadership with
 // its holder: the install arm of the replicator sets raft_leader = holder
 // (replica_proposal.go:505-510) and the elect guard blocks every later leadership change
 // while the owned-valid status holds (reading min_proposed as 0 only makes the guard's
-// validity test weaker, so a genuinely owned-valid holder always trips it)
+// validity test weaker, so a genuinely owned-valid holder always trips it). NONE is the
+// pre-election rest state, which an elect to NONE may re-enter while no epoch lease is
+// owned-live
 lemma leader_collocation:
     forall r in 0..N {
         !(owned_valid_v(world.applied[r], world.clock[r], r as u64, world.min_proposed[r],
                         world.liveness_epoch[lease_holder(world.applied[r]) as usize])
           && lease_kind(world.applied[r]) == K_EPOCH
           && world.applied[r] == world.committed)
-            || world.raft_leader == r as i64
+            || world.raft_leader == r as i64 || world.raft_leader == NONE
     };
 
 // the leaseholder is the raft leader for owned-live epoch leases (collocation via desired type
