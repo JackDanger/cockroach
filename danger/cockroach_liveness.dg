@@ -424,6 +424,12 @@ lemma fe_exp_at_cas:
             || liv_expiration(node[p as usize].fe_word) == liv_expiration(node[p as usize].cw)
     };
 
+// a process's last clock read never exceeds now (t1 is only ever loaded from now, and now is
+// monotone: the clock's fetch-add makes the increase visible to the prover — the earlier
+// store-with-data-dependent-choose-bound form hid it, see the clock proc's comment).
+lemma t1_le_now:
+    forall p in 0..NODES { node[p as usize].t1 <= now };
+
 // a row's expiration never lies ahead of its owner's last clock read + THRESHOLD: only the
 // owner's beat CPut writes the expiration (HB-2), to exactly t1 + THRESHOLD, and t1 is
 // per-process monotone (now is monotone; the fence CPut keeps the expiration, FE-1). This is
