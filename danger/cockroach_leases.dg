@@ -564,15 +564,18 @@ lemma clock_cap by ():
 lemma clock_skew by ():
     forall a in 0..N { forall b in 0..N { world.clock[a] <= world.clock[b] + SKEW } };
 
-// liveness epochs start at 1 and bump only up to the EPOCH cap (IncrementEpoch, recon §1.4)
+// liveness epochs start at 1 and bump only up to the EPOCH cap (IncrementEpoch, recon §1.4).
+// Over the full literal array length (cells past N sit at their initial 1): the claims index
+// this array at packed holder fields, whose bound the prover must see cell-by-cell
 lemma liveness_range by ():
-    forall r in 0..N { world.liveness_epoch[r] >= 1 && world.liveness_epoch[r] <= EPOCH };
+    forall r in 0..3 { world.liveness_epoch[r] >= 1 && world.liveness_epoch[r] <= EPOCH };
 
-// every committed or applied lease names a voter of the range (builds and transfers mint
-// holders from 0..N; the bootstrap names replica 0)
+// every committed or applied lease names a replica INSIDE the arrays (builds and transfers
+// mint holders from 0..N, N <= 3; the bootstrap and the never-written cells past N name
+// replica 0). This is the claim-indexing bound: liveness_epoch[holder] is always in bounds
 lemma holder_range by ():
-    lease_holder(world.committed) < N as u64
-        && forall r in 0..N { lease_holder(world.applied[r]) < N as u64 };
+    lease_holder(world.committed) <= 2
+        && forall r in 0..3 { lease_holder(world.applied[r]) <= 2 };
 
 // the raft lead is NONE or a voter index (elect chooses from -1..N-1; the replicator's
 // collocation arm sets a replica index, replica_proposal.go:505-510)
