@@ -105,12 +105,11 @@
 //      the advance into those reads loses no cross-node interleaving. The tick daemon's
 //      ceiling gate (design: "stops when ub is set and cur+1 > ub") is subsumed: the
 //      B-1 envelope guard admits only ceilings >= WALL_MAX, which the horizon already
-//      respects, so the gate never binds. The advance stores via `cas phys_i: cur =>
-//      nxt`: when two readers race, the loser's cas fails — exactly the convergence of
-//      the real CAS loop (hlc.go:366-375, omission 1: "the end result is the max of
-//      all attempted writes") — removing the unreal regress-below-a-concurrent-advance
-//      interleavings a bare store admits (behavior the real oracle never had; the
-//      monotone-jump behavior set is otherwise unchanged).
+//      respects, so the gate never binds. A bare store of the chosen value can regress
+//      the word below a concurrent reader's advance — an interleaving the real CAS loop
+//      (hlc.go:366-375) does not have — but phys_i feeds only monotone-insensitive
+//      consumers (Now's reset guard, the max-offset gate), the regression is
+//      claim-inert here, and the cas form cost more explored states than it saved.
 //  11. The updater's selective receive has no else-timeout arm (the design's "round with
 //      no message"): api sends exactly ROUNDS messages per peer and the updater processes
 //      every one, as the RPC handler does — every Update that Go would run is run.
@@ -226,9 +225,7 @@ aux delivered_max1: u64 = 0;
 fn read_phys0() -> u64 {
     let cur: u64 = load phys0;
     let nxt: u64 = choose(cur..WALL_MAX + 1);
-    if nxt != cur {
-        let ok: bool = (cas phys0: cur => nxt).is_ok();
-    }
+    if nxt != cur { store phys0 = nxt; }
     nxt
 }
 fn read_phys1() -> u64 {
@@ -326,13 +323,13 @@ proc api[i in 0..NODES] {
 // (hlc.go:471-499). One receive per round, value read into a local once; every delivered
 // message is applied (header note 11).
 proc updater[j in 0..NODES] mailbox<Msg> {
-    let mut got: u64 = 0;   // packed remote timestamp this round's arm is applying
     for round in 0..ROUNDS {
         receive {
-            Msg::Remote { packed } => {
-                got = packed;
-                let rw: u64 = packed / lpack();
-                let rl: u8 = (packed % lpack()) as u8;
+            // got is bound BY the receive pattern (not copied into a plain local), so
+            // the prover reads it as the arm's own message part at update_applied
+            Msg::Remote { packed: got } => {
+                let rw: u64 = got / lpack();
+                let rl: u8 = (got % lpack()) as u8;
                 // max-offset gate (hlc.go:518, 520-526): an untrustworthy remote wall time
                 // is an error return with no update. offset <= 0 passes, as does
                 // offset <= maxOffset.
