@@ -145,8 +145,15 @@ param TXNS: u64 = 2;
 param REQS: u64 = 2;            // model full: 3 (recon C3/C4: waiters 2-3)
 param ROUNDS: u64 = 1;          // one lock cycle per request in the checker
 
-model { KEYS = 2; TXNS = 2; REQS = 2; ROUNDS = 1; }           // smoke / exhaust tier
-model full { KEYS = 2; TXNS = 2; REQS = 3; ROUNDS = 1; }      // prove tier
+// The constraints bound every param for the prove tier: the prover only unrolls
+// loops whose bounds are literals or constraint-kept params (docs/formal-induction.md),
+// so every helper scan below runs over a literal stride (3 = REQS max) or a
+// constraint-bounded param range, with queue_len checks INSIDE the body. Reachable
+// states always have queue_len <= REQS (L1), so the exhaust tier is unchanged.
+model { KEYS = 2; TXNS = 2; REQS = 2; ROUNDS = 1;
+    constraint KEYS < 3; constraint TXNS < 3; constraint REQS < 4; constraint ROUNDS < 2; }
+model full { KEYS = 2; TXNS = 2; REQS = 3; ROUNDS = 1;
+    constraint KEYS < 3; constraint TXNS < 3; constraint REQS < 4; constraint ROUNDS < 2; }
 
 variant missed_wake;
 variant no_self_skip;
@@ -203,17 +210,16 @@ fn lk(k: u64, r: u64) -> usize { (k * 3 + r) as usize }      // (key, request) l
 // Latch acquisition question (latch_manager.go; read latches share, write excludes):
 // may request r take its latch on k now? Shared -> read (1); Exclusive/Intent -> write (2).
 fn latch_free(g: &KL, k: u64, r: u64, s: u64) -> bool {
-    let mut r2: u64 = 0;
-    while r2 < REQS {
+    let mut free: bool = true;
+    for r2 in 0..REQS {
         if r2 != r {
             let l: u64 = g.latch[lk(k, r2)];
             if l != 0 && !(s == 1 && l == 1) {
-                return false;
+                free = false;
             }
         }
-        r2 += 1;
     }
-    true
+    free
 }
 
 fn txn_of(r: u64) -> u64 { r % TXNS }     // per-request txn assignment (design §Params)
@@ -229,39 +235,37 @@ fn conflicts_str(a: u64, b: u64) -> bool {
 
 fn n_holders(g: &KL, k: u64) -> u64 {
     let mut n: u64 = 0;
-    let mut t: u64 = 0;
-    while t < TXNS {
+    for t in 0..TXNS {
         if g.holders[hk(k, t)] != 0 {
             n += 1;
         }
-        t += 1;
     }
     n
 }
 
 // slot of request r on key k's queue, -1 if not queued (g.mu.locks[kl] membership, :3088)
 fn qfind(g: &KL, k: u64, r: u64) -> i64 {
+    let mut found: i64 = -1;
     let mut i: u64 = 0;
-    while i < g.queue_len[k as usize] {
-        if g.queue[qk(k, i)] == r as i64 {
-            return i as i64;
+    while i < 3 {
+        if found < 0 && i < g.queue_len[k as usize] && g.queue[qk(k, i)] == r as i64 {
+            found = i as i64;
         }
         i += 1;
     }
-    -1
+    found
 }
 
 // conflictsWithLockHolders (:3011-3051): a different-txn holder whose strength
 // conflicts with s (own-txn holders are skipped, :3038-3044).
 fn holder_conflict(g: &KL, k: u64, t: u64, s: u64) -> bool {
-    let mut t2: u64 = 0;
-    while t2 < TXNS {
+    let mut bad: bool = false;
+    for t2 in 0..TXNS {
         if t2 != t && g.holders[hk(k, t2)] != 0 && conflicts_str(g.holders[hk(k, t2)], s) {
-            return true;
+            bad = true;
         }
-        t2 += 1;
     }
-    false
+    bad
 }
 
 // claimantTxnFor (:2623-2656): first different-txn holder if the key is held by one
@@ -269,12 +273,14 @@ fn holder_conflict(g: &KL, k: u64, t: u64, s: u64) -> bool {
 // so the lowest index IS the front); own-txn holders are skipped (:2633-2642) and the
 // scan falls through to the queue head (:2651-2655).
 fn claimant_txn(g: &KL, k: u64, t: u64) -> i64 {
-    let mut t2: u64 = 0;
-    while t2 < TXNS {
-        if t2 != t && g.holders[hk(k, t2)] != 0 {
-            return t2 as i64;
+    let mut held: i64 = -1;
+    for t2 in 0..TXNS {
+        if held < 0 && t2 != t && g.holders[hk(k, t2)] != 0 {
+            held = t2 as i64;
         }
-        t2 += 1;
+    }
+    if held >= 0 {
+        return held;
     }
     let h: i64 = g.queue[qk(k, 0)];
     if h < 0 {
@@ -284,14 +290,13 @@ fn claimant_txn(g: &KL, k: u64, t: u64) -> i64 {
 }
 
 fn claimant_held(g: &KL, k: u64, t: u64) -> bool {
-    let mut t2: u64 = 0;
-    while t2 < TXNS {
+    let mut held: bool = false;
+    for t2 in 0..TXNS {
         if t2 != t && g.holders[hk(k, t2)] != 0 {
-            return true;
+            held = true;
         }
-        t2 += 1;
     }
-    false
+    held
 }
 
 // shouldRequestActivelyWait (:3173-3208): conflict with a holder, or with an earlier
@@ -302,20 +307,25 @@ fn should_wait(g: &KL, k: u64, r: u64, s: u64) -> bool {
     if holder_conflict(g, k, t, s) {
         return true;
     }
+    // scan the slots BEFORE self only: once self is found, later slots cannot
+    // hold the request back (:3191-3194)
+    let mut waits: bool = false;
+    let mut met_self: bool = false;
     let mut j: u64 = 0;
-    while j < g.queue_len[k as usize] {
-        let r2: i64 = g.queue[qk(k, j)];
-        if r2 == r as i64 {
-            return false;   // found self first: no conflicting waiter ahead (:3191-3194)
-        }
-        if no_self_skip || txn_of(r2 as u64) != t {
-            if conflicts_str(g.q_str[qk(k, j)], s) {
-                return true;
+    while j < 3 {
+        if !met_self && j < g.queue_len[k as usize] {
+            let r2: i64 = g.queue[qk(k, j)];
+            if r2 == r as i64 {
+                met_self = true;
+            } else if no_self_skip || txn_of(r2 as u64) != t {
+                if conflicts_str(g.q_str[qk(k, j)], s) {
+                    waits = true;
+                }
             }
         }
         j += 1;
     }
-    false   // self is always in the queue here; C panics (:3208)
+    waits   // self is always in the queue here; C panics (:3208)
 }
 
 // ---- fused queue/guard mutation helpers (run inside the key's lock section) ----------------
@@ -334,26 +344,36 @@ fn done_waiting(g: &mut KL, r: u64) {
 fn insert_q(g: &mut KL, k: u64, r: u64, s: u64) {
     let prom: bool = g.holders[hk(k, txn_of(r))] != 0;
     let len: u64 = g.queue_len[k as usize];
+    if len >= 3 {
+        return;   // unreachable: a full queue holds every request (REQS <= 3), so the
+                  // caller's qfind already found this one; the guard keeps arbitrary
+                  // prover states in-bounds (panic claim)
+    }
     let mut pos: u64 = len;
     let mut j: u64 = 0;
-    while j < len {
-        let pj: bool = g.q_prom[qk(k, j)];
-        let sj: i64 = g.queue[qk(k, j)];
-        // does the existing slot sort after the new request? (after, :1451)
-        let j_after: bool = if pj != prom { prom } else { sj > r as i64 };
-        if j_after {
-            pos = j;
-            break;
+    while j < 3 {
+        if pos == len && j < len {
+            let pj: bool = g.q_prom[qk(k, j)];
+            let sj: i64 = g.queue[qk(k, j)];
+            // does the existing slot sort after the new request? (after, :1451)
+            let j_after: bool = if pj != prom { prom } else { sj > r as i64 };
+            if j_after {
+                pos = j;
+            }
         }
         j += 1;
     }
     let mut i: u64 = len;
-    while i > pos {
-        g.queue[qk(k, i)] = g.queue[qk(k, i - 1)];
-        g.q_active[qk(k, i)] = g.q_active[qk(k, i - 1)];
-        g.q_str[qk(k, i)] = g.q_str[qk(k, i - 1)];
-        g.q_prom[qk(k, i)] = g.q_prom[qk(k, i - 1)];
-        i -= 1;
+    let mut sh: u64 = 0;
+    while sh < 3 {
+        if i > pos {
+            g.queue[qk(k, i)] = g.queue[qk(k, i - 1)];
+            g.q_active[qk(k, i)] = g.q_active[qk(k, i - 1)];
+            g.q_str[qk(k, i)] = g.q_str[qk(k, i - 1)];
+            g.q_prom[qk(k, i)] = g.q_prom[qk(k, i - 1)];
+            i -= 1;
+        }
+        sh += 1;
     }
     g.queue[qk(k, pos)] = r as i64;
     g.q_active[qk(k, pos)] = true;
@@ -367,12 +387,16 @@ fn insert_q(g: &mut KL, k: u64, r: u64, s: u64) {
 fn remove_slot(g: &mut KL, k: u64, pos: u64) {
     let len: u64 = g.queue_len[k as usize];
     let mut i: u64 = pos;
-    while i + 1 < len {
-        g.queue[qk(k, i)] = g.queue[qk(k, i + 1)];
-        g.q_active[qk(k, i)] = g.q_active[qk(k, i + 1)];
-        g.q_str[qk(k, i)] = g.q_str[qk(k, i + 1)];
-        g.q_prom[qk(k, i)] = g.q_prom[qk(k, i + 1)];
-        i += 1;
+    let mut sh: u64 = 0;
+    while sh < 3 {
+        if i + 1 < len {
+            g.queue[qk(k, i)] = g.queue[qk(k, i + 1)];
+            g.q_active[qk(k, i)] = g.q_active[qk(k, i + 1)];
+            g.q_str[qk(k, i)] = g.q_str[qk(k, i + 1)];
+            g.q_prom[qk(k, i)] = g.q_prom[qk(k, i + 1)];
+            i += 1;
+        }
+        sh += 1;
     }
     g.queue[qk(k, len - 1)] = -1;
     g.q_active[qk(k, len - 1)] = false;
@@ -386,8 +410,8 @@ fn remove_slot(g: &mut KL, k: u64, pos: u64) {
 // (:2567-2574); notify only on a meaningful change (canElideWaitingStateUpdate :2556).
 fn inform(g: &mut KL, k: u64) {
     let mut i: u64 = 0;
-    while i < g.queue_len[k as usize] {
-        if g.q_active[qk(k, i)] {
+    while i < 3 {
+        if i < g.queue_len[k as usize] && g.q_active[qk(k, i)] {
             let r: u64 = g.queue[qk(k, i)] as u64;
             let t: u64 = txn_of(r);
             let ct: i64 = claimant_txn(g, k, t);
@@ -415,8 +439,7 @@ fn recompute(g: &mut KL, k: u64) {
     let mut strongest: u64 = 0;
     let mut nh: u64 = 0;
     let mut holder_t: i64 = -1;
-    let mut t: u64 = 0;
-    while t < TXNS {
+    for t in 0..TXNS {
         let h: u64 = g.holders[hk(k, t)];
         if h != 0 {
             nh += 1;
@@ -425,25 +448,28 @@ fn recompute(g: &mut KL, k: u64) {
                 strongest = h;
             }
         }
-        t += 1;
     }
     if nh != 1 {
         holder_t = -1;   // lockHolderTxn is nil if more than one txn holds (:3847-3850)
     }
+    let mut stopped: bool = false;
     let mut i: u64 = 0;
-    while i < g.queue_len[k as usize] {
-        let r: u64 = g.queue[qk(k, i)] as u64;
-        let m: u64 = g.q_str[qk(k, i)];
-        let belongs: bool = holder_t >= 0 && txn_of(r) == holder_t as u64;
-        if conflicts_str(m, strongest) && !belongs {
-            break;
-        }
-        if g.q_active[qk(k, i)] {
-            g.q_active[qk(k, i)] = false;
-            done_waiting(g, r);
-        }
-        if strongest < m {
-            strongest = m;
+    while i < 3 {
+        if !stopped && i < g.queue_len[k as usize] {
+            let r: u64 = g.queue[qk(k, i)] as u64;
+            let m: u64 = g.q_str[qk(k, i)];
+            let belongs: bool = holder_t >= 0 && txn_of(r) == holder_t as u64;
+            if conflicts_str(m, strongest) && !belongs {
+                stopped = true;   // stop at the first conflict (:3874-3878)
+            } else {
+                if g.q_active[qk(k, i)] {
+                    g.q_active[qk(k, i)] = false;
+                    done_waiting(g, r);
+                }
+                if strongest < m {
+                    strongest = m;
+                }
+            }
         }
         i += 1;
     }
@@ -460,18 +486,21 @@ fn release_compatible(g: &mut KL, k: u64) {
         return;   // :4207-4209
     }
     let mut mode: u64 = 0;
+    let mut stopped: bool = false;
     let mut i: u64 = 0;
-    while i < g.queue_len[k as usize] {
-        let m: u64 = g.q_str[qk(k, i)];
-        if mode == 0 {
-            mode = m;
-        } else if conflicts_str(mode, m) {
-            break;
-        }
-        if g.q_active[qk(k, i)] {
-            let r: u64 = g.queue[qk(k, i)] as u64;
-            g.q_active[qk(k, i)] = false;
-            done_waiting(g, r);
+    while i < 3 {
+        if !stopped && i < g.queue_len[k as usize] {
+            let m: u64 = g.q_str[qk(k, i)];
+            if mode == 0 {
+                mode = m;
+            } else if conflicts_str(mode, m) {
+                stopped = true;   // stop at the first conflict with the head (:4218-4225)
+            }
+            if !stopped && g.q_active[qk(k, i)] {
+                let r: u64 = g.queue[qk(k, i)] as u64;
+                g.q_active[qk(k, i)] = false;
+                done_waiting(g, r);
+            }
         }
         i += 1;
     }
@@ -482,7 +511,13 @@ fn release_compatible(g: &mut KL, k: u64) {
 // an ACTIVE one is nudged (removeLockingRequest :3929-3930) and will re-scan.
 fn release_txn_requests(g: &mut KL, k: u64, t: u64) {
     let mut i: u64 = 0;
-    while i < g.queue_len[k as usize] {
+    let mut sh: u64 = 0;
+    while sh < 6 {
+        // a removal shifts the tail down (i stays), a non-match advances i; each of
+        // the <= 3 slots is visited at most once either way, so 6 turns suffice
+        if i >= g.queue_len[k as usize] {
+            break;
+        }
         let r: u64 = g.queue[qk(k, i)] as u64;
         if txn_of(r) == t {
             if g.q_active[qk(k, i)] {
@@ -492,6 +527,7 @@ fn release_txn_requests(g: &mut KL, k: u64, t: u64) {
         } else {
             i += 1;
         }
+        sh += 1;
     }
 }
 
@@ -662,8 +698,8 @@ fn shape_k(g: &KL, k: u64) -> bool {
                 return false;
             }
             let mut j: u64 = 0;
-            while j < i {
-                if g.queue[qk(k, j)] == id {
+            while j < 3 {
+                if j < i && g.queue[qk(k, j)] == id {
                     return false;
                 }
                 j += 1;
@@ -689,15 +725,17 @@ invariant queue_shape:
 fn sorted_k(g: &KL, k: u64) -> bool {
     let len: u64 = g.queue_len[k as usize];
     let mut i: u64 = 0;
-    while i + 1 < len {
-        let pa: bool = g.q_prom[qk(k, i)];
-        let pb: bool = g.q_prom[qk(k, i + 1)];
-        let sa: i64 = g.queue[qk(k, i)];
-        let sb: i64 = g.queue[qk(k, i + 1)];
-        // slot i+1 must sort after slot i: (after, :1451)
-        let b_after_a: bool = if pb != pa { pa } else { sb > sa };
-        if !b_after_a {
-            return false;
+    while i < 3 {
+        if i + 1 < len {
+            let pa: bool = g.q_prom[qk(k, i)];
+            let pb: bool = g.q_prom[qk(k, i + 1)];
+            let sa: i64 = g.queue[qk(k, i)];
+            let sb: i64 = g.queue[qk(k, i + 1)];
+            // slot i+1 must sort after slot i: (after, :1451)
+            let b_after_a: bool = if pb != pa { pa } else { sb > sa };
+            if !b_after_a {
+                return false;
+            }
         }
         i += 1;
     }
@@ -732,20 +770,21 @@ fn blocked(g: &KL, k: u64, i: u64) -> bool {
     if holder_conflict(g, k, txn_of(r), s) {
         return true;
     }
+    let mut b: bool = false;
     let mut j: u64 = 0;
-    while j < i {
-        if conflicts_str(g.q_str[qk(k, j)], s) {
-            return true;
+    while j < 3 {
+        if j < i && conflicts_str(g.q_str[qk(k, j)], s) {
+            b = true;
         }
         j += 1;
     }
-    false
+    b
 }
 
 invariant waiter_blocked:
     forall k in 0..KEYS {
-        forall i in 0..(lt.queue_len[k as usize]) {
-            !lt.q_active[qk(k, i)] || blocked(&lt, k, i)
+        forall i in 0..REQS {
+            !(i < lt.queue_len[k as usize]) || !lt.q_active[qk(k, i)] || blocked(&lt, k, i)
         }
     };
 
@@ -754,25 +793,32 @@ invariant waiter_blocked:
 // (:4218-4237, :3880-3896; same-txn carve-out via the :3196 skip).
 fn prefix_ok(g: &KL, k: u64) -> bool {
     let len: u64 = g.queue_len[k as usize];
+    let mut ok: bool = true;
     let mut i: u64 = 0;
-    while i < len {
-        let mut j: u64 = i + 1;
-        while j < len {
-            let ta: u64 = txn_of(g.queue[qk(k, i)] as u64);
-            let tb: u64 = txn_of(g.queue[qk(k, j)] as u64);
-            if g.q_active[qk(k, i)] && !g.q_active[qk(k, j)] && ta != tb {
-                return false;
+    while i < 3 {
+        if i < len {
+            let mut j: u64 = i + 1;
+            let mut sh: u64 = 0;
+            while sh < 3 {
+                if j < len {
+                    let ta: u64 = txn_of(g.queue[qk(k, i)] as u64);
+                    let tb: u64 = txn_of(g.queue[qk(k, j)] as u64);
+                    if g.q_active[qk(k, i)] && !g.q_active[qk(k, j)] && ta != tb {
+                        ok = false;
+                    }
+                    if !g.q_active[qk(k, i)] && !g.q_active[qk(k, j)] && ta != tb
+                        && conflicts_str(g.q_str[qk(k, i)], g.q_str[qk(k, j)])
+                    {
+                        ok = false;
+                    }
+                }
+                j += 1;
+                sh += 1;
             }
-            if !g.q_active[qk(k, i)] && !g.q_active[qk(k, j)] && ta != tb
-                && conflicts_str(g.q_str[qk(k, i)], g.q_str[qk(k, j)])
-            {
-                return false;
-            }
-            j += 1;
         }
         i += 1;
     }
-    true
+    ok
 }
 
 invariant claim_prefix:
@@ -794,8 +840,8 @@ fn claimant_right(g: &KL, k: u64, i: u64) -> bool {
 
 invariant claimant_correct:
     forall k in 0..KEYS {
-        forall i in 0..(lt.queue_len[k as usize]) {
-            !lt.q_active[qk(k, i)] || claimant_right(&lt, k, i)
+        forall i in 0..REQS {
+            !(i < lt.queue_len[k as usize]) || !lt.q_active[qk(k, i)] || claimant_right(&lt, k, i)
         }
     };
 
@@ -803,8 +849,9 @@ invariant claimant_correct:
 // panic guard :2567-2570).
 invariant waitself_unheld:
     forall k in 0..KEYS {
-        forall i in 0..(lt.queue_len[k as usize]) {
-            !(lt.q_active[qk(k, i)]
+        forall i in 0..REQS {
+            !(i < lt.queue_len[k as usize]
+                && lt.q_active[qk(k, i)]
                 && lt.ws_kind[lt.queue[qk(k, i)] as usize] == 2)
                 || n_holders(&lt, k) == 0
         }
@@ -819,20 +866,24 @@ fn settled(g: &KL, k: u64) -> bool {
         return true;   // :4182 precondition; held keys are L4/L6's job
     }
     let mut mode: u64 = 0;
+    let mut stopped: bool = false;
+    let mut ok: bool = true;
     let mut i: u64 = 0;
-    while i < g.queue_len[k as usize] {
-        let m: u64 = g.q_str[qk(k, i)];
-        if mode == 0 {
-            mode = m;
-        } else if conflicts_str(mode, m) {
-            return true;   // the walk stops here (:4218-4225); the tail is untouched
-        }
-        if g.q_active[qk(k, i)] {
-            return false;
+    while i < 3 {
+        if !stopped && i < g.queue_len[k as usize] {
+            let m: u64 = g.q_str[qk(k, i)];
+            if mode == 0 {
+                mode = m;
+            } else if conflicts_str(mode, m) {
+                stopped = true;   // the walk stops here (:4218-4225); tail untouched
+            }
+            if !stopped && g.q_active[qk(k, i)] {
+                ok = false;
+            }
         }
         i += 1;
     }
-    true
+    ok
 }
 
 invariant queue_settled:
