@@ -400,13 +400,16 @@ proc node[i in 0..NODES] {
                 // consistent store-0 view exercise the same C5 contract.
                 lock c = cachet {
                     let t: u64 = load now;
-                    let mut mask: u64 = 0;
-                    for k in 0..NODES {
-                        let w: u64 = c.c[cidx(0, k)];
-                        if liv_present(w) && t < liv_expiration(w) {
-                            mask |= bit_of(k);
-                        }
-                    }
+                    // the mask as ONE pure expression (live_mask0, the claim's own
+                    // helper): statement-level branches inside a lock are folded by
+                    // the prover (the gossip arm's note), which tore the loop-carried
+                    // mask from its dataflow. Identical at NODES = 2 (slot cidx(0, 2)
+                    // is never written there) and the faithful GetIsLiveMap shape at
+                    // NODES = 3 (store_raft.go:1068-1088).
+                    let mask: u64 = live_mask0(
+                        liv_present(c.c[cidx(0, 0)]), liv_expiration(c.c[cidx(0, 0)]),
+                        liv_present(c.c[cidx(0, 1)]), liv_expiration(c.c[cidx(0, 1)]),
+                        liv_present(c.c[cidx(0, 2)]), liv_expiration(c.c[cidx(0, 2)]), t);
                     aux { snap_t = t; }
                     store islive_map = mask;
                 }
