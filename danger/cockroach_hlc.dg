@@ -64,7 +64,16 @@
 //      lemma mirror_exact) is collapsed to this single word — the split would invent a
 //      torn intermediate state the sources do not have — so mirror_exact is definitional
 //      and drops out of the lemma ladder. The mutex (clk0/clk1) protects Logical and
-//      wallTimeUpperBound.
+//      wallTimeUpperBound. REPAIR (prove tier): the wall stores are written as
+//      `cas wall_i: w => value` on the word just read inside the held c.mu, where the
+//      real code has a bare store. Under the mutex the word cannot have moved since the
+//      read, so the cas always succeeds in every run the explorer can reach — the
+//      checked behavior is identical (the smoke tier re-passed at the same 244,485
+//      states) — but the prover's folded relation forgets that freshness (docs/
+//      formal-induction.md: "state the write as a cas or a packed word when the branch
+//      semantics matter"); the cas carries the precondition itself, and the never-real
+//      failed-cas path leaves the clock untouched (the updater's `applied` flag keeps
+//      it out of the delivered_max ghost and the update_applied label).
 //   8. The upper-bound persist (hlc.go:574-582) collapses to the in-memory store: the
 //      persistFn cannot fail in the model (omission: disk).
 //   9. RefreshHLCUpperBound fires one-shot per node (the initial persist of
@@ -210,7 +219,9 @@ aux delivered_max1: u64 = 0;
 fn read_phys0() -> u64 {
     let cur: u64 = load phys0;
     let nxt: u64 = choose(cur..WALL_MAX + 1);
-    if nxt != cur { store phys0 = nxt; }
+    if nxt != cur {
+        let ok: bool = (cas phys0: cur => nxt).is_ok();
+    }
     nxt
 }
 fn read_phys1() -> u64 {
@@ -242,10 +253,16 @@ proc api[i in 0..NODES] {
                     c.logical += 1;
                 } else {
                     // use the physical clock, and reset the logical one (hlc.go:426 guard
-                    // else arm, 431-432)
-                    store wall0 = phys_now;
-                    w = phys_now;
-                    c.logical = 0;
+                    // else arm, 431-432). The store is a cas on the wall word just read:
+                    // under c.mu it always succeeds, exactly the atomic store of
+                    // hlc.go:431 — and in the prover's folded relation the cas carries
+                    // the arm's freshness precondition (wall still == w) itself, where a
+                    // bare store would need it as a helper fact (header note 7).
+                    let ok: bool = (cas wall0: w => phys_now).is_ok();
+                    if ok {
+                        w = phys_now;
+                        c.logical = 0;
+                    }
                 }
                 // enforceWallTimeWithinBoundLocked (hlc.go:434 -> 441-449): reaching a
                 // violation is a node panic — a crash, not a clock-safety violation
@@ -259,9 +276,12 @@ proc api[i in 0..NODES] {
                 if w >= phys_now {
                     c.logical += 1;
                 } else {
-                    store wall1 = phys_now;
-                    w = phys_now;
-                    c.logical = 0;
+                    // cas form — see the node-0 arm
+                    let ok: bool = (cas wall1: w => phys_now).is_ok();
+                    if ok {
+                        w = phys_now;
+                        c.logical = 0;
+                    }
                 }
                 assert!(c.ub == 0 || w <= c.ub, "node 1 wall time exceeds its HLC upper bound");
                 packed = pack(w, c.logical);
@@ -329,15 +349,22 @@ proc updater[j in 0..NODES] mailbox<Msg> {
                     if aw < wf {
                         label update_skipped;
                     } else {
+                        // `applied` masks the never-real failed-cas path (header note 7)
+                        // out of the ghost and the update_applied label.
+                        let mut applied: bool = true;
                         if j == 0 {
                             lock c = clk0 {
                                 let mut w: u64 = load wall0;
                                 if aw > w {
                                     // the remote clock is ahead; adopt it (hlc.go:484
-                                    // guard, 487-488)
-                                    store wall0 = aw;
-                                    w = aw;
-                                    c.logical = al;
+                                    // guard, 487-488). cas form — see Now's reset arm.
+                                    let ok: bool = (cas wall0: w => aw).is_ok();
+                                    if ok {
+                                        w = aw;
+                                        c.logical = al;
+                                    } else {
+                                        applied = false;
+                                    }
                                 } else if aw == w && al > c.logical {
                                     // equal wall times: the larger logical clock is used
                                     // (hlc.go:489, 492-493)
@@ -345,27 +372,37 @@ proc updater[j in 0..NODES] mailbox<Msg> {
                                 }
                                 // hlc.go:498 -> 441-449 (see Now's note)
                                 assert!(c.ub == 0 || w <= c.ub, "node 0 update pushed wall time past its HLC upper bound");
-                                aux {
-                                    if got > delivered_max0 { delivered_max0 = got; }
+                                if applied {
+                                    aux {
+                                        if got > delivered_max0 { delivered_max0 = got; }
+                                    }
                                 }
                             }
                         } else {
                             lock c = clk1 {
                                 let mut w: u64 = load wall1;
                                 if aw > w {
-                                    store wall1 = aw;
-                                    w = aw;
-                                    c.logical = al;
+                                    let ok: bool = (cas wall1: w => aw).is_ok();
+                                    if ok {
+                                        w = aw;
+                                        c.logical = al;
+                                    } else {
+                                        applied = false;
+                                    }
                                 } else if aw == w && al > c.logical {
                                     c.logical = al;
                                 }
                                 assert!(c.ub == 0 || w <= c.ub, "node 1 update pushed wall time past its HLC upper bound");
-                                aux {
-                                    if got > delivered_max1 { delivered_max1 = got; }
+                                if applied {
+                                    aux {
+                                        if got > delivered_max1 { delivered_max1 = got; }
+                                    }
                                 }
                             }
                         }
-                        label update_applied;
+                        if applied {
+                            label update_applied;
+                        }
                     }
                 }
             }
