@@ -616,6 +616,22 @@ invariant zombie_heartbeat_fails:
             || node[i as usize].wrote_epoch == node[i as usize].e_epoch
     };
 
+// at the beat CPut the new word's vtag is the expected word's + 1 (HB-2 packs it in the same
+// region)
+lemma hb_vtag_at_cas:
+    forall p in 0..NODES {
+        !node[p as usize].at("cas kv[ui] : e_word => hb_word")
+            || liv_vtag(node[p as usize].hb_word) == liv_vtag(node[p as usize].e_word) + 1
+    };
+
+// at the fence CPut the new word's vtag is the expected word's + 1 (FE-1 packs it in the same
+// region)
+lemma fe_vtag_at_cas:
+    forall p in 0..NODES {
+        !node[p as usize].at("cas kv[j as usize] : cw => fe_word")
+            || liv_vtag(node[p as usize].fe_word) == liv_vtag(node[p as usize].cw) + 1
+    };
+
 // every cached copy trails its row's version stamp: installs copy the current row (REFRESH
 // FOLD) and every row write bumps the vtag (header note), so a slot's vtag never passes the
 // row's. This and vtag_eq below are what make C5's cache arm inductive: a changed slot moved
