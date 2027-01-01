@@ -112,7 +112,7 @@
 //     loop iteration here anyway). Envelope narrowing: dropped runs are prefixes of kept ones.
 //   - The design's map_gen snapshot-generation counter was dropped: unbounded aux state makes
 //     every snapshot a fresh explored state forever. C5's snapshot arm instead compares
-//     old/new islive_map against one consistent cache read.
+//     old/new snapw against one consistent cache read at the packed clock reading.
 //   - Param defaults are the smoke values (NODES=2, EPOCH_MAX=1, TICKS=2, T_CAP=2) so a bare
 //     `danger check` runs the exhaust-feasible tier; `model full` is the prove tier.
 //
@@ -162,6 +162,16 @@ variant mutate_inplace;    // cache refreshes mutate an existing entry field by 
 // are subsumed by vtag (header note 1). The zero word is the absent cache entry.
 record Liv packs u64 { present: bool, epoch: u8, expiration: u8, vtag: u16 }
 
+// The store's IsLiveMap snapshot word: the liveness bitmask plus the clock reading it was
+// computed against (updateLivenessMap judges IsLive at GetIsLiveMap-call time,
+// store_raft.go:1068-1088 — the clock can advance before the atomic Store, so the snapshot is
+// consistent with the READ time, not the store time; C5's snapshot arm judges it against the
+// packed clk). Packed so the map and its clock reading move in ONE store: an aux ghost carrying
+// the reading alongside a separate map word puts a position between the two writes, and the
+// prover's compositions do not exclude a second process from the same lock region there
+// (measured: the exclusion/linking fact chain does not close).
+record Snap packs u64 { map: u8, clk: u8 }
+
 // ---- indexes and small helpers ---------------------------------------------------------------
 
 fn cidx(n: u64, m: u64) -> usize { (n * 3 + m) as usize }   // cache slot of node n's record of m
@@ -193,15 +203,11 @@ struct CacheTab { c: [u64; 9] }
 shared cachet: Mutex<CacheTab> level 1 = CacheTab { c: [0; 9] };
 
 shared now: u64 = 0;          // the HLC as a monotone shared scalar (header note)
-shared islive_map: u64 = 0;   // the store snapshot bitmask (store_raft.go:786): replaced wholesale
+shared snapw: u64 = 0;        // the store snapshot word (store_raft.go:786): replaced wholesale,
+                              // the bitmask and its clock reading packed (Snap note above)
 // increment_won[widx(m, e)]: successful IncrementEpoch CPuts moving node m off epoch e — the C2
 // uniqueness witness (storage.go:81-95, liveness.go:1036-1048).
 aux increment_won: [u64; 9] = [0; 9];
-// snap_t: the clock reading the last snapshot's mask was computed against (updateLivenessMap
-// judges IsLive at GetIsLiveMap-call time, store_raft.go:1068-1088 — the clock can advance
-// before the atomic Store, so the snapshot is consistent with the READ time, not the store
-// time; C5's snapshot arm judges it against snap_t).
-aux snap_t: u64 = 0;
 
 // ---- the node loop: heartbeat, IncrementEpoch claimant, gossip callback, store snapshot -------
 
@@ -398,20 +404,18 @@ proc node[i in 0..NODES] {
                 // snapshot with its own columns while C5's snapshot arm reads cidx(0, _). The
                 // extra snapshots are an over-approximation: any number of stores of a
                 // consistent store-0 view exercise the same C5 contract.
+                // ONE store of the packed word (the Snap record note): the mask is the
+                // claim's own helper applied to this region's cache read, and the clock
+                // reading travels in the same word, so no claim depends on a local or a
+                // ghost across two positions of this region.
                 lock c = cachet {
                     let t: u64 = load now;
-                    // the mask as ONE pure expression (live_mask0, the claim's own
-                    // helper): statement-level branches inside a lock are folded by
-                    // the prover (the gossip arm's note), which tore the loop-carried
-                    // mask from its dataflow. Identical at NODES = 2 (slot cidx(0, 2)
-                    // is never written there) and the faithful GetIsLiveMap shape at
-                    // NODES = 3 (store_raft.go:1068-1088).
-                    let mask: u64 = live_mask0(
-                        liv_present(c.c[cidx(0, 0)]), liv_expiration(c.c[cidx(0, 0)]),
-                        liv_present(c.c[cidx(0, 1)]), liv_expiration(c.c[cidx(0, 1)]),
-                        liv_present(c.c[cidx(0, 2)]), liv_expiration(c.c[cidx(0, 2)]), t);
-                    aux { snap_t = t; }
-                    store islive_map = mask;
+                    store snapw = snap_pack(
+                        live_mask0(
+                            liv_present(c.c[cidx(0, 0)]), liv_expiration(c.c[cidx(0, 0)]),
+                            liv_present(c.c[cidx(0, 1)]), liv_expiration(c.c[cidx(0, 1)]),
+                            liv_present(c.c[cidx(0, 2)]), liv_expiration(c.c[cidx(0, 2)]), t),
+                        t);
                 }
             }
         }
@@ -678,7 +682,8 @@ lemma vtag_eq:
 //     nothing; a changed entry that kept its vtag but moved its (epoch, expiration) is a
 //     field-by-field mutation — the entry claims a version whose fields it does not have.
 //     Sound one way: detected => definitely torn, given the old entry was whole.
-//   - Snapshot arm: a changed islive_map is the consistent mask of one atomic cache read.
+//   - Snapshot arm: a changed snapw is the consistent mask of one atomic cache read at the
+//     packed clock reading (the Snap record note).
 // The mutate_inplace variant breaks the cache arm.
 transition cache_snapshot_no_inplace_mutation:
     (forall n in 0..NODES {
@@ -689,12 +694,12 @@ transition cache_snapshot_no_inplace_mutation:
                     && liv_expiration(cachet.c[cidx(n, m)]) == liv_expiration(old.cachet.c[cidx(n, m)]))
         }
     })
-        && (!(old.islive_map != islive_map)
-            || islive_map == live_mask0(
+        && (!(old.snapw != snapw)
+            || snap_map(snapw) == live_mask0(
                 liv_present(cachet.c[cidx(0, 0)]), liv_expiration(cachet.c[cidx(0, 0)]),
                 liv_present(cachet.c[cidx(0, 1)]), liv_expiration(cachet.c[cidx(0, 1)]),
                 liv_present(cachet.c[cidx(0, 2)]), liv_expiration(cachet.c[cidx(0, 2)]),
-                snap_t));
+                snap_clk(snapw)));
 
 // ---- expectations ------------------------------------------------------------------------------
 
