@@ -328,13 +328,16 @@ proc updater[j in 0..NODES] mailbox<Msg> {
             // got is bound BY the receive pattern (not copied into a plain local), so
             // the prover reads it as the arm's own message part at update_applied
             Msg::Remote { packed: got } => {
-                let rw: u64 = got / lpack();
-                let rl: u8 = (got % lpack()) as u8;
                 // max-offset gate (hlc.go:518, 520-526): an untrustworthy remote wall time
                 // is an error return with no update. offset <= 0 passes, as does
                 // offset <= maxOffset.
                 let mut phys_now: u64 = 0;
                 if j == 0 { phys_now = read_phys0(); } else { phys_now = read_phys1(); }
+                // the ClockTimestamp unpack (hlc.go:471's argument fields) — a pure
+                // function of the received value, computed here so the gate, the
+                // adjustment and the arms all read it in one merged step
+                let rw: u64 = got / lpack();
+                let rl: u8 = (got % lpack()) as u8;
                 if rw > phys_now + MAXOFFSET {
                     label update_rejected;
                 } else {
