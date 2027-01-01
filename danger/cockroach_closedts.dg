@@ -587,16 +587,13 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
             Wire::Update { from_id: s, seq, snapshot, removed0, removed1,
                            added_present0, added_present1, added_lai0, added_lai1,
                            added_pol0, added_pol1, closed0, closed1 } => {
-                // processUpdate (receiver.go:235-303); the flattened wire fields come
-                // back together as range-indexed locals
-                let removed: [bool; 2] = [removed0, removed1];
-                let added_present: [bool; 2] = [added_present0, added_present1];
-                let added_lai: [u64; 2] = [added_lai0, added_lai1];
-                let added_pol: [u64; 2] = [added_pol0, added_pol1];
-                let closed: [u64; 2] = [closed0, closed1];
+                // processUpdate (receiver.go:235-303); the flattened wire fields are
+                // used through their RECEIVE-PATTERN bindings, never through local
+                // copies (findings F7 idiom 2: copied bindings tear from the tracked
+                // message in the induction envelope)
                 let mut fwd_ts: [u64; 2] = [0; 2];
                 let mut fwd_lai: [u64; 2] = [0; 2];
-                let any_removed: bool = removed[0] || removed[1];
+                let any_removed: bool = removed0 || removed1;
                 // Removed ranges are forwarded BEFORE the message is consumed, with the
                 // pre-update lastClosed — "by definition, the closed timestamps in this
                 // message don't apply to the Removed ranges" (receiver.go:251-269; the
@@ -605,14 +602,14 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
                 // the stream's only writer, so the values are stable).
                 if any_removed {
                     lock rs = rstream[rsi(n, s)] {
-                        if removed[0] {
+                        if removed0 {
                             // the Go Fatalf of receiver.go:259-261: a removed range
                             // must be tracked — recon claim 3 in crash form
                             assert!(rs.tracked_present[0], "removed range was not tracked");
                             fwd_ts[0] = rs.last_closed[rs.tracked_pol[0] as usize];
                             fwd_lai[0] = rs.tracked_lai[0];
                         }
-                        if 1 < RANGES && removed[1] {
+                        if 1 < RANGES && removed1 {
                             assert!(rs.tracked_present[1], "removed range was not tracked");
                             fwd_ts[1] = rs.last_closed[rs.tracked_pol[1] as usize];
                             fwd_lai[1] = rs.tracked_lai[1];
@@ -621,10 +618,10 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
                     // ForwardSideTransportClosedTimestamp, knownApplied = false
                     // (receiver.go:264 -> stores.go:124-136 -> replica_closedts.go:166-172);
                     // ranges unrolled (RANGES < 3) for the prover's loop discipline
-                    if removed[0] {
+                    if removed0 {
                         ctforward(cidx(0, n), fwd_ts[0], fwd_lai[0], false);
                     }
-                    if 1 < RANGES && removed[1] {
+                    if 1 < RANGES && removed1 {
                         ctforward(cidx(1, n), fwd_ts[1], fwd_lai[1], false);
                     }
                 }
@@ -648,35 +645,35 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
                     }
                     rs2.last_seq = seq;
                     // apply added/removed/closedTimestamps (receiver.go:291-303)
-                    if added_present[0] {
+                    if added_present0 {
                         rs2.tracked_present[0] = true;
-                        rs2.tracked_lai[0] = added_lai[0];
-                        rs2.tracked_pol[0] = added_pol[0];
+                        rs2.tracked_lai[0] = added_lai0;
+                        rs2.tracked_pol[0] = added_pol0;
                     }
-                    if removed[0] {
+                    if removed0 {
                         rs2.tracked_present[0] = false;
                     }
-                    if 1 < RANGES && added_present[1] {
+                    if 1 < RANGES && added_present1 {
                         rs2.tracked_present[1] = true;
-                        rs2.tracked_lai[1] = added_lai[1];
-                        rs2.tracked_pol[1] = added_pol[1];
+                        rs2.tracked_lai[1] = added_lai1;
+                        rs2.tracked_pol[1] = added_pol1;
                     }
-                    if 1 < RANGES && removed[1] {
+                    if 1 < RANGES && removed1 {
                         rs2.tracked_present[1] = false;
                     }
-                    rs2.last_closed[0] = closed[0];
-                    rs2.last_closed[1] = closed[1];
+                    rs2.last_closed[0] = closed0;
+                    rs2.last_closed[1] = closed1;
                     aux {
-                        if removed[0] {
+                        if removed0 {
                             removed_pend[pidx(s, n, 0)] -= 1;
                         }
-                        if added_present[0] {
+                        if added_present0 {
                             added_pend[pidx(s, n, 0)] -= 1;
                         }
-                        if 1 < RANGES && removed[1] {
+                        if 1 < RANGES && removed1 {
                             removed_pend[pidx(s, n, 1)] -= 1;
                         }
-                        if 1 < RANGES && added_present[1] {
+                        if 1 < RANGES && added_present1 {
                             added_pend[pidx(s, n, 1)] -= 1;
                         }
                     }
