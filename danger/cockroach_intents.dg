@@ -591,53 +591,59 @@ proc env {
 // here, never proves a false claim. Shape follows the leases ladder (word_bands).
 
 // record statuses stay inside the ST_* domain (writes: W1 create, W2/W3 finalize and
-// staging completion, pusher abort/touch/recovery, GC sweep)
+// staging completion, pusher abort/touch/recovery, GC sweep — all literals)
 lemma rec_status_band by ():
     forall t in 0..TXNS { it.rec_status[t as usize] <= ST_STAGING };
 
 // record timestamps are chosen from 0..=TS_MAX and pushed only forward, capped at
-// TS_MAX (the touch arm's choose(rec_ts + 1..TS_MAX + 1))
+// TS_MAX (the touch arm's choose(rec_ts + 1..TS_MAX + 1)); GC zeroes
 lemma rec_ts_band by ():
     forall t in 0..TXNS { it.rec_ts[t as usize] <= TS_MAX };
 
-// intent timestamps start at the record ts and rewrite forward only, to the record
-// ts (mvcc.go:5626-5640), so the rec_ts band carries them
-lemma slot_ts_band by rec_ts_band:
-    forall k in 0..KEYS { it.slot_ts[k as usize] <= TS_MAX };
-
-// epochs are chosen from 0..EPOCHS (EPOCHS < 3) and copied, never invented
+// epochs are chosen from 0..EPOCHS (EPOCHS < 3 by constraint) and copied, never
+// invented; resolution clears slot epochs to 0
 lemma epoch_band by ():
     forall t in 0..TXNS { it.rec_epoch[t as usize] <= 1 }
         && forall k in 0..KEYS { it.slot_epoch[k as usize] <= 1 };
 
-// intent owners are a txn index or NONE (W1 writes t from choose(0..TXNS), TXNS = 2;
+// merged-writer progress is 0..=4 (writes are the literals 2, 3, 4)
+lemma writer_step_band by ():
+    forall t in 0..TXNS { it.writer_step[t as usize] <= 4 };
+
+// writer locals: t from choose(0..TXNS) (TXNS = 2 held), s reads writer_step
+lemma writer_local_bands by writer_step_band:
+    writer.t <= 1 && writer.s <= 4;
+
+// intent owners are a txn index or NONE (W1 writes t as i64 with writer.t <= 1;
 // resolution clears to NONE)
-lemma slot_owner_band by ():
+lemma slot_owner_band by writer_local_bands:
     forall k in 0..KEYS {
         it.slot_owner[k as usize] >= NONE && it.slot_owner[k as usize] <= 1
     };
 
-// the delivered mask carries only the three status bits
-lemma delivered_band by ():
+// intent timestamps start at the record ts and rewrite forward only, to the record
+// ts (mvcc.go:5626-5640), so the rec_ts band carries them; aborts zero
+lemma slot_ts_band by rec_ts_band:
+    forall k in 0..KEYS { it.slot_ts[k as usize] <= TS_MAX };
+
+// the delivered mask carries only the three status bits (status_bit of an in-domain
+// status; |= unions)
+lemma delivered_band by rec_status_band:
     forall t in 0..TXNS { it.delivered[t as usize] <= 7 };
 
-// merged-writer progress is 0..=4
-lemma writer_step_band by ():
-    forall t in 0..TXNS { it.writer_step[t as usize] <= 4 };
+// maxact is a literal if-expression (LEASE ? 4 : 3); unassigned locals read 0 in the
+// induction envelope, so the band is one-sided (F7: no lower bounds that exclude 0)
+lemma env_maxact_band by ():
+    env.maxact <= 4;
 
-// process-local bands: each local is bounded by the range it was chosen/read from
-// (locals are scoped to their arm; the induction still composes values at every
-// position, so the bands are stated over every position — the engine's own
-// suggestion was `env.k <= 1`)
-lemma env_local_bands by ():
-    env.k <= 1 && env.t <= 1 && env.action <= 3 && env.o >= NONE && env.o <= 1
-        && env.maxact >= 3 && env.maxact <= 4 && env.round <= ENV_ROUNDS + 1;
+// the remaining env locals: k from choose(0..KEYS) (KEYS < 3), t from
+// choose(0..TXNS), action from choose(0..maxact), round bounded by the loop guard
+lemma env_local_bands by env_maxact_band:
+    env.k <= 1 && env.t <= 1 && env.action <= 3 && env.round <= ENV_ROUNDS + 1;
 
-lemma env_status_band by rec_status_band:
-    env.s <= ST_STAGING;
-
-lemma writer_local_bands by writer_step_band:
-    writer.t <= 1 && writer.s <= 4;
+// o reads a slot owner (the slot_owner band), s reads a record status
+lemma env_read_bands by slot_owner_band, rec_status_band:
+    env.o >= NONE && env.o <= 1 && env.s <= ST_STAGING;
 
 // the single-flight set and its holder count move together inside one section
 // (acquire: set + inc; release: clear + dec, intent_resolver.go:717-738)
