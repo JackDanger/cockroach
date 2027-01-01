@@ -542,7 +542,12 @@ lemma leader_self_match:
 
 // The aux mirror tracks committed exactly: every commit write updates both in the
 // same step. The transition claim needs this link in its inductive pre-state.
-lemma mirror_eq: forall a in 0..NODES { committed_mirror[a] == node[a].committed };
+// Until node a runs its start step (which initializes its fields), the mirror is
+// the aux initial 0 — the induction's pre-states give un-started machines
+// arbitrary fields, so the two cases must be stated separately.
+lemma mirror_eq: forall a in 0..NODES {
+    committed_mirror[a] == 0
+    || (!node[a].at("start") && committed_mirror[a] == node[a].committed) };
 
 // ---- election cluster --------------------------------------------------------------------
 
