@@ -590,6 +590,15 @@ lemma app_send_position:
         !node[a].at("send to node[p] : Msg::App { term, from_id : (n + 1) as u64, prev_index")
         || (node[a].role == LEADER && node[a].p != a && node[a].next[node[a].p] >= 1) };
 
+// A message's term never exceeds its sender's current term: every send copies
+// the sender's term at send time, and a node's term never decreases
+// (raft.go:1080-1088 setTerm only increases; campaign increments).
+lemma sender_term:
+    forall Msg::VoteReq { term, .. } from node[s] in sent { node[s].term >= term }
+    && forall Msg::VoteResp { term, .. } from node[s] in sent { node[s].term >= term }
+    && forall Msg::App { term, .. } from node[s] in sent { node[s].term >= term }
+    && forall Msg::AppResp { term, .. } from node[s] in sent { node[s].term >= term };
+
 // from_id is the sender's peer id (abstraction A7); no node sends VoteReq or App
 // to itself (raft.go:1486-1527 broadcasts to peers, raft.go:698-780 to peers).
 lemma from_id_correct:
