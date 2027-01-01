@@ -254,6 +254,11 @@ proc node[i in 0..NODES] {
                         // hb_word (not new_word): block lets flatten into proc locals by name,
                         // so the beat and fence arms must not share one (proof facts address them)
                         let hb_word: u64 = liv_pack(true, new_epoch, t1 + THRESHOLD, liv_vtag(e_word) + 1);
+                        // the reset is INSIDE the CPut's region (not only in HB-0's): at the
+                        // CPut position cas_ok is then always false, region-locally — the C4
+                        // proof needs that (a stale cas_ok surviving into the CPut position
+                        // mixes with the fresh expected_stale/did_increment ghosts)
+                        cas_ok = false;
                         cas_ok = (cas kv[ui]: e_word => hb_word).is_ok();
                         if cas_ok {
                             wrote_epoch = new_epoch;
@@ -537,6 +542,16 @@ invariant stale_epochs_capped:
                 && liv_epoch(cachet.c[cidx(n, m)]) < liv_epoch(kv[m as usize]))
                 || liv_expiration(cachet.c[cidx(n, m)]) <= liv_expiration(kv[m as usize])
         }
+    };
+
+// a completed CPut's ghosts are consistent: it wrote the expected epoch + 1 exactly when it
+// was the first-tick increment (HB-1/HB-2 assign wrote_epoch, new_epoch and did_increment in
+// one region); between beats the tuple is unchanged, and HB-0's region clears cas_ok.
+lemma cas_consistent:
+    forall p in 0..NODES {
+        !node[p as usize].cas_ok
+            || (node[p as usize].did_increment && node[p as usize].wrote_epoch == node[p as usize].e_epoch + 1)
+            || (!node[p as usize].did_increment && node[p as usize].wrote_epoch == node[p as usize].e_epoch)
     };
 
 // C4 (recon C4, checkable shadow — header note): a successful heartbeat whose expected record
