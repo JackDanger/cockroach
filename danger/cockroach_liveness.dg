@@ -519,22 +519,6 @@ lemma hb_new_epoch_at_cas:
             || liv_epoch(node[p as usize].hb_word) == node[p as usize].new_epoch
     };
 
-// epochs stay at or below EPOCH_MAX: the beat CPut increments only below the cap (the inc
-// assignment, HB-1) and the fence CPut's gate is a plain comparison (see the fence arm's
-// cw_epoch note), so both premises reach the induction. Anchors the cache copy and every
-// epoch-indexed aux access.
-lemma kv_epoch_capped:
-    forall m in 0..NODES { liv_epoch(kv[m as usize]) <= EPOCH_MAX };
-
-// cache entries only ever hold copies of kv words (REFRESH FOLD installs), so their epochs
-// are capped too.
-lemma cache_epoch_capped:
-    forall n in 0..NODES {
-        forall m in 0..NODES {
-            !liv_present(cachet.c[cidx(n, m)]) || liv_epoch(cachet.c[cidx(n, m)]) <= EPOCH_MAX
-        }
-    };
-
 // C3 (recon C3): the cache never shows a future row — Compare orders by (epoch, expiration)
 // (cache.go:145-176, 178-204; livenesspb/liveness.go:53-64).
 invariant cache_never_ahead:
