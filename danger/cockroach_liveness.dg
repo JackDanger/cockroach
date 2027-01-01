@@ -518,6 +518,16 @@ invariant cache_never_ahead:
         }
     };
 
+// once an increment off epoch e of row m has won, the row's epoch is past e (the winning
+// fence CPut moved it to e + 1, FE-1, and epochs never go back, L1). This is what makes C2
+// inductive: a second fence CPut off the same epoch can never match again.
+lemma won_implies_past:
+    forall m in 0..NODES {
+        forall e in 0..(EPOCH_MAX + 1) {
+            increment_won[widx(m, e)] == 0 || liv_epoch(kv[m as usize]) > e
+        }
+    };
+
 // C2 (recon C2): two increments off the same epoch cannot both succeed; exactly one CAS matches
 // (storage.go:81-95; liveness.go:1036-1048, 1010-1019).
 invariant single_increment:

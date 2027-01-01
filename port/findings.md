@@ -72,6 +72,45 @@ fixed in the engine. Protocol: prototype in a private build tree
   cluster-wide in-flight message caps, campaign budgets (shared counters add
   interleaving points that eat the savings).
 
+- F6 (2026-03, cockroach_hlc prove wave): induction caught a real model-soundness
+  bug that exhaust at the smoke params could never reach — the pack radix
+  (LPACK = LOGICAL_MAX + ROUNDS + 2, header note 6) was under-sized for CROSS-NODE
+  ping-pong accumulation: adoption copies a peer's logical, then the node's own Now
+  ticks add more, so a logical value is bounded only by the system-wide Now count
+  NODES*ROUNDS. At constraint-allowed params LOGICAL_MAX=0, ROUNDS=4 (lpack=6) a
+  hand-verified schedule reaches (wall=0, logical=7) [packed 7]: B ticks to 4 and
+  sends; A adopts 4 and ticks 5,6,7; phys jumps; A's next Now takes the reset arm
+  (hlc.go:431) and writes (1,0) [packed 6] — a packed-word DECREASE that falsifies
+  non_regression. F3's trap (size the radix for the worst reachable field) applied
+  one level up: the worst case is the SYSTEM-wide tick count, not one node's.
+  Fix shipped: type-level radix (logical: u8, LPACK=256) — l < LPACK holds by the
+  field's type, mirroring the native int32 (timestamp.go). Motivation: the
+  alternative bound is a counting invariant (logical <= NODES*ROUNDS), and even
+  `c <= NODES*ROUNDS` on a trivial 2-proc fetch-increment model is NOT inductive
+  and not auto-found (round-local window: the counter passes the bound mid-iteration).
+- F7 (2026-03, cockroach_hlc prove wave): prove-tier composition semantics that
+  model authors must design for. The control-flow induction composes ARBITRARY
+  values for plain process locals at every position (declared proc-top locals are
+  garbage at the process's `start` step; fn-inline temporaries read as 0), while
+  receive-pattern bindings stay tracked to their message. Working idioms (each
+  validated in the hlc ladder; the engine auto-derives all of them on small models
+  but its helper-fact search does not reach them at hlc's size within
+  DANGER_PROVE_WORK=1e9, so they are seeded in cockroach_hlc.proof):
+  (1) branch-guarded shared-word stores belong in `cas word: expected => value`
+  form — the cas carries the arm's freshness precondition itself (the engine's own
+  documented advice), always succeeding under the mutex so exhaust is unchanged;
+  (2) values a claim reads at a label should be bound BY the receive pattern
+  (`Msg::Remote { packed: got }`), not copied to a plain local — copies tear from
+  the tracked message in compositions;
+  (3) pure derivations (unpack/adjust) should sit in the same merged step as their
+  consumers, or the intermediate locals tear the same way;
+  (4) seed facts are position-gated relations (`!p.at("stmt") || rel`) plus
+  branch-membership facts (`!(p[a].at(node0-positions)) || a == 0`) — and DECLARED
+  claims in the .dg cannot read process locals through a quantified index
+  (refused: "the process local ...") while .proof `fact`s can. Also learned:
+  `--assume` accepts invariants/lemmas only, never transitions; proof records key
+  on the .dg text, so any model edit invalidates the --assume chain bottom-up.
+
 ## P-series — process findings
 
 - P1: `goal_dispatch` transport truncates each subagent result at ~12 KB —
