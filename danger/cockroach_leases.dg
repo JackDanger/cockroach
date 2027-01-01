@@ -401,10 +401,21 @@ proc replica[r in 0..N] daemon {
                         w.committed = new;
                     }
                 }
-            } else if (st == ST_EXPIRED
-                    && (no_pre_propose || w.raft_leader == r as i64 || w.raft_leader == NONE || N == 1))
-                || (st == ST_PROSCRIBED && h == r as u64) {
-                // Acquisition (replica_range_lease.go:1570-1583's EXPIRED/PROSCRIBED triggers;
+            } else if st == ST_EXPIRED
+                    && (no_pre_propose || w.raft_leader == r as i64 || w.raft_leader == NONE || N == 1) {
+                // Acquisition (replica_range_lease.go:1570-1576's EXPIRED trigger. C's
+                // PROSCRIBED trigger (:1578-1583) is NOT modeled as a seq+1 acquisition:
+                // VerifyAndBuild asserts every acquisition's prev lease is EXPIRED at build
+                // (build.go:204-228, "cannot acquire lease from another node before it has
+                // expired"), and a PROSCRIBED prev is live by precedence (status.go:204-209),
+                // so that request fails the build and retries once the prev lapses — by which
+                // time the status is EXPIRED (precedence) and the arm above fires. The
+                // same-holder cure of a live proscribed lease is an EXTENSION (same
+                // sequence), which is omitted machinery (header). An earlier revision let the
+                // PROSCRIBED arm mint a seq+1 acquisition with start = prev eff in the
+                // FUTURE: unfaithful to build.go:204-228, and dead weight here —
+                // owned-PROSCRIBED implies applied != committed (stale_owned_is_dead), so
+                // its CAS never succeeded; removing it loses no committable interleave.
                 // verifyAcquisition folds in: known leader ⇒ must be leader,
                 // verify.go:137-147, unknown leader passes, :159-161; draining nodes leave the
                 // allocator, recon §5) — VerifyAndBuild build.go:220-252, :438-486, :712-730 →
@@ -740,20 +751,33 @@ lemma seq_zero_bootstrap by ():
     (lease_seq(world.committed) >= 1 || world.committed == 256)
     && forall r in 0..N { lease_seq(world.applied[r]) >= 1 || world.applied[r] == 256 };
 
+// an epoch lease never starts ahead of its holder's own clock: every epoch lease is an
+// acquisition (transfers are expiration-kind, build.go:378-410), acquisitions mint
+// holder == builder, and with the prev expired at build (build.go:204-228) start =
+// max(now, prev eff) = now == the holder's clock then; clocks are monotone
+lemma epoch_start_le_clock:
+    lease_kind(world.committed) != K_EPOCH
+        || lease_start(world.committed)
+            <= world.clock[lease_holder(world.committed) as usize];
+
+// the committed lease's start never leads SOME replica's clock: acquisitions mint
+// start == the builder's clock and transfers mint start == the transferer's clock
+// (cmd_lease_transfer.go:74-79); both are voters
+lemma start_le_some_clock:
+    exists k in 0..N { lease_start(world.committed) <= world.clock[k] };
+
 // an owned-valid epoch lease that IS the committed word collocates the raft leadership with
 // its holder: the install arm of the replicator sets raft_leader = holder
 // (replica_proposal.go:505-510) and the elect guard blocks every later leadership change
 // while the owned-valid status holds (reading min_proposed as 0 only makes the guard's
-// validity test weaker, so a genuinely owned-valid holder always trips it). NONE is the
-// pre-election rest state, which an elect to NONE may re-enter while no epoch lease is
-// owned-live
+// validity test weaker, so a genuinely owned-valid holder always trips it)
 lemma leader_collocation:
     forall r in 0..N {
         !(owned_valid_v(world.applied[r], world.clock[r], r as u64, world.min_proposed[r],
                         world.liveness_epoch[lease_holder(world.applied[r]) as usize])
           && lease_kind(world.applied[r]) == K_EPOCH
           && world.applied[r] == world.committed)
-            || world.raft_leader == r as i64 || world.raft_leader == NONE
+            || world.raft_leader == r as i64
     };
 
 // the leaseholder is the raft leader for owned-live epoch leases (collocation via desired type
