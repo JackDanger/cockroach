@@ -583,6 +583,70 @@ proc env {
 
 // ---- the claim pack (ladder L0 + INT-C1..C6, declaration order = consumption order) ----------
 
+// ---- word-band lemmas (prove tier): the control-flow induction composes arbitrary
+// values for shared words and process locals at every position (F7, port/findings.md);
+// the stuck steps it reports all ride words outside their reachable domains. These
+// bands rule the unreachable compositions out. Every band is over words the
+// transitions write, so each is re-proved from the program — a wrong band fails
+// here, never proves a false claim. Shape follows the leases ladder (word_bands).
+
+// record statuses stay inside the ST_* domain (writes: W1 create, W2/W3 finalize and
+// staging completion, pusher abort/touch/recovery, GC sweep)
+lemma rec_status_band by ():
+    forall t in 0..TXNS { it.rec_status[t as usize] <= ST_STAGING };
+
+// record timestamps are chosen from 0..=TS_MAX and pushed only forward, capped at
+// TS_MAX (the touch arm's choose(rec_ts + 1..TS_MAX + 1))
+lemma rec_ts_band by ():
+    forall t in 0..TXNS { it.rec_ts[t as usize] <= TS_MAX };
+
+// intent timestamps start at the record ts and rewrite forward only, to the record
+// ts (mvcc.go:5626-5640), so the rec_ts band carries them
+lemma slot_ts_band by rec_ts_band:
+    forall k in 0..KEYS { it.slot_ts[k as usize] <= TS_MAX };
+
+// epochs are chosen from 0..EPOCHS (EPOCHS < 3) and copied, never invented
+lemma epoch_band by ():
+    forall t in 0..TXNS { it.rec_epoch[t as usize] <= 1 }
+        && forall k in 0..KEYS { it.slot_epoch[k as usize] <= 1 };
+
+// intent owners are a txn index or NONE (W1 writes t from choose(0..TXNS), TXNS = 2;
+// resolution clears to NONE)
+lemma slot_owner_band by ():
+    forall k in 0..KEYS {
+        it.slot_owner[k as usize] >= NONE && it.slot_owner[k as usize] <= 1
+    };
+
+// the delivered mask carries only the three status bits
+lemma delivered_band by ():
+    forall t in 0..TXNS { it.delivered[t as usize] <= 7 };
+
+// merged-writer progress is 0..=4
+lemma writer_step_band by ():
+    forall t in 0..TXNS { it.writer_step[t as usize] <= 4 };
+
+// process-local bands: each local is bounded by the range it was chosen/read from
+// (locals are scoped to their arm; the induction still composes values at every
+// position, so the bands are stated over every position — the engine's own
+// suggestion was `env.k <= 1`)
+lemma env_local_bands by ():
+    env.k <= 1 && env.t <= 1 && env.action <= 3 && env.o >= NONE && env.o <= 1
+        && env.maxact >= 3 && env.maxact <= 4 && env.round <= ENV_ROUNDS + 1;
+
+lemma env_status_band by rec_status_band:
+    env.s <= ST_STAGING;
+
+lemma writer_local_bands by writer_step_band:
+    writer.t <= 1 && writer.s <= 4;
+
+// the single-flight set and its holder count move together inside one section
+// (acquire: set + inc; release: clear + dec, intent_resolver.go:717-738)
+lemma cleanup_coupling by ():
+    forall t in 0..TXNS {
+        (it.in_flight_cleanup[t as usize] && cleanup_holders[t as usize] == 1)
+            || (!it.in_flight_cleanup[t as usize] && cleanup_holders[t as usize] == 0)
+    };
+
 // L0 record_provenance: a non-NONE record was coordinator-created (W1); a pusher only
 // rewrites an existing record (cmd_push_txn.go:305-338, :325-334 comment).
 invariant record_provenance:
