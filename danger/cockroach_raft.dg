@@ -93,6 +93,11 @@
 //     tracker/progress.go:231-238), so the ack is a no-op by A15; dropping it is subsumed
 //     by the lossy discipline. Acks still flow for entry appends, commit advances and
 //     probe replies (prev_index < log_len).
+// A18 The campaign records the self tally AFTER the VoteReq broadcast steps instead of
+//     before (raft.go:1289-1300 records it in becomeCandidate, before bcast). The tally
+//     arm cannot run while the node sits mid-campaign-arm and no other machine reads
+//     the bitmap, so the reorder changes no observable behavior; it makes the self bit
+//     and its VoteReq witness appear in one step, which the induction needs.
 // A17 Retransmit-on-timeout. The A8 stop-and-wait throttle without a retransmit would
 //     strand a follower whose ack was dropped (the lossy discipline's principal
 //     consequence): tickHeartbeat fires regardless of an outstanding append
@@ -413,7 +418,6 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy) {
                         vote = (n + 1) as u64;      // vote for self (raft.go:1289-1300)
                         lead = 0;
                         vote_got = [0; 4];
-                        vote_got[n + 1] = 1;
                         matched = [0; 3];   // dead tables (abstraction A14)
                         next = [0; 3];
                         awaiting = [false; 3];
@@ -445,6 +449,14 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy) {
                                 last_term: log_term[log_len as usize],
                             };
                         }
+                        // record the self tally AFTER the broadcast steps (abstraction
+                        // A18): the tally arm cannot run while this node sits mid-arm,
+                        // and no other node reads the bitmap, so the reorder changes no
+                        // reachable message or state outside this machine; it makes the
+                        // self bit and its VoteReq witness appear in the same step
+                        // (becomeCandidate records it before the broadcast,
+                        // raft.go:1289-1300 — indistinguishable here)
+                        vote_got[n + 1] = 1;
                     }
                 }
                 propose => {
@@ -633,12 +645,29 @@ lemma votereq_selfvote:
 // over the PAYLOAD fields (peer ids, abstraction A7): the VoteResp send's
 // recipient is computed (`node[(from_id - 1)]`), and message facts track
 // payload fields where a computed recipient cannot be followed.
+// Every VoteResp carries real peer ids: from_id is the sender's own id
+// (n + 1 at the only send site, line 234) and to_id is the from_id of the
+// VoteReq being answered, which from_id_correct bounds to a peer id. Without
+// the to_id bound the induction envelope invents a granted response to 0
+// (None) whose voter then grants a real candidate at the same term.
+lemma voteresp_fields:
+    forall Msg::VoteResp { from_id: f, to_id: c, .. } in sent {
+        f >= 1 && f <= NODES as u64 && c >= 1 && c <= NODES as u64 };
+
 lemma vote_once:
     (forall a in 0..NODES { forall Msg::VoteResp { term: t, from_id: f, to_id: c, granted: true, .. } in sent {
         f != (a + 1) as u64 || node[a].term > t || node[a].vote == c } })
     && (forall Msg::VoteResp { term: t, from_id: f, to_id: c, granted: true, .. } in sent {
         forall Msg::VoteResp { term: t2, from_id: f2, to_id: d, granted: true, .. } in sent {
             f2 != f || t2 != t || d == c } });
+
+// A VoteResp goes to the candidate it names: the only send site addresses
+// node[(from_id - 1)] with to_id = from_id (raft.go:1510-1514's reply
+// addressing). The tally arm never checks to_id; this fact is what ties a
+// received response to the receiving candidate.
+lemma voteresp_recipient:
+    forall Msg::VoteResp { to_id: c, .. } from node[s] to node[d] in sent {
+        c == (d + 1) as u64 };
 
 // The tally bitmap is real: a set bit is the candidate's own campaign (self) or
 // a granted response received at the candidate's current term (raft.go:1530-1539
@@ -658,6 +687,15 @@ lemma leader_bitmap:
     forall a in 0..NODES {
         node[a].role != LEADER
         || (0..NODES).filter(|b| node[a].vote_got[*b + 1] == 1).count() >= NODES / 2 + 1 };
+
+// A node that campaigned at t (VoteReq in sent) never grants another candidate
+// at t: its vote is itself from the campaign step and moves only with the term
+// (raft.go:1289-1300, 1080-1095). Message-pair form, so the fact survives the
+// voter's own term advancing past t (the messages outlive the node's stay).
+lemma votereq_excludes_grant:
+    forall Msg::VoteReq { term: t, .. } from node[s] in sent {
+        forall Msg::VoteResp { term: t2, from_id: f, to_id: c, granted: true, .. } in sent {
+            t2 != t || f != (s + 1) as u64 || c == (s + 1) as u64 } };
 
 // At most one election per term can collect a quorum (quorum/majority.go:165-192
 // intersecting majorities + raft.go:1090-1095 one vote per term). "Led at t" is
@@ -679,6 +717,28 @@ lemma led_quorum:
 
 // ---- log cluster -------------------------------------------------------------------------
 
+// Entry terms never exceed the holder's term: a mint stamps the current term
+// (raft.go:1124-1161, 1368-1375) and an accept copies an entry whose term the
+// sender's own log bounded (the second conjunct), while the holder's term only
+// moves up to the message's (raft.go:1546-1627). One conjunctive lemma, the
+// way term_bounded closes over node terms and message terms.
+lemma node_term_ge_entries:
+    (forall a in 0..NODES { forall i in 1..(LOG_CAP as usize + 1) {
+        !(i as u64 <= node[a].log_len) || node[a].log_term[i] <= node[a].term } })
+    && (forall Msg::App { term: t, entry_term: e, .. } in sent { e <= t });
+
+// Only an elected leader sends MsgApp (send_app's guard is role == LEADER,
+// raft.go:698-780), and election leaves its quorum witnesses in sent forever:
+// the candidate's own VoteReq broadcast (self tally) plus the granted
+// VoteResps it tallied (vote_got_correct). Same witness shape as led_quorum.
+lemma app_sender_led:
+    forall Msg::App { term: t, .. } from node[s] in sent {
+        (0..NODES).filter(|c|
+            (*c == s && exists Msg::VoteReq { term: tt, .. } from node[s] in sent { tt == t })
+            || exists Msg::VoteResp { term: tt, from_id: f, to_id: td, granted: true, .. } in sent {
+                tt == t && f == (*c + 1) as u64 && td == (s + 1) as u64 })
+            .count() >= NODES / 2 + 1 };
+
 // Every log entry was either copied from a received MsgApp (raft.go:2346-2388)
 // or minted by this node while leading the entry's term (raft.go:1124-1161,
 // 1368-1375) — and minting means a quorum elected it (witnesses stay in sent).
@@ -692,6 +752,32 @@ lemma entry_origin:
             || exists Msg::VoteResp { term: tt, from_id: f, to_id: td, granted: true, .. } in sent {
                 tt == node[a].log_term[i] && f == (*c + 1) as u64 && td == (a + 1) as u64 })
             .count() >= NODES / 2 + 1 } };
+
+// An entry an in-flight MsgApp carries was minted by an elected leader of the
+// entry's term: the send copies the sender's own log entry (raft.go:698-780),
+// and entry_origin traces that entry to a received MsgApp (the same election
+// witnesses transfer) or to the holder's own election.
+lemma app_entry_led:
+    forall Msg::App { entry_term: e, .. } in sent {
+        e == 0
+        || exists s in 0..NODES {
+            (0..NODES).filter(|c|
+                (*c == s && exists Msg::VoteReq { term: tt, .. } from node[s] in sent { tt == e })
+                || exists Msg::VoteResp { term: tt, from_id: f, to_id: td, granted: true, .. } in sent {
+                    tt == e && f == (*c + 1) as u64 && td == (s + 1) as u64 })
+                .count() >= NODES / 2 + 1 } };
+
+// An in-flight MsgApp's contents still match its sender's log (or the sender
+// has moved past the message's term): the send snapshots the sender's log
+// (raft.go:698-780) and the only overwrite, a same-term conflicting MsgApp,
+// would come from another leader of that term — led_quorum + from_id_correct
+// (no self-App) rule that out, so truncation always advances the term first.
+lemma app_log_kept:
+    forall Msg::App { term: t, prev_index: pi, prev_term: pt, entry_term: et, .. } from node[s] in sent {
+        node[s].term > t
+        || (pi <= node[s].log_len && node[s].log_term[pi as usize] == pt
+            && (et == 0
+                || (pi + 1 <= node[s].log_len && node[s].log_term[(pi + 1) as usize] == et))) };
 
 // LogMatching, strengthened to close its own induction (one conjunctive lemma,
 // the way term_bounded closes over node terms and message terms):
