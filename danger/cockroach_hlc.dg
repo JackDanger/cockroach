@@ -36,13 +36,24 @@
 //      message is still overtaken by the sender's own clock before it is received (the
 //      sender's updater applies a newer remote timestamp while its own send sits in the
 //      peer's queue), so stale-message interleavings arise without loss or duplication.
-//   6. Timestamp packing: pack(w, l) = w * LPACK + l with LPACK = LOGICAL_MAX + ROUNDS + 2.
-//      The logical counter can run past LOGICAL_MAX (an adopted remote logical plus this
-//      node's own Now increments, up to LOGICAL_MAX + ROUNDS + 1); LPACK leaves room, so
-//      l < LPACK for every reachable value and numeric order on the packed word IS the
-//      lexicographic (WallTime, Logical) order of timestamp.go:33-41 (Less/LessEq) and
-//      timestamp.go:50 (Compare). Transitions and claims compare packed words; Update
-//      unpacks with the same LPACK.
+//   6. Timestamp packing: pack(w, l) = w * LPACK + l with LPACK = NODES*ROUNDS +
+//      LOGICAL_MAX + 2. Every logical value traces to a Now increment (adoption only
+//      copies a remote logical; resets zero it), and the run holds exactly NODES*ROUNDS
+//      Now calls, so l <= NODES*ROUNDS < LPACK for every reachable value and numeric
+//      order on the packed word IS the lexicographic (WallTime, Logical) order of
+//      timestamp.go:33-41 (Less/LessEq) and timestamp.go:50 (Compare). Transitions and
+//      claims compare packed words; Update unpacks with the same LPACK. REPAIR (prove
+//      tier): the radix was LOGICAL_MAX + ROUNDS + 2, under-sized for cross-node
+//      ping-pong accumulation (adopt the peer's logical, then tick your own): at
+//      LOGICAL_MAX=0, ROUNDS=4 a node reaches (wall=0, logical=7) — packed 7 — and a
+//      physical advance lets Now's reset arm (hlc.go:431) write (1,0) — packed 6 at
+//      LPACK=6 — a packed-word DECREASE that falsifies non_regression at those
+//      (constraint-allowed) params. F3's trap, caught by induction: size the radix for
+//      the worst reachable field value, which is the system-wide Now count, not one
+//      node's round count. The logical counter can also run past LOGICAL_MAX itself
+//      (an adopted remote logical plus this node's own Now increments); the
+//      LOGICAL_MAX term in the radix keeps that param's scale visible. Every packed
+//      word stays < 2^9 at the constraint bounds, so pack arithmetic never wraps.
 //   7. The wall-time word is ONE word per node (wall0/wall1), exactly as hlc.go:473-478
 //      requires ("This requires c.mu.timestamp.WallTime to be written atomically, even
 //      though the writer has to hold the mutex lock as well"): every write is an atomic
@@ -159,7 +170,7 @@ enum Msg {
 // counter to run past LOGICAL_MAX (an adopted remote logical plus this node's own Now
 // increments, up to LOGICAL_MAX + ROUNDS + 1), so the packed order stays the
 // lexicographic (WallTime, Logical) order for every reachable value.
-fn lpack() -> u64 { LOGICAL_MAX + ROUNDS + 2 }
+fn lpack() -> u64 { NODES * ROUNDS + LOGICAL_MAX + 2 }
 fn pack(w: u64, l: u64) -> u64 { w * lpack() + l }
 
 // ---- state (per node i in {0, 1}; named items, fastpath idiom) -------------------------------
