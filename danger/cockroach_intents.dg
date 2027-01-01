@@ -52,7 +52,11 @@
 //   - Priorities / isolation levels: a push always wins when attempted (except PUSH_TOUCH);
 //     the expiry/priority collapse of cmd_push_txn.go:222-239.
 //   - STAGING records / parallel-commit recovery (cmd_push_txn.go:258-296,
-//     cmd_recover_txn.go:100-130): prove tier only (param STAGING, no smoke transitions).
+//     cmd_recover_txn.go:100-130): prove tier only. The full tier (STAGING=true) adds
+//     them as param-gated arms: the writer may finalize PENDING -> STAGING and complete
+//     it on a later step; a pusher meeting STAGING never aborts it — the push goes to
+//     recovery, which finalizes COMMITTED or ABORTED (free choice, over-approximating
+//     the staging-evidence rule both ways). All arms are dead code at smoke.
 //   - IgnoredSeqNums / sequence-number rollbacks.
 //   - txnwait queue polling (queue.go:700-731) and rangefeed.
 //   - The lock-table wait: a writer whose key holds another txn's intent SKIPS the write
@@ -120,13 +124,16 @@
 //                Cross-lease form violates INT-C3 with LEASE=true, full tier.
 //
 // Sizing (design §8; F3/P7 rule: measured, not projected): smoke KEYS=2 TXNS=2 TS_MAX=2
-// EPOCHS=1, 2 procs (writer, env): 203218 states coarse, 367364 fine — `danger test`
-// passes all 6 configurations (default + async_loss + push_stale, both modes). model
-// full grows TS_MAX=3 EPOCHS=2 with STAGING/LEASE — the prove tier, follow-up noted in
-// the report.
+// EPOCHS=1 STAGING=false LEASE=false ENV_ROUNDS=3, 2 procs (writer, env): the full-tier
+// arms are param-gated dead code at smoke, so the 203218-state coarse / 367364-state
+// fine space and all 6 `danger test` configurations are unchanged by the wave-2
+// additions (re-measured after them). model full grows TS_MAX=3 EPOCHS=2 STAGING=true
+// LEASE=true ENV_ROUNDS=4 — the prove tier.
 //
 //   danger check danger/cockroach_intents.dg -- --max-states 250000   smoke exhaust
-//   danger prove danger/cockroach_intents.dg                          full tier (follow-up)
+//   danger prove danger/cockroach_intents.dg --model full             full tier
+//   danger check danger/cockroach_intents.dg --model full --only no_lost_abort
+//                                                                     B2 cross-lease trace
 
 use std::sync::Mutex;
 
@@ -135,26 +142,36 @@ param TXNS: u64 = 2;      // transactions; both tiers 2
 param TS_MAX: u64 = 2;    // timestamps 0..=TS_MAX; full: 3
 param EPOCHS: u64 = 1;    // txn epoch domain 0..EPOCHS; full: 2
 param STAGING: bool = false;  // STAGING records + recovery: prove tier only (no smoke transitions)
-param LEASE: bool = false;    // lease-transfer transition: prove tier only (dormant proc)
+param LEASE: bool = false;    // lease-transfer transition: prove tier only (env-folded action)
+param ENV_ROUNDS: u64 = 3;    // env actions: pushes + resolves + GCs (+ lease) across runs;
+                              // full needs 4: the B2 trace is push -> resolve -> GC -> lease
 
 model { KEYS = 2; TXNS = 2; TS_MAX = 2; EPOCHS = 1; STAGING = false; LEASE = false;
+    ENV_ROUNDS = 3;
     constraint KEYS < 3;
     constraint TXNS < 3;
     constraint TS_MAX < 4;
     constraint EPOCHS < 3; }
-model full { KEYS = 2; TXNS = 2; TS_MAX = 3; EPOCHS = 2; STAGING = true; LEASE = true; }
+model full { KEYS = 2; TXNS = 2; TS_MAX = 3; EPOCHS = 2; STAGING = true; LEASE = true;
+    ENV_ROUNDS = 4; }
 
 variant async_loss;
 variant push_stale;
 
 const NONE: i64 = -1;
-const ENV_ROUNDS: u64 = 3;    // env actions: pushes + resolves + GCs across runs
 
 // record statuses (Rec.status), and the delivered-status bitmask bits
 const ST_NONE: u64 = 0;
 const ST_PENDING: u64 = 1;
 const ST_COMMITTED: u64 = 2;
 const ST_ABORTED: u64 = 3;
+const ST_STAGING: u64 = 4;    // full tier only (unreachable at smoke)
+
+// a FINALIZED record: COMMITTED or ABORTED — STAGING is live, not final
+// (cmd_push_txn.go:258-271)
+fn is_final(s: u64) -> bool {
+    s == ST_COMMITTED || s == ST_ABORTED
+}
 // delivered bitmask bits (txnStatusCache / PushTxn responses observed)
 const BIT_PENDING: u64 = 1;
 const BIT_COMMITTED: u64 = 2;
@@ -187,9 +204,9 @@ struct IT {
     delivered: [u64; 2],       // bitmask of statuses PushTxn responses carried (txnStatusCache,
                                // lock_table_waiter.go:865-892; resolve gate, :367-384)
     writer_step: [u64; 2],     // merged-writer progress per txn: 0/1 write k0/k1, 2 finalize,
-                               // 3 cleanup, 4 done (the tsCache push marker of :262-287 is
-                               // deferred to the full tier with LEASE; nothing reads it at
-                               // smoke)
+                               // 3 staging completion (full tier), 4 done (the tsCache push
+                               // marker of :262-287 stays named-omitted: nothing reads it in
+                               // either tier, so it would only multiply states)
 }
 
 shared it: Mutex<IT> level 1 = IT {
@@ -254,7 +271,22 @@ proc writer {
                             g.slot_epoch[k as usize] = ep;
                             g.slot_ts[k as usize] = ts;
                             g.slot_committed[k as usize] = false;
-                            aux { rec_creator[t as usize] = 1; }
+                            // a creation past a CLEARED tombstone is a new txn generation
+                            // reusing the slot (CRDB: a fresh txn ID; reachable only after
+                            // a lease transfer dropped the markers,
+                            // replica_tscache.go:60-95,641-648) — per-generation history
+                            // starts over: the delivered cache, resolutions and final
+                            // status are per txn ID. At smoke these rewrite the values
+                            // already held (recreation is tombstone-blocked), so the
+                            // smoke state set is unchanged.
+                            g.delivered[t as usize] = 0;
+                            aux {
+                                rec_creator[t as usize] = 1;
+                                final_status[t as usize] = ST_NONE;
+                                resolved_commit[t as usize] = false;
+                                resolved_abort[t as usize] = false;
+                                poisoned_by_push[t as usize] = false;
+                            }
                         }
                     } else {
                         // subsequent writes carry the record's current ts (header note)
@@ -269,27 +301,64 @@ proc writer {
                 // ---- W2/W3 finalize: EndTxn status machine (cmd_end_transaction.go:340-397;
                 // commit write :446-476, abort write :516-524). Local in-batch lock
                 // resolution (:528-543) is folded into the env resolver, named in the header.
+                // STAGING (full tier): a parallel commit first writes the record STAGING
+                // and finalizes on a later step (:446-476; the status a pusher cannot
+                // touch, cmd_push_txn.go:258-271).
+                let mut staged: bool = false;
                 if g.rec_status[t as usize] == ST_PENDING {
+                    if STAGING && choose(0..2) == 1 {
+                        g.rec_status[t as usize] = ST_STAGING;
+                        staged = true;
+                    } else {
+                        if choose(0..2) == 1 {
+                            // commit at the record ts: the pushed-commit-ts shape is already
+                            // covered by the touch arm's rec_ts bump (a P7 sizing cut — the
+                            // cts choice measured ~2x of the smoke space)
+                            g.rec_status[t as usize] = ST_COMMITTED;
+                            aux { final_status[t as usize] = ST_COMMITTED; }
+                        } else {
+                            g.rec_status[t as usize] = ST_ABORTED;
+                            aux { final_status[t as usize] = ST_ABORTED; }
+                        }
+                        // EndTxn records a tsCache tombstone on EVERY finalization, so replays
+                        // and concurrent requests cannot recreate the record
+                        // (replica_tscache.go:163-171)
+                        g.tombstone[t as usize] = true;
+                    }
+                }
+                if staged {
+                    g.writer_step[t as usize] = 3;
+                } else {
+                    // ---- post-EndTxn async cleanup (replica_write.go:216-237 ->
+                    // intent_resolver.go:695): the single-flight cleanup lock, fused into the
+                    // finalize section (a P7 sizing cut: a separate cleanup section measured
+                    // ~1.5x); contention is still observed against env's two-section GC
+                    // window (INT-C6) ----
+                    if !g.in_flight_cleanup[t as usize] {
+                        g.in_flight_cleanup[t as usize] = true;
+                        aux { cleanup_holders[t as usize] += 1; }
+                        g.in_flight_cleanup[t as usize] = false;
+                        aux { cleanup_holders[t as usize] -= 1; }
+                    }
+                    g.writer_step[t as usize] = 4;
+                }
+            } else if s == 3 {
+                // ---- STAGING completion (full tier): the coordinator's own finalization
+                // of a parallel commit (the EndTxn retry / staging resolution,
+                // cmd_end_transaction.go:446-476). Pusher-side recovery may have finalized
+                // the record first; then this step is a status no-op.
+                if g.rec_status[t as usize] == ST_STAGING {
                     if choose(0..2) == 1 {
-                        // commit at the record ts: the pushed-commit-ts shape is already
-                        // covered by the touch arm's rec_ts bump (a P7 sizing cut — the
-                        // cts choice measured ~2x of the smoke space)
                         g.rec_status[t as usize] = ST_COMMITTED;
                         aux { final_status[t as usize] = ST_COMMITTED; }
                     } else {
                         g.rec_status[t as usize] = ST_ABORTED;
                         aux { final_status[t as usize] = ST_ABORTED; }
                     }
-                    // EndTxn records a tsCache tombstone on EVERY finalization, so replays
-                    // and concurrent requests cannot recreate the record
-                    // (replica_tscache.go:163-171)
+                    // same every-finalization tombstone (replica_tscache.go:163-171)
                     g.tombstone[t as usize] = true;
                 }
-                // ---- post-EndTxn async cleanup (replica_write.go:216-237 ->
-                // intent_resolver.go:695): the single-flight cleanup lock, fused into the
-                // finalize section (a P7 sizing cut: a separate cleanup section measured
-                // ~1.5x); contention is still observed against env's two-section GC
-                // window (INT-C6) ----
+                // post-finalize async cleanup, fused as in s == 2
                 if !g.in_flight_cleanup[t as usize] {
                     g.in_flight_cleanup[t as usize] = true;
                     aux { cleanup_holders[t as usize] += 1; }
@@ -309,8 +378,24 @@ proc env {
     loop {
         round += 1;
         if round > ENV_ROUNDS { break; }
-        let action: u64 = choose(0..3);
-        if action == 2 {
+        let maxact: u64 = if LEASE { 4 } else { 3 };
+        let action: u64 = choose(0..maxact);
+        if action == 3 {
+            // ---- L1 lease transfer (full tier, design §4): the incoming leaseholder's
+            // tsCache starts empty — the tombstone markers are dropped
+            // (replica_tscache.go:60-95). Folded into env: a separate proc's declaration
+            // alone kept the smoke space over the 250k gate (measured, smoke-wave note).
+            // This opens the documented ABORT_REASON_NEW_LEASE_PREVENTS_TXN window
+            // (replica_tscache.go:641-648): INT-C3's cross-lease form is the full-tier
+            // experiment — expected to FAIL, recorded as finding B2, NOT patched
+            // (design §5).
+            label lease_transfer;
+            lock g = it {
+                for t in 0..TXNS {
+                    g.tombstone[t as usize] = false;
+                }
+            }
+        } else if action == 2 {
             // ---- PUSH_ABORT / PUSH_TOUCH on an encountered intent's txn; the
             // inFlightPushes refcount is folded into this section (header note) ----
             let t: u64 = choose(0..TXNS);
@@ -318,9 +403,28 @@ proc env {
             lock g = it {
                 let abort: bool = choose(0..2) == 1;
                 let s: u64 = g.rec_status[t as usize];
-                if push_stale && (s >= ST_COMMITTED || g.tombstone[t as usize]) {
+                if push_stale && (is_final(s) || g.tombstone[t as usize]) {
                     // VARIANT: stale response dropped (lock_table_waiter.go:865-892;
                     // cmd_push_txn.go:196-199 no-op for already-finalized txns)
+                } else if s == ST_STAGING {
+                    // STAGING guard (cmd_push_txn.go:258-296): a pusher NEVER aborts a
+                    // staging record — the push goes to txn recovery instead
+                    // (cmd_recover_txn.go:100-130), which finalizes the record COMMITTED
+                    // or ABORTED from the staging evidence (collapsed to a free choice,
+                    // an over-approximation both ways; the record EXISTED, so the final
+                    // status is persisted, :305-338)
+                    if choose(0..2) == 1 {
+                        g.rec_status[t as usize] = ST_COMMITTED;
+                        g.delivered[t as usize] |= BIT_COMMITTED;
+                        aux { final_status[t as usize] = ST_COMMITTED; }
+                    } else {
+                        g.rec_status[t as usize] = ST_ABORTED;
+                        g.delivered[t as usize] |= BIT_ABORTED;
+                        aux { final_status[t as usize] = ST_ABORTED; }
+                    }
+                    // recovery finalizes through the EndTxn eval path: the same
+                    // every-finalization tombstone (replica_tscache.go:163-171)
+                    g.tombstone[t as usize] = true;
                 } else if abort {
                     if s == ST_NONE {
                         if g.tombstone[t as usize] {
@@ -329,7 +433,7 @@ proc env {
                             g.delivered[t as usize] |= BIT_ABORTED;
                         }
                         // else: still active, the push fails (case 1 of :166-192)
-                    } else if s >= ST_COMMITTED {
+                    } else if is_final(s) {
                         // finalized: observe only (cmd_push_txn.go:196-199)
                         g.delivered[t as usize] |= status_bit(s);
                     } else {
@@ -344,7 +448,7 @@ proc env {
                 } else {
                     // PUSH_TOUCH: never wins the push (cmd_push_txn.go:228-231); delivers
                     // the observed status to the pusher's cache (intent_resolver.go:599-647)
-                    if s >= ST_COMMITTED {
+                    if is_final(s) {
                         g.delivered[t as usize] |= status_bit(s);
                     } else if s == ST_PENDING {
                         g.delivered[t as usize] |= BIT_PENDING;
@@ -370,7 +474,7 @@ proc env {
                     // R2 status gate (:367-384): the status must have been delivered by a
                     // PushTxn response or be the record's own final status
                     let mut allowed: u64 = g.delivered[t as usize];
-                    if g.rec_status[t as usize] >= ST_COMMITTED {
+                    if is_final(g.rec_status[t as usize]) {
                         allowed |= status_bit(g.rec_status[t as usize]);
                     }
                     let c: u64 = choose(0..3);
@@ -437,7 +541,7 @@ proc env {
             label gc_sweep;
             lock g = it {
                 if held && !async_loss {
-                    let fin: bool = g.rec_status[t as usize] >= ST_COMMITTED;
+                    let fin: bool = is_final(g.rec_status[t as usize]);
                     let mut intents_left: bool = false;
                     for k in 0..KEYS {
                         if g.slot_owner[k as usize] == t as i64
@@ -466,11 +570,16 @@ proc env {
     }
 }
 
-// ---- lease: transfer clears the tsCache markers (replica_tscache.go:60-95). Not declared
-// at smoke: even a dormant, never-started proc occupies a process slot in the explorer
-// (measured: its declaration alone kept the space over the 250k gate). The full tier
-// (LEASE=true) declares it to run the INT-C3 cross-lease experiment — the documented
-// ABORT_REASON_NEW_LEASE_PREVENTS_TXN window (replica_tscache.go:641-648).
+// ---- lease (full tier): transfer clears the tsCache tombstone markers
+// (replica_tscache.go:60-95), folded into env as a LEASE-gated 4th action — a separate
+// proc's declaration alone kept the smoke space over the 250k gate (measured smoke
+// wave), and with LEASE=false the action is unreachable so the smoke space is
+// unchanged. It runs the INT-C3 cross-lease experiment — the documented
+// ABORT_REASON_NEW_LEASE_PREVENTS_TXN window (replica_tscache.go:641-648): after the
+// markers drop, a delivered ABORTED has neither an ABORTED record nor a live
+// tombstone, and CanCreateTxnRecord (:598-659) stops blocking a revival. That failure
+// is finding B2 (port/findings.md protocol; evidence + minimal trace in
+// port/logs/intents-prove-summary.md) — recorded, NOT patched (design §5).
 
 // ---- the claim pack (ladder L0 + INT-C1..C6, declaration order = consumption order) ----------
 

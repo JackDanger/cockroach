@@ -111,6 +111,41 @@ fixed in the engine. Protocol: prototype in a private build tree
   `--assume` accepts invariants/lemmas only, never transitions; proof records key
   on the .dg text, so any model edit invalidates the --assume chain bottom-up.
 
+- F8 (2026-03, cockroach_leases induction wave): four prove-tier engine
+  semantics, each of which cost a debugging cycle:
+  (1) A `by` clause RESTRICTS a claim's hypotheses to the claims named (plus
+      helper facts) — the induction's counterexamples then land exactly in the
+      excluded stack: the report's "last counterexample contradicts lemmas: X,
+      Y, Z" names lemmas that are PROVED but were not in the `by` set. For two
+      mutually-dependent claims, name each other AND the whole prior stack;
+      otherwise drop `by` (a claim without it may use every prior proof).
+  (2) A claim that indexes a shared array at a DECODED PACKED FIELD
+      (liveness_epoch[lease_holder(w)]) panics in evaluation in the induction
+      envelope, and a panicking claim evaluation counts against induction. The
+      engine's own --try suggestions then come over the LITERAL array length
+      (`0..world.applied.len()`), not `0..N` — state array facts over literal
+      lengths, and size the array to the packed field's whole domain
+      (liveness_epoch: [u64; 4] for a u2 holder) to make the indexing total.
+  (3) `property` obligations (leads_to) that rest on `fair strong` are not in
+      `danger prove`'s claim set at all (`--only` names only invariants, lemmas,
+      transitions and the built-ins; the prover's liveness tier assumes weak
+      fairness). The explorer's verdict at the model's values is the strongest
+      tier for such properties — settle them in the smoke gate and record the
+      triggered-state counts.
+  (4) `panic` at a packed-record PACK site is not closed by proving field-cap
+      lemmas: the pack-safety obligation does not fold the build gates
+      (seq < SEQ) plus the caps, even with the caps proved and --assume'd. The
+      workable tier is constraint bands that make the packing wrap-free by
+      construction + `given panic` in the .proof, with the explorer settling
+      panic at the model's values.
+  Also: the winning lemma shape for packed-word models is a PURE per-record
+  field-relations rung first (no arrays, no max, no eff functions —
+  word_bands proved immediately where the eff_exp form stalled), then the
+  eff-function lift as a second rung; and the induction envelope is where
+  fidelity bugs surface — it forced the removal of a PROSCRIBED-arm
+  acquisition that build.go:204-228 forbids in C (the arm was commit-dead in
+  the explorer's reachable set, invisible to exhaust).
+
 ## P-series — process findings
 
 - P1: `goal_dispatch` transport truncates each subagent result at ~12 KB —
