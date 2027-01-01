@@ -690,6 +690,31 @@ lemma lease_bands by word_bands, holder_range, liveness_range:
                 world.liveness_epoch[lease_holder(world.applied[r]) as usize]) >= DUR
     };
 
+// every packed field stays within a band set by the record's own sequence: the bootstrap
+// starts at expiration DUR, each acquisition's start is bounded by the prev record's fields
+// (start = max(now <= TICKS, prev eff), build.go:475-481) and each transfer's by now + DUR,
+// so start/expiration/min_exp grow by at most DUR per sequence and proposed_ts by at most
+// DUR+1. With seq <= SEQ <= 3 (seq_cap) every field is <= 15: the u4/u2 pack never overflows.
+// field_caps and mp_cap need each other (the mint reads min_proposed; the revoke reads the
+// held record's fields), so they name each other and prove together
+lemma field_caps by mp_cap:
+    lease_start(world.committed) <= 8 + 2 * lease_seq(world.committed)
+    && lease_expiration(world.committed) <= 8 + 2 * lease_seq(world.committed)
+    && lease_min_exp(world.committed) <= 8 + 2 * lease_seq(world.committed)
+    && lease_proposed_ts(world.committed) <= 9 + 2 * lease_seq(world.committed)
+    && forall r in 0..N {
+        lease_start(world.applied[r]) <= 8 + 2 * lease_seq(world.applied[r])
+        && lease_expiration(world.applied[r]) <= 8 + 2 * lease_seq(world.applied[r])
+        && lease_min_exp(world.applied[r]) <= 8 + 2 * lease_seq(world.applied[r])
+        && lease_proposed_ts(world.applied[r]) <= 9 + 2 * lease_seq(world.applied[r])
+    };
+
+// minLeaseProposedTS tracks the same band: a revoke raises it to max(now, held pts)+1
+// (replica_range_lease.go:1112-1115), and the held record trails or matches the committed
+// sequence (applied_matches)
+lemma mp_cap by field_caps:
+    forall r in 0..N { world.min_proposed[r] <= 10 + 2 * lease_seq(world.committed) };
+
 // a packed epoch never leads the holder's liveness record: a build mints the holder's CURRENT
 // epoch (build.go:497-509 reads the proposer's own liveness) and IncrementEpoch only raises
 // the record (recon §1.4), so lease_epoch <= liveness_epoch[holder] forever after
