@@ -401,7 +401,13 @@ proc leaseholder[r in 0..RANGES] {
                 // (replica_app_batch.go:650-682; app_batch.go:278-282)
                 let lai: u64 = load applied_lai[r];
                 if lai < LAI_CAP {
-                    store applied_lai[r] = lai + 1;
+                    // cas form (findings F7 idiom 1: branch-guarded shared-word
+                    // stores carry their freshness precondition in the cas, so the
+                    // induction envelope can't tear the local from the word).
+                    // leaseholder[r] is applied_lai[r]'s only writer, so the cas
+                    // always succeeds in real runs — the explorer's space is
+                    // unchanged.
+                    cas applied_lai[r]: lai => lai + 1;
                     lock rp2 = repl[r] {
                         let f: u64 = choose(rp2.raft_closed..(rp2.assigned_closed + 1));
                         if f > rp2.raft_closed {
