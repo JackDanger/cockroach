@@ -629,13 +629,33 @@ transition acquisition_disjoint:
         || lease_start(world.committed) >= eff_exp(old.world.committed,
                                              old.world.liveness_epoch[lease_holder(old.world.committed) as usize]);
 
-// every lease word's effective window sits inside (start, start+DUR] and never below DUR.
-// Expiration leases are built with expiration == start + DUR (the DUR const, header); epoch
-// leases carry min_exp forwarded into [start, start+1] (build.go:511-558: fwd = max(prev eff,
-// now+1) with now <= start) and LIVENESS_EXP == 2*DUR <= start + DUR because every
-// acquisition starts at/after the bootstrap's expiration DUR (the chain floor,
-// acquisition_disjoint). An epoch bump only lowers the effective expiration onto min_exp.
-lemma lease_bands by holder_range, liveness_range:
+// the packed-field relations every minted lease word obeys (pure field reads — no arrays, no
+// max — so the induction query stays small): expiration leases are built with expiration ==
+// start + DUR (the DUR const, header; bootstrap included); epoch leases carry min_exp
+// forwarded into [start, start+1] (build.go:511-558: fwd = max(prev eff, now+1) with
+// now <= start) and start at/after the bootstrap's expiration DUR (the chain floor:
+// every acquisition starts at/after the prev effective expiration, build.go:722-730, and
+// every field relation below gives prev eff >= DUR)
+lemma word_bands by ():
+    (lease_kind(world.committed) != K_EXPIRATION
+        || lease_expiration(world.committed) == lease_start(world.committed) + DUR)
+    && (lease_kind(world.committed) != K_EPOCH
+        || (lease_min_exp(world.committed) >= lease_start(world.committed)
+            && lease_min_exp(world.committed) <= lease_start(world.committed) + 1
+            && lease_start(world.committed) >= DUR))
+    && forall r in 0..N {
+        (lease_kind(world.applied[r]) != K_EXPIRATION
+            || lease_expiration(world.applied[r]) == lease_start(world.applied[r]) + DUR)
+        && (lease_kind(world.applied[r]) != K_EPOCH
+            || (lease_min_exp(world.applied[r]) >= lease_start(world.applied[r])
+                && lease_min_exp(world.applied[r]) <= lease_start(world.applied[r]) + 1
+                && lease_start(world.applied[r]) >= DUR))
+    };
+
+// every lease word's effective window sits inside (start, start+DUR] and never below DUR —
+// the word_bands relations lifted through eff_exp (LIVENESS_EXP == 2*DUR <= start + DUR by
+// the epoch start floor; an epoch bump only lowers the effective expiration onto min_exp)
+lemma lease_bands by word_bands, holder_range, liveness_range:
     eff_exp(world.committed,
             world.liveness_epoch[lease_holder(world.committed) as usize])
         >= lease_start(world.committed)
