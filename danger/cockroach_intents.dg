@@ -83,7 +83,9 @@
 //   - Async-task semaphore exhaustion: fault-injected as the async_loss variant instead
 //     (intent_resolver.go:779 skip-if-inFlight / dropped cleanup).
 //
-// What is checked, over every interleaving (ladder, declaration order = consumption order):
+// What is checked, over every interleaving (ladder, declaration order = consumption
+// order; 12 word-band lemmas + 10 relational status-link lemmas support the claims —
+// see the claim pack for the rung-by-rung citations):
 //   L0  record_provenance   a non-NONE record was coordinator-created (W1); pushers only
 //                           rewrite (cmd_push_txn.go:305-338)
 //   C1  status_consistent_resolution (transition): every intent-slot step is one of
@@ -130,8 +132,23 @@
 // additions (re-measured after them). model full grows TS_MAX=3 EPOCHS=2 STAGING=true
 // LEASE=true ENV_ROUNDS=4 — the prove tier.
 //
+// Prove tier (induction wave, verdicts of record in port/logs/intents-prove-summary.md):
+// every claim PROVED per-claim by induction (`danger prove --model full --only CLAIM
+// [--assume LEMMA...]`, the ladder below in declaration order) except no_lost_abort,
+// which is finding B2 — the documented NEW_LEASE window, confirmed by a real explorer
+// trace at full params (428162 states deep, 16 steps: push-abort a PENDING record,
+// resolve the intent, GC the record, lease-transfer clears the tombstone; then a
+// delivered ABORTED has neither an ABORTED record nor a live tombstone,
+// replica_tscache.go:641-648) — recorded, NOT patched (design §5). The whole-file
+// `danger prove` group run does NOT settle the ladder on this engine build (its
+// helper-fact search exhausts its work budget on claims that each prove with 0 facts
+// per-claim; its "stuck" reports are unrefuted fact-search candidates whose pre-states
+// violate the claims themselves, not induction counterexamples) — an engine hand-off
+// recorded in the summary. The seeded .proof mirrors the ladder's facts.
+//
 //   danger check danger/cockroach_intents.dg -- --max-states 250000   smoke exhaust
-//   danger prove danger/cockroach_intents.dg --model full             full tier
+//   danger prove danger/cockroach_intents.dg --model full --only CLAIM [--assume L...]
+//                                                                     induction ladder
 //   danger check danger/cockroach_intents.dg --model full --only no_lost_abort
 //                                                                     B2 cross-lease trace
 
