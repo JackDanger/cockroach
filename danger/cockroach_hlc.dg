@@ -105,7 +105,12 @@
 //      the advance into those reads loses no cross-node interleaving. The tick daemon's
 //      ceiling gate (design: "stops when ub is set and cur+1 > ub") is subsumed: the
 //      B-1 envelope guard admits only ceilings >= WALL_MAX, which the horizon already
-//      respects, so the gate never binds.
+//      respects, so the gate never binds. The advance stores via `cas phys_i: cur =>
+//      nxt`: when two readers race, the loser's cas fails — exactly the convergence of
+//      the real CAS loop (hlc.go:366-375, omission 1: "the end result is the max of
+//      all attempted writes") — removing the unreal regress-below-a-concurrent-advance
+//      interleavings a bare store admits (behavior the real oracle never had; the
+//      monotone-jump behavior set is otherwise unchanged).
 //  11. The updater's selective receive has no else-timeout arm (the design's "round with
 //      no message"): api sends exactly ROUNDS messages per peer and the updater processes
 //      every one, as the RPC handler does — every Update that Go would run is run.
@@ -148,7 +153,9 @@
 //
 // Engine commands:
 //   danger check .../cockroach_hlc.dg -- --max-states 250000   (this phase: exhaustive;
-//       RESULT: PASS, 244485 states, 9 of 9 claims settled)
+//       RESULT: PASS, 248609 states, 9 of 9 claims settled — 244,485 before the cas
+//       repair of note 7, whose `applied`/`ok` locals add state bits without adding
+//       reachable clock behaviors)
 //   DANGER_PROVE_WORK=1000000000 danger prove .../cockroach_hlc.dg
 //       (FOLLOW-UP phase: Z3 induction over the lemma ladder; not run in this phase)
 
