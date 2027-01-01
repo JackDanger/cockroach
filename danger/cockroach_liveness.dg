@@ -540,6 +540,14 @@ lemma cwe_at_cas:
             || liv_epoch(node[p as usize].cw) == node[p as usize].cw_epoch
     };
 
+// the fence gate's premise reaches the CPut position (the block's only entry is the gate
+// edge): at the CPut the extracted epoch is strictly below EPOCH_MAX
+lemma cwe_lt_at_cas:
+    forall p in 0..NODES {
+        !node[p as usize].at("cas kv[j as usize] : cw => fe_word")
+            || node[p as usize].cw_epoch < EPOCH_MAX
+    };
+
 // the fence gate (a plain comparison, so its premise covers the bump inside the gated block)
 // keeps increments strictly below EPOCH_MAX; slots at or above the cap stay zero.
 lemma won_gate_zero:
