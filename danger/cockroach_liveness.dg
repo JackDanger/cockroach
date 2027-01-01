@@ -64,6 +64,16 @@
 //     every claim's guard stays reachable without it (C4's stale-CAS guard: a remote fence
 //     leaves the join record's 0 expiration in kv, recon 4.1, so an HB-3-refreshed retry is
 //     born stale). Envelope narrowing, named.
+//   - REFRESH FOLD: every cache install (gossip, HB-3, FE-2) reads the kv row INSIDE the
+//     Cache.mu region, one atomic step — the C reads at send/handle time and installs under
+//     the mutex later (cache.go:145-176, liveness.go:869-875), but a read value carried
+//     across regions in a local loses its provenance for the prover (measured: cross-region
+//     locals are havoc'd, choose-locals doubly so). Envelope narrowing: installs carry the
+//     current row; stale cache entries stay reachable through install-then-kv-advances
+//     interleavings. maybeUpdate's livenessChanged Compare gate (cache.go:178-204) is not
+//     modeled — installs replace unconditionally, an over-approximation (more cache
+//     trajectories, never fewer; the equal-(epoch, expiration) arm is subsumed by vtag,
+//     header note 1).
 //   - Each liveness row is ONE packed atomic word (record Liv below) written only by `cas` —
 //     exactly the CPut of storage.go:110-150, expected value and all.
 //   - vtag abstracts the raw-bytes CPut expected value (liveness.go:312-321,
@@ -195,7 +205,6 @@ aux snap_t: u64 = 0;
 
 proc node[i in 0..NODES] {
     let ui: usize = i as usize;
-    let own: usize = cidx(i as u64, i as u64);
     let mut tick: u64 = 0;
     let mut first: bool = true;              // incrementEpoch, consumed by the first heartbeat
     let mut e_word: u64 = 0;                 // the expected record (liveness.go:312-321)
@@ -214,7 +223,9 @@ proc node[i in 0..NODES] {
                 // keep an interleaving point or the prover declines the loop
                 // (formal-induction.md; the read is a no-op once TICKS is spent)
                 let mut cw: u64 = 0;
-                lock c = cachet { cw = c.c[own]; }
+                // the own-slot index is inline from i: a cross-region local loses its
+                // provenance for the prover (measured — see HB-3's note)
+                lock c = cachet { cw = c.c[cidx(i as u64, i as u64)]; }
                 if tick < TICKS {
                     tick += 1;
                     cas_ok = false;
@@ -251,20 +262,29 @@ proc node[i in 0..NODES] {
                             // put is the cache invalidation channel — refresh the own entry from
                             // the KV-actual record, then errNodeAlreadyLive (success) or
                             // ErrEpochIncremented (retried; both are a later beat here).
-                            let aw: u64 = load kv[ui];
+                            // The kv read is INSIDE the lock region, one atomic step: a refresh
+                            // local carried across regions loses its provenance for the prover
+                            // (measured: cross-region locals are havoc'd), and then the installed
+                            // copy cannot be tied to the row it came from. Envelope narrowing:
+                            // the install carries the current row, not a between-read-and-install
+                            // one; stale cache entries stay reachable through install-then-
+                            // kv-advances interleavings, so every claim's guard still fires.
                             if mutate_inplace {
                                 // the variant, as in FE-2
                                 lock c = cachet {
-                                    c.c[own] = liv_set_present(liv_set_epoch(c.c[own], liv_epoch(aw)), true);
+                                    let s: usize = cidx(i as u64, i as u64);
+                                    c.c[s] = liv_set_present(liv_set_epoch(c.c[s], liv_epoch(load kv[i as usize])), true);
                                 }
                                 lock c = cachet {
-                                    c.c[own] = liv_set_expiration(c.c[own], liv_expiration(aw));
+                                    let s: usize = cidx(i as u64, i as u64);
+                                    c.c[s] = liv_set_expiration(c.c[s], liv_expiration(load kv[i as usize]));
                                 }
                                 lock c = cachet {
-                                    c.c[own] = liv_set_vtag(c.c[own], liv_vtag(aw));
+                                    let s: usize = cidx(i as u64, i as u64);
+                                    c.c[s] = liv_set_vtag(c.c[s], liv_vtag(load kv[i as usize]));
                                 }
                             } else {
-                                lock c = cachet { c.c[own] = aw; }
+                                lock c = cachet { c.c[cidx(i as u64, i as u64)] = load kv[i as usize]; }
                             }
                         }
                     }
@@ -276,12 +296,11 @@ proc node[i in 0..NODES] {
                 // cache miss the C fetches the row from KV first (liveness.go:1010-1019,
                 // storage.go:81-95).
                 let j: u64 = choose(0..NODES);
-                let uj: usize = j as usize;
-                let cx: usize = cidx(i as u64, j);
                 let mut cw: u64 = 0;
-                lock c = cachet { cw = c.c[cx]; }
+                // every index is computed inside its region from i and j (see HB-3's note)
+                lock c = cachet { cw = c.c[cidx(i as u64, j)]; }
                 if !liv_present(cw) {
-                    cw = load kv[uj];
+                    cw = load kv[j as usize];
                 }
                 // The IsLive pre-check (liveness.go:1022-1024) is advisory and racy (recon 6.3);
                 // the CAS is the real arbiter, so the model goes straight to it.
@@ -290,29 +309,32 @@ proc node[i in 0..NODES] {
                     // (liveness.go:1027-1030), so the expiration is unchanged — that is what
                     // makes the epoch the fence.
                     let fe_word: u64 = liv_pack(true, liv_epoch(cw) + 1, liv_expiration(cw), liv_vtag(cw) + 1);
-                    let ok: bool = (cas kv[uj]: cw => fe_word).is_ok();
+                    let ok: bool = (cas kv[j as usize]: cw => fe_word).is_ok();
                     if ok {
                         aux { increment_won[widx(j, liv_epoch(cw))] += 1; }
                     } else {
                         // FE-2 ErrEpochAlreadyIncremented / ErrEpochCondFailed
                         // (liveness.go:1036-1048): maybeUpdate the claimant's entry from the
-                        // KV-actual record (header note on the dropped give-up choice).
-                        let aw: u64 = load kv[uj];
+                        // KV-actual record (header note on the dropped give-up choice). The kv
+                        // read is inside the lock region, as in HB-3.
                         if mutate_inplace {
                             // the variant: mutate the existing entry field by field across
                             // separate regions (the in-place mutation C5 forbids) instead of
                             // installing a fresh record
                             lock c = cachet {
-                                c.c[cx] = liv_set_present(liv_set_epoch(c.c[cx], liv_epoch(aw)), true);
+                                let s: usize = cidx(i as u64, j);
+                                c.c[s] = liv_set_present(liv_set_epoch(c.c[s], liv_epoch(load kv[j as usize])), true);
                             }
                             lock c = cachet {
-                                c.c[cx] = liv_set_expiration(c.c[cx], liv_expiration(aw));
+                                let s: usize = cidx(i as u64, j);
+                                c.c[s] = liv_set_expiration(c.c[s], liv_expiration(load kv[j as usize]));
                             }
                             lock c = cachet {
-                                c.c[cx] = liv_set_vtag(c.c[cx], liv_vtag(aw));
+                                let s: usize = cidx(i as u64, j);
+                                c.c[s] = liv_set_vtag(c.c[s], liv_vtag(load kv[j as usize]));
                             }
                         } else {
-                            lock c = cachet { c.c[cx] = aw; }
+                            lock c = cachet { c.c[cidx(i as u64, j)] = load kv[j as usize]; }
                         }
                     }
                 }
@@ -324,28 +346,41 @@ proc node[i in 0..NODES] {
                 // through the handleCondFailed refresh channel (recon 2.3, liveness.go:869-875),
                 // which the beat arm models — measured, own-column gossip buys no claim guard
                 // but triples the smoke space by enabling a renewal cascade (header note).
-                // m = the next node over (for NODES=2, the other one): a fixed peer instead
-                // of a choose, which would spend half its outcomes on the m == i no-op.
-                let m: u64 = if i as u64 + 1 < NODES { i as u64 + 1 } else { 0 };
-                let um: usize = m as usize;
-                let cx: usize = cidx(i as u64, m);
-                // the kv read is hoisted out of the m != i gate so every loop path keeps an
-                // interleaving point (m == i only at NODES == 1; the read is then a no-op)
-                let kw: u64 = load kv[um];
-                if m != i as u64 {
-                    if mutate_inplace {
-                        // the variant, as in FE-2
-                        lock c = cachet {
-                            c.c[cx] = liv_set_present(liv_set_epoch(c.c[cx], liv_epoch(kw)), true);
+                // The peer is the next node over (for NODES=2, the other one), wrapped to 0
+                // at the top: a fixed peer instead of a choose, which would spend half its
+                // outcomes on the m == i no-op. The lock is taken unconditionally so every
+                // loop path keeps an interleaving point (for NODES == 1 the region is empty),
+                // the kv read is inside the lock region, and the slot/row indices are computed
+                // inside the region from the process index i — a cross-region peer local loses
+                // its provenance for the prover (see HB-3's note; measured: choose-locals like
+                // the fence arm's j come back havoc'd at later regions).
+                lock c = cachet {
+                    if i as u64 + 1 < NODES {
+                        let s: usize = cidx(i as u64, i as u64 + 1);
+                        if mutate_inplace {
+                            // the variant, as in FE-2
+                            c.c[s] = liv_set_present(liv_set_epoch(c.c[s], liv_epoch(load kv[(i as u64 + 1) as usize])), true);
+                        } else {
+                            c.c[s] = load kv[(i as u64 + 1) as usize];
                         }
-                        lock c = cachet {
-                            c.c[cx] = liv_set_expiration(c.c[cx], liv_expiration(kw));
+                    } else if i != 0 {
+                        if mutate_inplace {
+                            c.c[cidx(i as u64, 0)] = liv_set_present(liv_set_epoch(c.c[cidx(i as u64, 0)], liv_epoch(load kv[0])), true);
+                        } else {
+                            c.c[cidx(i as u64, 0)] = load kv[0];
                         }
-                        lock c = cachet {
-                            c.c[cx] = liv_set_vtag(c.c[cx], liv_vtag(kw));
-                        }
-                    } else {
-                        lock c = cachet { c.c[cx] = kw; }
+                    }
+                }
+                if mutate_inplace && (i as u64 + 1 < NODES || i != 0) {
+                    // the variant's remaining two field writes, across separate regions (the
+                    // in-place mutation C5 forbids); the slot is the same peer slot as above
+                    let s2: usize = if i as u64 + 1 < NODES { cidx(i as u64, i as u64 + 1) } else { cidx(i as u64, 0) };
+                    let k2: usize = if i as u64 + 1 < NODES { (i as u64 + 1) as usize } else { 0 };
+                    lock c = cachet {
+                        c.c[s2] = liv_set_expiration(c.c[s2], liv_expiration(load kv[k2]));
+                    }
+                    lock c = cachet {
+                        c.c[s2] = liv_set_vtag(c.c[s2], liv_vtag(load kv[k2]));
                     }
                 }
             }
