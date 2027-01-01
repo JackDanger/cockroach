@@ -468,24 +468,30 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy) {
                 send_app => {
                     // maybeSendAppend to one peer at its Next (raft.go:698-780); a heartbeat
                     // is the same send with no entry (abstraction A5), and identical
-                    // re-sends are throttled (abstraction A8)
+                    // re-sends are throttled (abstraction A8). The message fields are
+                    // inlined reads of the leader's own state (no locals), so the
+                    // message a send-step produces is a pure function of the pre-state:
+                    // the proof takes each send as a step of its own whose pre-state
+                    // forgets the branch guards, and locals set before the send would
+                    // be unconstrained there (same messages either way).
                     if role == LEADER {
                         let p: usize = choose(0..NODES);
                         if p != n && next[p] >= 1 && !awaiting[p] {
-                            let prev: u64 = next[p] - 1;
-                            let has_entry: bool = next[p] <= log_len;
-                            let entry: u64 = if has_entry { log_term[next[p] as usize] } else { 0 };
-                            let digest: u64 = term * 1024 + prev * 64 + committed * 2
-                                + if has_entry { 1 } else { 0 };
+                            let digest: u64 = term * 1024 + (next[p] - 1) * 64 + committed * 2
+                                + if next[p] <= log_len { 1 } else { 0 };
                             if app_sent[p] != digest {
                                 app_sent[p] = digest;
                                 awaiting[p] = true;
                                 send to node[p]: Msg::App {
                                     term,
                                     from_id: (n + 1) as u64,
-                                    prev_index: prev,
-                                    prev_term: log_term[prev as usize],
-                                    entry_term: entry,
+                                    prev_index: next[p] - 1,
+                                    prev_term: log_term[(next[p] - 1) as usize],
+                                    entry_term: if next[p] <= log_len {
+                                        log_term[next[p] as usize]
+                                    } else {
+                                        0
+                                    },
                                     leader_commit: committed,
                                 };
                             }
@@ -550,6 +556,32 @@ lemma mirror_eq: forall a in 0..NODES {
     || (!node[a].at("start") && committed_mirror[a] == node[a].committed) };
 
 // ---- election cluster --------------------------------------------------------------------
+
+// Position facts. Claims about messages make every `send` a step of its own, and
+// that step's inductive pre-state is "the machine sits at the send" with the
+// branch guards that led there forgotten (they belong to the arriving step).
+// Each position lemma re-states what the campaign/grant path established, so the
+// message the send produces is bounded. Strings are the engine's renderings of
+// the statements (as printed in `at(...)` diagnostics).
+lemma campaign_send_position:
+    forall a in 0..NODES {
+        (!node[a].at("send to node[0] : Msg::VoteReq { term, from_id : (n + 1) as u64, last_index")
+            || (a != 0 && node[a].role == CANDIDATE && node[a].term >= 1
+                && node[a].vote == (a + 1) as u64))
+        && (!node[a].at("send to node[1] : Msg::VoteReq { term, from_id : (n + 1) as u64, last_index")
+            || (a != 1 && node[a].role == CANDIDATE && node[a].term >= 1
+                && node[a].vote == (a + 1) as u64))
+        && (!node[a].at("send to node[2] : Msg::VoteReq { term, from_id : (n + 1) as u64, last_index")
+            || (a != 2 && node[a].role == CANDIDATE && node[a].term >= 1
+                && node[a].vote == (a + 1) as u64)) };
+
+// The grant path (raft.go:1706-1717) reaches the VoteResp send only with
+// vote == from_id: the candidate this node now durably votes for. `node[a].from_id`
+// is what the VoteReq receive arm bound (docs: a lemma may name what the arm bound).
+lemma voteresp_send_position:
+    forall a in 0..NODES {
+        !node[a].at("send to node[(from_id - 1) as usize] : Msg::VoteResp { term, from_id : (n +")
+        || node[a].vote == node[a].from_id };
 
 // from_id is the sender's peer id (abstraction A7); no node sends VoteReq or App
 // to itself (raft.go:1486-1527 broadcasts to peers, raft.go:698-780 to peers).
