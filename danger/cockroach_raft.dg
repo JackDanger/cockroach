@@ -93,11 +93,6 @@
 //     tracker/progress.go:231-238), so the ack is a no-op by A15; dropping it is subsumed
 //     by the lossy discipline. Acks still flow for entry appends, commit advances and
 //     probe replies (prev_index < log_len).
-// A18 The campaign records the self tally AFTER the VoteReq broadcast steps instead of
-//     before (raft.go:1289-1300 records it in becomeCandidate, before bcast). The tally
-//     arm cannot run while the node sits mid-campaign-arm and no other machine reads
-//     the bitmap, so the reorder changes no observable behavior; it makes the self bit
-//     and its VoteReq witness appear in one step, which the induction needs.
 // A17 Retransmit-on-timeout. The A8 stop-and-wait throttle without a retransmit would
 //     strand a follower whose ack was dropped (the lossy discipline's principal
 //     consequence): tickHeartbeat fires regardless of an outstanding append
@@ -418,6 +413,7 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy) {
                         vote = (n + 1) as u64;      // vote for self (raft.go:1289-1300)
                         lead = 0;
                         vote_got = [0; 4];
+                        vote_got[n + 1] = 1;
                         matched = [0; 3];   // dead tables (abstraction A14)
                         next = [0; 3];
                         awaiting = [false; 3];
@@ -449,14 +445,6 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy) {
                                 last_term: log_term[log_len as usize],
                             };
                         }
-                        // record the self tally AFTER the broadcast steps (abstraction
-                        // A18): the tally arm cannot run while this node sits mid-arm,
-                        // and no other node reads the bitmap, so the reorder changes no
-                        // reachable message or state outside this machine; it makes the
-                        // self bit and its VoteReq witness appear in the same step
-                        // (becomeCandidate records it before the broadcast,
-                        // raft.go:1289-1300 — indistinguishable here)
-                        vote_got[n + 1] = 1;
                     }
                 }
                 propose => {
@@ -669,14 +657,31 @@ lemma voteresp_recipient:
     forall Msg::VoteResp { to_id: c, .. } from node[s] to node[d] in sent {
         c == (d + 1) as u64 };
 
+// A follower's tally bitmap is clear: every path that sets role = FOLLOWER
+// (concede on a higher term, crash, accepting an App) zeroes the table in the
+// same step (abstraction A14; raft.go:1530-1539 re-inits it per campaign).
+lemma follower_bits_clear:
+    forall a in 0..NODES { forall b in 0..NODES {
+        node[a].role != FOLLOWER || node[a].vote_got[b + 1] == 0 } };
+
 // The tally bitmap is real: a set bit is the candidate's own campaign (self) or
 // a granted response received at the candidate's current term (raft.go:1530-1539
 // poll/RecordVote). Bits are zeroed whenever the term moves (abstraction A14),
-// so the responses it names are always at the node's current term.
+// so the responses it names are always at the node's current term. The self bit
+// is set in the campaign's first step, before its VoteReqs are sent, so at the
+// three broadcast positions the VoteReq witness does not exist yet; everywhere
+// else (the tally and leadership happen only there) it does.
 lemma vote_got_correct:
     forall a in 0..NODES { forall b in 0..NODES {
         node[a].vote_got[b + 1] == 0
-        || (b == a && exists Msg::VoteReq { term: t, .. } from node[a] in sent { t == node[a].term })
+        || (b == a && node[a].vote == (a + 1) as u64
+            && node[a].at("send to node[0] : Msg::VoteReq { term, from_id : (n + 1) as u64, last_index"))
+        || (b == a && node[a].vote == (a + 1) as u64
+            && node[a].at("send to node[1] : Msg::VoteReq { term, from_id : (n + 1) as u64, last_index"))
+        || (b == a && node[a].vote == (a + 1) as u64
+            && node[a].at("send to node[2] : Msg::VoteReq { term, from_id : (n + 1) as u64, last_index"))
+        || (b == a && node[a].vote == (a + 1) as u64
+            && exists Msg::VoteReq { term: t, .. } from node[a] in sent { t == node[a].term })
         || exists Msg::VoteResp { term: t, from_id: f, to_id: c, granted: true, .. } in received {
             t == node[a].term && f == (b + 1) as u64 && c == (a + 1) as u64 } } };
 
