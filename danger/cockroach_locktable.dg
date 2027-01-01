@@ -717,6 +717,45 @@ fn shape_k(g: &KL, k: u64) -> bool {
     true
 }
 
+// L1 decomposition lemmas (prove-tier ladder; queue_shape itself stays the
+// conjunction). The engine's helper-fact search does not reach single-aspect
+// facts at this model's size within the work budget (the F7 pattern), so they
+// are declared explicitly, in dependency order; each joins the antecedent of
+// the ones below it.
+
+lemma holder_str:
+    forall k in 0..KEYS { forall t in 0..TXNS {
+        lt.holders[hk(k, t)] <= 3 } };
+
+lemma qlen_bound:
+    forall k in 0..KEYS { lt.queue_len[k as usize] <= 3 };
+
+lemma qslot_valid:
+    forall k in 0..KEYS { forall i in 0..3 {
+        !(i < lt.queue_len[k as usize])
+            || (lt.queue[qk(k, i)] >= 0 && lt.queue[qk(k, i)] < REQS as i64
+                && lt.q_str[qk(k, i)] >= 1 && lt.q_str[qk(k, i)] <= 3) } };
+
+lemma qslot_tail:
+    forall k in 0..KEYS { forall i in 0..3 {
+        i < lt.queue_len[k as usize] || lt.queue[qk(k, i)] == -1 } };
+
+lemma q_unique:
+    forall k in 0..KEYS { forall i in 0..3 { forall j in 0..3 {
+        !(i < j && j < lt.queue_len[k as usize])
+            || lt.queue[qk(k, i)] != lt.queue[qk(k, j)] } } };
+
+lemma active_link:
+    forall k in 0..KEYS { forall i in 0..3 {
+        !(i < lt.queue_len[k as usize])
+            || (lt.q_active[qk(k, i)]
+                == (lt.ws_kind[lt.queue[qk(k, i)] as usize] == 1
+                    || lt.ws_kind[lt.queue[qk(k, i)] as usize] == 2)) } };
+
+lemma one_key:
+    forall r in 0..REQS {
+        !(qfind(&lt, 0, r) >= 0 && qfind(&lt, 1, r) >= 0) };
+
 invariant queue_shape:
     forall k in 0..KEYS {
         shape_k(&lt, k)
