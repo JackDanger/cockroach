@@ -311,14 +311,20 @@ proc node[i in 0..NODES] {
                 }
                 // The IsLive pre-check (liveness.go:1022-1024) is advisory and racy (recon 6.3);
                 // the CAS is the real arbiter, so the model goes straight to it.
-                if liv_epoch(cw) < EPOCH_MAX {
+                // cw_epoch is extracted region-locally so the gate is a PLAIN comparison:
+                // a gate condition naming liv_epoch (a function call) is folded away by the
+                // prover (measured on a min model), and the folded gate lets the CPut and the
+                // increment_won bump fire at unbounded epochs — widx then aliases claim-range
+                // slots (widx(0, 3) == widx(1, 0)) and C2/won_implies_past break abstractly.
+                let cw_epoch: u64 = liv_epoch(cw);
+                if cw_epoch < EPOCH_MAX {
                     // FE-1: newLiveness is the old record with only Epoch++
                     // (liveness.go:1027-1030), so the expiration is unchanged — that is what
                     // makes the epoch the fence.
-                    let fe_word: u64 = liv_pack(true, liv_epoch(cw) + 1, liv_expiration(cw), liv_vtag(cw) + 1);
+                    let fe_word: u64 = liv_pack(true, cw_epoch + 1, liv_expiration(cw), liv_vtag(cw) + 1);
                     let ok: bool = (cas kv[j as usize]: cw => fe_word).is_ok();
                     if ok {
-                        aux { increment_won[widx(j, liv_epoch(cw))] += 1; }
+                        aux { increment_won[widx(j, cw_epoch)] += 1; }
                     } else {
                         // FE-2 ErrEpochAlreadyIncremented / ErrEpochCondFailed
                         // (liveness.go:1036-1048): maybeUpdate the claimant's entry from the
@@ -504,6 +510,22 @@ lemma fe_epoch_at_cas:
     forall p in 0..NODES {
         !node[p as usize].at("cas kv[j as usize] : cw => fe_word")
             || liv_epoch(node[p as usize].fe_word) == liv_epoch(node[p as usize].cw) + 1
+    };
+
+// epochs stay at or below EPOCH_MAX: the beat CPut increments only below the cap (the inc
+// assignment, HB-1) and the fence CPut's gate is a plain comparison (see the fence arm's
+// cw_epoch note), so both premises reach the induction. Anchors the cache copy and every
+// epoch-indexed aux access.
+lemma kv_epoch_capped:
+    forall m in 0..NODES { liv_epoch(kv[m as usize]) <= EPOCH_MAX };
+
+// cache entries only ever hold copies of kv words (REFRESH FOLD installs), so their epochs
+// are capped too.
+lemma cache_epoch_capped:
+    forall n in 0..NODES {
+        forall m in 0..NODES {
+            !liv_present(cachet.c[cidx(n, m)]) || liv_epoch(cachet.c[cidx(n, m)]) <= EPOCH_MAX
+        }
     };
 
 // C3 (recon C3): the cache never shows a future row — Compare orders by (epoch, expiration)
