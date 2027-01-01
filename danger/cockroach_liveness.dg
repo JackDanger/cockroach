@@ -632,6 +632,20 @@ lemma fe_vtag_at_cas:
             || liv_vtag(node[p as usize].fe_word) == liv_vtag(node[p as usize].cw) + 1
     };
 
+// every kv row holds a real record (the join record at boot, storage.go:180-208; every write
+// packs present=true)
+lemma kv_present:
+    forall m in 0..NODES { liv_present(kv[m as usize]) };
+
+// a cache slot is either absent (the zero word) or a present kv copy (REFRESH FOLD installs;
+// the zero word is the absent entry, cache.go:47-63)
+lemma slot_zero_or_present:
+    forall n in 0..NODES {
+        forall m in 0..NODES {
+            cachet.c[cidx(n, m)] == 0 || liv_present(cachet.c[cidx(n, m)])
+        }
+    };
+
 // every cached copy trails its row's version stamp: installs copy the current row (REFRESH
 // FOLD) and every row write bumps the vtag (header note), so a slot's vtag never passes the
 // row's. This and vtag_eq below are what make C5's cache arm inductive: a changed slot moved

@@ -249,6 +249,24 @@ struct Repl {
 shared repl: [Mutex<Repl>; 2] level 2 =
     [Repl { assigned_closed: 0, raft_closed: 0, eval_below: false, inflight: false }; 2];
 
+// A12 (2027-01-01 prove wave): values read under a lock and consumed after its
+// release TEAR in the induction envelope (the lock release is an interleaving
+// point; observed on the receiver's fwd_*/t7_* copies and the reader's
+// nxt_lai snapshot). Go latches the same values under its RLock and forwards
+// the latched copies after release — the state transitions are identical
+// (each receiver is its stream's only writer, so the latched values are
+// stable; the reader's container snapshot is instantly stale in Go and its
+// forward() re-locks and merges into the then-current container anyway).
+// The model therefore consumes the latched values INSIDE the acquisition:
+// T6/T7 forward under the stream lock and T8 promotes/consults under its
+// snapshot/consult locks. Lock order stays sstate(3) > repl/rstream(2) >
+// cont(1); each fold only removes the release/forward interleaving point,
+// which no Go state transition can observe (the forwarded values are locals
+// by then). The reader's promote merges the container's CURRENT next rather
+// than the snapshot's: when no forward landed between the two acquisitions
+// the post-states coincide, and when one did the current next dominates the
+// stale snapshot under merge's monotonicity (replica_closedts.go:238-246).
+
 // shMu.state.LeaseAppliedIndex (replica_closedts.go:87): one atomic word per range —
 // get()'s callers read it without replica.mu (replica_closedts.go:309-313).
 shared applied_lai: [u64; 2] = [1; 2];   // live ranges start at LAI 1 (abstraction A3)
@@ -281,7 +299,7 @@ struct RStream {
     last_closed: [u64; 2],
     last_seq: u64,
 }
-shared rstream: [Mutex<RStream>; 9] =
+shared rstream: [Mutex<RStream>; 9] level 2 =
     [RStream { tracked_present: [false; 2], tracked_lai: [0; 2], tracked_pol: [0; 2],
                last_closed: [0; 2], last_seq: 0 }; 9];
 
@@ -383,9 +401,12 @@ proc leaseholder[r in 0..RANGES] {
                 // T1 raft_flush: the raft transport assigns a closed ts at
                 // flush/insert (replica_proposal_buf.go:762-811), forward-only;
                 // evaluation/proposal churn toggles between rounds
-                // (replica_closedts.go:117-136)
-                let t: u64 = load now;
+                // (replica_closedts.go:117-136). The load of `now` sits inside
+                // the lock so the flush value and its use share one merged
+                // step (findings F7 idiom 3: a value read before an
+                // interleaving point tears from its word in the envelope)
                 lock rp = repl[r] {
+                    let t: u64 = load now;
                     if t > rp.assigned_closed {
                         rp.assigned_closed = t;
                     }
@@ -591,8 +612,6 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
                 // used through their RECEIVE-PATTERN bindings, never through local
                 // copies (findings F7 idiom 2: copied bindings tear from the tracked
                 // message in the induction envelope)
-                let mut fwd_ts: [u64; 2] = [0; 2];
-                let mut fwd_lai: [u64; 2] = [0; 2];
                 let any_removed: bool = removed0 || removed1;
                 // Removed ranges are forwarded BEFORE the message is consumed, with the
                 // pre-update lastClosed — "by definition, the closed timestamps in this
@@ -602,34 +621,27 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
                 // the stream's only writer, so the values are stable).
                 if any_removed {
                     lock rs = rstream[rsi(n, s)] {
+                        // ForwardSideTransportClosedTimestamp, knownApplied = false
+                        // (receiver.go:264 -> stores.go:124-136 ->
+                        // replica_closedts.go:166-172), folded INSIDE the stream
+                        // lock (abstraction A12); ranges unrolled (RANGES < 3)
+                        // for the prover's loop discipline
                         if removed0 {
                             // the Go Fatalf of receiver.go:259-261: a removed range
                             // must be tracked — recon claim 3 in crash form
                             assert!(rs.tracked_present[0], "removed range was not tracked");
-                            fwd_ts[0] = rs.last_closed[rs.tracked_pol[0] as usize];
-                            fwd_lai[0] = rs.tracked_lai[0];
+                            ctforward(cidx(0, n), rs.last_closed[rs.tracked_pol[0] as usize],
+                                rs.tracked_lai[0], false);
                         }
                         if 1 < RANGES && removed1 {
                             assert!(rs.tracked_present[1], "removed range was not tracked");
-                            fwd_ts[1] = rs.last_closed[rs.tracked_pol[1] as usize];
-                            fwd_lai[1] = rs.tracked_lai[1];
+                            ctforward(cidx(1, n), rs.last_closed[rs.tracked_pol[1] as usize],
+                                rs.tracked_lai[1], false);
                         }
                     }
-                    // ForwardSideTransportClosedTimestamp, knownApplied = false
-                    // (receiver.go:264 -> stores.go:124-136 -> replica_closedts.go:166-172);
-                    // ranges unrolled (RANGES < 3) for the prover's loop discipline
-                    if removed0 {
-                        ctforward(cidx(0, n), fwd_ts[0], fwd_lai[0], false);
-                    }
-                    if 1 < RANGES && removed1 {
-                        ctforward(cidx(1, n), fwd_ts[1], fwd_lai[1], false);
-                    }
                 }
-                // T7's read of the post-consume stream state is folded into the consume
-                // section (design §5 T7: the Go forward runs under the same stream lock).
-                let mut t7_on: [bool; 2] = [false; 2];
-                let mut t7_ts: [u64; 2] = [0; 2];
-                let mut t7_lai: [u64; 2] = [0; 2];
+                // T7's forward is folded into the consume section (design §5 T7:
+                // the Go forward runs under the same stream lock; abstraction A12).
                 lock rs2 = rstream[rsi(n, s)] {
                     if snapshot {
                         // snapshots re-initialize the stream state (receiver.go:279-282)
@@ -679,23 +691,16 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
                     }
                     // T7 follower_apply: every tracked range's closed ts goes to the
                     // local container, knownApplied = false (receiver.go:201-207 ->
-                    // stores.go:124-136 -> replica_closedts.go:166-172)
+                    // stores.go:124-136 -> replica_closedts.go:166-172), under the
+                    // stream lock (abstraction A12)
                     if rs2.tracked_present[0] {
-                        t7_on[0] = true;
-                        t7_ts[0] = rs2.last_closed[rs2.tracked_pol[0] as usize];
-                        t7_lai[0] = rs2.tracked_lai[0];
+                        ctforward(cidx(0, n), rs2.last_closed[rs2.tracked_pol[0] as usize],
+                            rs2.tracked_lai[0], false);
                     }
                     if 1 < RANGES && rs2.tracked_present[1] {
-                        t7_on[1] = true;
-                        t7_ts[1] = rs2.last_closed[rs2.tracked_pol[1] as usize];
-                        t7_lai[1] = rs2.tracked_lai[1];
+                        ctforward(cidx(1, n), rs2.last_closed[rs2.tracked_pol[1] as usize],
+                            rs2.tracked_lai[1], false);
                     }
-                }
-                if t7_on[0] {
-                    ctforward(cidx(0, n), t7_ts[0], t7_lai[0], false);
-                }
-                if 1 < RANGES && t7_on[1] {
-                    ctforward(cidx(1, n), t7_ts[1], t7_lai[1], false);
                 }
             }
         }
@@ -713,49 +718,48 @@ proc reader[r in 0..RANGES] {
         // (replica_closedts.go:309-313)
         let al: u64 = load applied_lai[r];
         let apl: u64 = choose(0..(al + 1));
-        // the sufficient hint is fixed to empty (abstraction A10b)
-        let suff: u64 = 0;
+        // the sufficient hint is fixed to empty (abstraction A10b), so get()
+        // never short-circuits before the promotion/consult arms (:324-327)
         let i: usize = cidx(r, f);
-        // get(): the RLock snapshot (replica_closedts.go:319-322)
-        let mut cur_ts: u64 = 0;
-        let mut nxt_ts: u64 = 0;
-        let mut nxt_lai: u64 = 0;
-        lock c = cont[i] {
-            cur_ts = c.cur_ts;
-            nxt_ts = c.next_ts;
-            nxt_lai = c.next_lai;
-        }
-        let mut serve: u64 = cur_ts;
+        let mut serve: u64 = 0;
         let mut consult: bool = true;
-        if suff != 0 && suff <= cur_ts {
-            consult = false;                 // sufficient short-circuit (:324-327)
-        } else if nxt_lai != 0 {
-            if nxt_lai > apl {
-                // the local replica hasn't caught up; the receiver can only have an
-                // even higher LAI (:333-336)
-                consult = false;
-            } else {
-                // the replica has caught up: promote next to cur (:338-341)
-                serve = ctforward(i, nxt_ts, nxt_lai, true);
-                if suff != 0 && suff <= serve {
+        // get(): the RLock snapshot, with the next->cur promotion folded into
+        // the same acquisition (abstraction A12; replica_closedts.go:319-341)
+        lock c = cont[i] {
+            serve = c.cur_ts;
+            if c.next_lai != 0 {
+                if c.next_lai > apl {
+                    // the local replica hasn't caught up; the receiver can only
+                    // have an even higher LAI (:333-336)
                     consult = false;
+                } else {
+                    // the replica has caught up: promote next to cur (:338-341) —
+                    // T4's known-applied merge of the container's own next (next
+                    // merged into cur and cleared, :279-286)
+                    let pm: (u64, u64) = merge_pair(c.cur_lai, c.cur_ts, c.next_lai, c.next_ts);
+                    c.cur_lai = pm.0;
+                    c.cur_ts = pm.1;
+                    c.next_lai = 0;
+                    c.next_ts = 0;
+                    serve = c.cur_ts;
                 }
             }
         }
         if consult {
-            // GetClosedTimestamp from the leaseholder's stream
-            // (:348-367 -> receiver.go:216-230); empty when the range is untracked
-            let mut rec_ts: u64 = 0;
-            let mut rec_lai: u64 = 0;
+            // GetClosedTimestamp from the leaseholder's stream (:348-367 ->
+            // receiver.go:216-230); empty when the range is untracked. The
+            // forward-merge is folded under the stream lock (abstraction A12):
+            // Go latches recTS/recLAI under the RLock and forwards the latched
+            // values after release.
             lock rs4 = rstream[rsi(f, l)] {
                 if rs4.tracked_present[r] {
-                    rec_ts = rs4.last_closed[rs4.tracked_pol[r] as usize];
-                    rec_lai = rs4.tracked_lai[r];
+                    let rec_ts: u64 = rs4.last_closed[rs4.tracked_pol[r] as usize];
+                    let rec_lai: u64 = rs4.tracked_lai[r];
+                    if rec_ts > serve {
+                        // forward-merge, knownApplied = recLAI <= appliedLAI (:363-367)
+                        serve = ctforward(i, rec_ts, rec_lai, rec_lai <= apl);
+                    }
                 }
-            }
-            if rec_ts > serve {
-                // forward-merge with knownApplied = recLAI <= appliedLAI (:363-367)
-                serve = ctforward(i, rec_ts, rec_lai, rec_lai <= apl);
             }
         }
         aux {
