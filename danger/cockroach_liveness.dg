@@ -455,7 +455,7 @@ lemma hb_exp_at_cas:
 // at the fence CPut the expiration is unchanged (FE-1, liveness.go:1027-1030).
 lemma fe_exp_at_cas:
     forall p in 0..NODES {
-        !node[p as usize].at("cas kv[uj] : cw => fe_word")
+        !node[p as usize].at("cas kv[j as usize] : cw => fe_word")
             || liv_expiration(node[p as usize].fe_word) == liv_expiration(node[p as usize].cw)
     };
 
