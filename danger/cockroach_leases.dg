@@ -277,7 +277,10 @@ struct World {
     clock: [u64; 3],         // per-node HLC tick, skew-bounded
     min_proposed: [u64; 3],  // minLeaseProposedTS; RevokeLease raises it
                              // (replica_range_lease.go:1112-1115, status.go:205-209)
-    liveness_epoch: [u64; 3],// node liveness record Epoch (recon §1.4)
+    liveness_epoch: [u64; 4],// node liveness record Epoch (recon §1.4). FOUR cells, one per
+                             // value of the packed u2 holder field, so indexing it at a
+                             // decoded holder is total (cells past N sit at their initial 1;
+                             // the claims' holder_range fact bounds live words to <= 2)
     draining: [bool; 3],     // liveness Draining flag (recon §5)
     raft_leader: i64,        // NONE | replica index (RaftStatus.Lead, verify.go:137-140)
     elects_left: u64,        // bounded raft term counter: one change (header)
@@ -290,7 +293,7 @@ shared world: Mutex<World> level 1 = World {
     applied: [256; 3],
     clock: [0; 3],
     min_proposed: [0; 3],
-    liveness_epoch: [1; 3],
+    liveness_epoch: [1; 4],
     draining: [false; 3],
     raft_leader: NONE,
     elects_left: 1,
@@ -580,7 +583,7 @@ lemma clock_skew by ():
 // Over the full literal array length (cells past N sit at their initial 1): the claims index
 // this array at packed holder fields, whose bound the prover must see cell-by-cell
 lemma liveness_range by ():
-    forall r in 0..3 { world.liveness_epoch[r] >= 1 && world.liveness_epoch[r] <= EPOCH };
+    forall r in 0..4 { world.liveness_epoch[r] >= 1 && world.liveness_epoch[r] <= EPOCH };
 
 // every committed or applied lease names a replica INSIDE the arrays (builds and transfers
 // mint holders from 0..N, N <= 3; the bootstrap and the never-written cells past N name
