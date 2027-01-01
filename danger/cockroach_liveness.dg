@@ -482,6 +482,30 @@ transition hb_only_forwards:
         liv_expiration(kv[m as usize]) >= liv_expiration(old.kv[m as usize])
     };
 
+// -- helper lemmas for C3: the epoch halves of L1's at-CPut dataflow, in lemma form so later
+// claims can rest on them (--assume and the ladder read invariants/lemmas, not transitions).
+
+// the expected word's epoch is its ghost (assigned in one region, beat arm HB-0)
+lemma e_word_epoch:
+    forall p in 0..NODES {
+        liv_epoch(node[p as usize].e_word) == node[p as usize].e_epoch
+    };
+
+// at the beat CPut the new word's epoch is the expected epoch or one more (HB-1/HB-2)
+lemma hb_epoch_at_cas:
+    forall p in 0..NODES {
+        !node[p as usize].at("cas kv[ui] : e_word => hb_word")
+            || liv_epoch(node[p as usize].hb_word) == node[p as usize].e_epoch
+            || liv_epoch(node[p as usize].hb_word) == node[p as usize].e_epoch + 1
+    };
+
+// at the fence CPut the new word's epoch is exactly the expected epoch + 1 (FE-1)
+lemma fe_epoch_at_cas:
+    forall p in 0..NODES {
+        !node[p as usize].at("cas kv[j as usize] : cw => fe_word")
+            || liv_epoch(node[p as usize].fe_word) == liv_epoch(node[p as usize].cw) + 1
+    };
+
 // C3 (recon C3): the cache never shows a future row — Compare orders by (epoch, expiration)
 // (cache.go:145-176, 178-204; livenesspb/liveness.go:53-64).
 invariant cache_never_ahead:
