@@ -185,19 +185,39 @@
 // acquisition born@2 and still VALID at the cap — is present; measured 21.9M states at
 // TICKS=3 SEQ=2 with the earlier structure. Growth N=3 SEQ=3 TICKS=6 is the prove tier.
 //
-// Measured (this revision): smoke exhausts at 5,493 states / 20,274 transitions with all 10
-// claims settled; `danger test` matches 12/12 expectations (each expect x coarse/fine);
-// `danger prove` settles seq_monotone and cas_rejects_stale for runs of every length and
-// every SEQ/EPOCH/TICKS/SKEW/KINDS at N=2; the remaining four claims need a relational lemma
-// ladder (the prover's --try suggestions chase param-dependent numeric bounds that do not
-// generalize — the ladder wants relations, e.g. min_proposed vs clock; follow-up below).
+// Measured (induction-wave revision): smoke exhausts at 5,493 states / 20,274 transitions
+// with all 10 claims settled; `danger test` matches 12/12 expectations; `danger prove`
+// settles ALL FIVE safety claims (seq_monotone, cas_rejects_stale, acquisition_disjoint,
+// one_valid_holder, leader_when_epoch) plus overflow and leak — for runs of every length and
+// every SEQ/EPOCH/TICKS/SKEW/KINDS in the model-block constraint bands (transitions and
+// several lemmas for every N in 1..=3; the rest with N = 2 held, since N sizes procs and
+// arrays). The 14-lemma ladder below is what the prover's --try search could not find: its
+// suggestions chase param-dependent numerics (min_proposed[0] <= 1, clock[1] <= 6), where
+// the proof wants RELATIONS (clock skew bands, the trailing-applied shape, packed-field
+// bands vs the record's own sequence). transfer_never_strands rests on `fair strong`
+// (header), which the prover's liveness tier does not lift — the property is not in its
+// claim set — so the explorer's smoke verdict (triggered in 968/516 states) is its
+// strongest tier. panic stays open at the record pack (the pack-safety tier does not fold
+// the seq gates + field_caps), so the claims read "given panic"; the explorer settles
+// panic and deadlock at the model's values. `danger check --prove` on the final text:
+// RESULT: PASS, 10/10 settled.
+//
+// Two fidelity notes from the induction wave (both with citations in place):
+//   - the PROSCRIBED acquisition arm was REMOVED: build.go:204-228 asserts every
+//     acquisition's prev lease is EXPIRED at build, so a seq+1 acquisition from a live
+//     proscribed prev never commits in C (the arm was commit-dead here too —
+//     owned-PROSCRIBED implies applied != committed — and the smoke state count is
+//     unchanged at 5,493).
+//   - liveness_epoch is [u64; 4] (one cell per u2 holder value) so decoding a holder into
+//     the array is total; cells past N are inert.
 //
 //   danger check danger/cockroach_leases.dg                          smoke exhaust
 //   danger check danger/cockroach_leases.dg --model growth           growth exhaust
 //   danger test  danger/cockroach_leases.dg                          variant expectations
-//   danger prove danger/cockroach_leases.dg --only acquisition_disjoint   prove-tier ladder
-//     (then one_valid_holder, leader_when_epoch, transfer_never_strands; seed relational
-//      lemmas ahead of the rung that needs them — declaration order is consumption order)
+//   danger prove danger/cockroach_leases.dg                          full induction (writes .proof)
+//   danger check danger/cockroach_leases.dg --prove                  consolidated gate
+//     (per-claim iteration: danger prove F --only CLAIM [--assume LEMMA ...]; records are
+//      keyed by file text, so any edit invalidates them — re-prove the chain after edits)
 
 // ---- params -----------------------------------------------------------------------------------
 
