@@ -547,6 +547,15 @@ invariant cache_never_ahead:
         }
     };
 
+// at the fence CPut the extracted epoch is the expected word's epoch (the extraction is in
+// the gate's own region; a plain comparison keeps the gate premise — see the fence arm's
+// cw_epoch note)
+lemma cwe_at_cas:
+    forall p in 0..NODES {
+        !node[p as usize].at("cas kv[j as usize] : cw => fe_word")
+            || liv_epoch(node[p as usize].cw) == node[p as usize].cw_epoch
+    };
+
 // once an increment off epoch e of row m has won, the row's epoch is past e (the winning
 // fence CPut moved it to e + 1, FE-1, and epochs never go back, L1). This is what makes C2
 // inductive: a second fence CPut off the same epoch can never match again.
