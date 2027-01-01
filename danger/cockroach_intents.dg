@@ -153,7 +153,10 @@ model { KEYS = 2; TXNS = 2; TS_MAX = 2; EPOCHS = 1; STAGING = false; LEASE = fal
     constraint TS_MAX < 4;
     constraint EPOCHS < 3; }
 model full { KEYS = 2; TXNS = 2; TS_MAX = 3; EPOCHS = 2; STAGING = true; LEASE = true;
-    ENV_ROUNDS = 4; }
+    ENV_ROUNDS = 4;
+    constraint KEYS >= 1;
+    constraint TXNS >= 2;
+    constraint ENV_ROUNDS >= 1; }
 
 variant async_loss;
 variant push_stale;
