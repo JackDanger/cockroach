@@ -697,7 +697,7 @@ lemma lease_bands by word_bands, holder_range, liveness_range:
 // DUR+1. With seq <= SEQ <= 3 (seq_cap) every field is <= 15: the u4/u2 pack never overflows.
 // field_caps and mp_cap need each other (the mint reads min_proposed; the revoke reads the
 // held record's fields), so they name each other and prove together
-lemma field_caps by mp_cap:
+lemma field_caps by clock_cap, clock_skew, liveness_range, holder_range, leader_range, applied_matches, seq_coherent, seq_cap, word_bands, lease_bands, mp_cap:
     lease_start(world.committed) <= 8 + 2 * lease_seq(world.committed)
     && lease_expiration(world.committed) <= 8 + 2 * lease_seq(world.committed)
     && lease_min_exp(world.committed) <= 8 + 2 * lease_seq(world.committed)
@@ -712,7 +712,7 @@ lemma field_caps by mp_cap:
 // minLeaseProposedTS tracks the same band: a revoke raises it to max(now, held pts)+1
 // (replica_range_lease.go:1112-1115), and the held record trails or matches the committed
 // sequence (applied_matches)
-lemma mp_cap by field_caps:
+lemma mp_cap by clock_cap, clock_skew, liveness_range, holder_range, leader_range, applied_matches, seq_coherent, seq_cap, word_bands, lease_bands, field_caps:
     forall r in 0..N { world.min_proposed[r] <= 10 + 2 * lease_seq(world.committed) };
 
 // a packed epoch never leads the holder's liveness record: a build mints the holder's CURRENT
