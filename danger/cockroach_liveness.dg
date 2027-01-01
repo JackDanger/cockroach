@@ -608,6 +608,27 @@ invariant zombie_heartbeat_fails:
             || node[i as usize].wrote_epoch == node[i as usize].e_epoch
     };
 
+// every cached copy trails its row's version stamp: installs copy the current row (REFRESH
+// FOLD) and every row write bumps the vtag (header note), so a slot's vtag never passes the
+// row's. This and vtag_eq below are what make C5's cache arm inductive: a changed slot moved
+// to a DIFFERENT version, and versions are vtag-unique along a row's chain.
+lemma vtag_order:
+    forall n in 0..NODES {
+        forall m in 0..NODES {
+            liv_vtag(cachet.c[cidx(n, m)]) <= liv_vtag(kv[m as usize])
+        }
+    };
+
+// a slot holding the row's current vtag IS the row's current word (vtag uniqueness along the
+// chain, liveness.go:312-321 raw-value CPut)
+lemma vtag_eq:
+    forall n in 0..NODES {
+        forall m in 0..NODES {
+            liv_vtag(cachet.c[cidx(n, m)]) != liv_vtag(kv[m as usize])
+                || cachet.c[cidx(n, m)] == kv[m as usize]
+        }
+    };
+
 // C5 (recon C5, contract claim): cache entries and the store snapshot are only ever replaced
 // wholesale (store_raft.go:786, 1068-1088; cache.go:145-176).
 //   - Cache arm: every chain version of a row has a distinct vtag (header note), so a
