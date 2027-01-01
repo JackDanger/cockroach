@@ -512,6 +512,13 @@ lemma fe_epoch_at_cas:
             || liv_epoch(node[p as usize].fe_word) == liv_epoch(node[p as usize].cw) + 1
     };
 
+// at the beat CPut the packed word's epoch IS new_epoch (HB-2 packs it in the same region)
+lemma hb_new_epoch_at_cas:
+    forall p in 0..NODES {
+        !node[p as usize].at("cas kv[ui] : e_word => hb_word")
+            || liv_epoch(node[p as usize].hb_word) == node[p as usize].new_epoch
+    };
+
 // epochs stay at or below EPOCH_MAX: the beat CPut increments only below the cap (the inc
 // assignment, HB-1) and the fence CPut's gate is a plain comparison (see the fence arm's
 // cw_epoch note), so both premises reach the induction. Anchors the cache copy and every

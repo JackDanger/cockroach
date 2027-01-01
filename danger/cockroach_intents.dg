@@ -734,6 +734,34 @@ lemma live_intent_abort_final:
                     && !it.slot_committed[k as usize] })
     };
 
+// a live record is unfinalized: within a generation the record leaves
+// PENDING/STAGING exactly when final_status is first written (W2/W3, staging
+// completion, recovery), and the W1 creation resets the witness with the record
+lemma pending_final_none:
+    forall t in 0..TXNS {
+        (it.rec_status[t as usize] != ST_PENDING
+            && it.rec_status[t as usize] != ST_STAGING)
+            || final_status[t as usize] == ST_NONE
+    };
+
+// a commit resolution only happens under a delivered or recorded COMMITTED
+// (delivered_committed_final / rec_final_status lift both to the witness), and the
+// witness is never overwritten within a generation (pending_final_none disables
+// every abort-writing step while a commit resolution stands; a revival resets it)
+lemma resolved_commit_final:
+    forall t in 0..TXNS {
+        !resolved_commit[t as usize] || final_status[t as usize] == ST_COMMITTED
+    };
+
+// an abort removal only happens under a delivered ABORTED over a live intent
+// (live_intent_abort_final), a recorded ABORTED (rec_final_status), or the
+// mvcc.go:5547-5560 mismatch arm — which intent_shape shows dead. Same witness
+// persistence as resolved_commit_final
+lemma resolved_abort_final:
+    forall t in 0..TXNS {
+        !resolved_abort[t as usize] || final_status[t as usize] == ST_ABORTED
+    };
+
 // L0 record_provenance: a non-NONE record was coordinator-created (W1); a pusher only
 // rewrites an existing record (cmd_push_txn.go:305-338, :325-334 comment).
 invariant record_provenance:
