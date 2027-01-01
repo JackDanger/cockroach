@@ -539,6 +539,16 @@ invariant stale_epochs_capped:
         }
     };
 
+// at the beat CPut, new_epoch is the expected epoch + 1 exactly when this attempt is the
+// first-tick increment (HB-1, liveness.go:653, 696-700); region-local dataflow, established
+// fresh on every entry.
+lemma ne_epoch_at_cas:
+    forall p in 0..NODES {
+        !node[p as usize].at("cas kv[ui] : e_word => hb_word")
+            || (node[p as usize].did_increment && node[p as usize].new_epoch == node[p as usize].e_epoch + 1)
+            || (!node[p as usize].did_increment && node[p as usize].new_epoch == node[p as usize].e_epoch)
+    };
+
 // a completed CPut's ghosts are consistent: it wrote the expected epoch + 1 exactly when it
 // was the first-tick increment (HB-1/HB-2 assign wrote_epoch, new_epoch and did_increment in
 // one region); between beats the tuple is unchanged, and HB-0's region clears cas_ok.
