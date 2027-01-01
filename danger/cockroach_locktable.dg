@@ -514,26 +514,41 @@ fn release_compatible(g: &mut KL, k: u64) {
 
 // releaseLockingRequestsFromTxn (:2658-2673): drop every queued request of txn t;
 // an ACTIVE one is nudged (removeLockingRequest :3929-3930) and will re-scan.
+// Stable-filter form (write pointer), not remove-in-place: the remove-in-place
+// version nests a 3-turn shift inside a 6-turn scan and the prover's folded
+// relation explodes; the two flat 3-turn passes below are the same queue update.
 fn release_txn_requests(g: &mut KL, k: u64, t: u64) {
+    let len: u64 = g.queue_len[k as usize];
+    let mut w: u64 = 0;
     let mut i: u64 = 0;
-    let mut sh: u64 = 0;
-    while sh < 6 {
-        // a removal shifts the tail down (i stays), a non-match advances i; each of
-        // the <= 3 slots is visited at most once either way, so 6 turns suffice
-        if i >= g.queue_len[k as usize] {
-            break;
-        }
-        let r: u64 = g.queue[qk(k, i)] as u64;
-        if txn_of(r) == t {
-            if g.q_active[qk(k, i)] {
-                done_waiting(g, r);
+    while i < 3 {
+        if i < len {
+            let r: u64 = g.queue[qk(k, i)] as u64;
+            if txn_of(r) == t {
+                if g.q_active[qk(k, i)] {
+                    done_waiting(g, r);
+                }
+            } else {
+                g.queue[qk(k, w)] = g.queue[qk(k, i)];
+                g.q_active[qk(k, w)] = g.q_active[qk(k, i)];
+                g.q_str[qk(k, w)] = g.q_str[qk(k, i)];
+                g.q_prom[qk(k, w)] = g.q_prom[qk(k, i)];
+                w += 1;
             }
-            remove_slot(g, k, i);
-        } else {
-            i += 1;
         }
-        sh += 1;
+        i += 1;
     }
+    let mut j: u64 = 0;
+    while j < 3 {
+        if j >= w && j < len {
+            g.queue[qk(k, j)] = -1;
+            g.q_active[qk(k, j)] = false;
+            g.q_str[qk(k, j)] = 0;
+            g.q_prom[qk(k, j)] = false;
+        }
+        j += 1;
+    }
+    g.queue_len[k as usize] = w;
 }
 
 // releaseLock (:2809-2837) + the finalized-update caller's wake (:3663-3692):
@@ -562,10 +577,7 @@ fn release_lock(g: &mut KL, k: u64, t: u64) {
 proc request[r in 0..REQS] {
     let rid: u64 = r as u64;
     let t: u64 = rid % TXNS;
-    let mut round: u64 = 0;
-    loop {
-        round += 1;
-        if round > ROUNDS { break; }
+    for _round in 0..ROUNDS {
         label req_start;
         let k: u64 = choose(0..KEYS);
         let s: u64 = choose(1..4);   // Shared=1, Exclusive=2, Intent=3
@@ -677,6 +689,8 @@ proc request[r in 0..REQS] {
         }
     }
 }
+// (the for-round form is the hlc idiom: the prover reads the loop counter bounds
+// from the for range itself, so no round-tearing seed fact is needed)
 
 // ---- the claim pack (ladder L1-L8, declaration order = consumption order) ------------------
 
