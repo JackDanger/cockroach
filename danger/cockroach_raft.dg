@@ -634,9 +634,8 @@ lemma votereq_selfvote:
 // recipient is computed (`node[(from_id - 1)]`), and message facts track
 // payload fields where a computed recipient cannot be followed.
 lemma vote_once:
-    (forall Msg::VoteResp { term: t, from_id: f, to_id: c, granted: true, .. } in sent {
-        f >= 1 && f <= NODES as u64 && c >= 1 && c <= NODES as u64
-        && (node[(f - 1) as usize].term > t || node[(f - 1) as usize].vote == c) })
+    (forall a in 0..NODES { forall Msg::VoteResp { term: t, from_id: f, to_id: c, granted: true, .. } in sent {
+        f != (a + 1) as u64 || node[a].term > t || node[a].vote == c } })
     && (forall Msg::VoteResp { term: t, from_id: f, to_id: c, granted: true, .. } in sent {
         forall Msg::VoteResp { term: t2, from_id: f2, to_id: d, granted: true, .. } in sent {
             f2 != f || t2 != t || d == c } });
