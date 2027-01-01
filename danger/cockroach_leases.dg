@@ -679,7 +679,10 @@ lemma lease_bands by word_bands, holder_range, liveness_range:
 // either proscribed off it (the transferer's revoke, cmd_lease_transfer.go:63-72 — the only
 // way to go stale while the record is still live) or its record's window closed at/below the
 // current start (acquisition_disjoint chained over the band lease_bands)
-lemma stale_owned_is_dead by lease_bands, applied_matches, holder_range:
+// (no by clause: the induction needs the whole prior stack as hypotheses — a by here
+// excludes the unnamed lemmas and the engine's counterexamples then sit exactly in the
+// gap, "contradicts lemmas" it was not allowed to use)
+lemma stale_owned_is_dead:
     forall r in 0..N {
         !(lease_holder(world.applied[r]) == r as u64
             && lease_seq(world.applied[r]) < lease_seq(world.committed))
@@ -691,7 +694,7 @@ lemma stale_owned_is_dead by lease_bands, applied_matches, holder_range:
 
 // the pairwise form: any two applied views an older-owned apart obey the same death (the
 // replicator step lifts the committed form through applied_matches)
-lemma stale_owned_pairwise by stale_owned_is_dead, applied_matches, holder_range:
+lemma stale_owned_pairwise:
     forall r in 0..N {
         forall s in 0..N {
             !(lease_holder(world.applied[r]) == r as u64
@@ -721,7 +724,7 @@ invariant one_valid_holder:
 // (replica_proposal.go:505-510) and the elect guard blocks every later leadership change
 // while the owned-valid status holds (reading min_proposed as 0 only makes the guard's
 // validity test weaker, so a genuinely owned-valid holder always trips it)
-lemma leader_collocation by holder_range, leader_range:
+lemma leader_collocation:
     forall r in 0..N {
         !(owned_valid_v(world.applied[r], world.clock[r], r as u64, world.min_proposed[r],
                         world.liveness_epoch[lease_holder(world.applied[r]) as usize])
