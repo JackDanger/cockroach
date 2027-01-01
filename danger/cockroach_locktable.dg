@@ -572,6 +572,21 @@ fn release_lock(g: &mut KL, k: u64, t: u64) {
     }
 }
 
+// ---- tear-safe clamps (F7) ------------------------------------------------------------------
+// The control-flow induction composes ARBITRARY values for plain process locals at
+// every position (statement positions inside lock sections included), and an
+// out-of-domain local feeding an array index or a written value would havoc the
+// folded relation (found the hard way: a == 2 with rid == 0, s == 0 in the first
+// queue_shape counterexample-to-induction). The clamps below are the IDENTITY on
+// every real run (k < KEYS, s in 1..3, t < TXNS, rid < REQS) and keep every index
+// and written value inside its domain in arbitrary compositions, so the exhaust
+// tier is unchanged and the seed facts only have to cut spurious behaviors, not
+// out-of-domain noise.
+fn kk(k: u64) -> u64 { k % KEYS }
+fn ss(s: u64) -> u64 { (s + 2) % 3 + 1 }   // {1,2,3} fixed pointwise; always in 1..3
+fn rr(x: u64) -> u64 { x % REQS }
+fn tt(x: u64) -> u64 { x % TXNS }
+
 // ---- the modeled requests -------------------------------------------------------------------
 
 proc request[r in 0..REQS] {
@@ -586,8 +601,8 @@ proc request[r in 0..REQS] {
         // ---- SequenceReq latch acquisition (concurrency_manager.go): the entry
         // latch is taken BEFORE the lock table scan and blocks until free. ----
         label latch;
-        lock g = lt until latch_free(&g, k, rid, s) {
-            g.latch[lk(k, rid)] = if s == 1 { 1 } else { 2 };
+        lock g = lt until latch_free(&g, kk(k), rr(rid), ss(s)) {
+            g.latch[lk(kk(k), rr(rid))] = if ss(s) == 1 { 1 } else { 2 };
         }
 
         // ---- ScanAndEnqueue / CurState / resumeScan (:1252): scan, wait, re-scan ----
@@ -595,24 +610,24 @@ proc request[r in 0..REQS] {
         loop {
             let mut waits: bool = false;
             lock g = lt {
-                if n_holders(&g, k) == 0 && g.queue_len[k as usize] == 0 {
+                if n_holders(&g, kk(k)) == 0 && g.queue_len[kk(k) as usize] == 0 {
                     // isEmptyLock (:2876): nothing here, proceed without enqueueing
-                } else if g.holders[hk(k, t)] >= s {
+                } else if g.holders[hk(kk(k), tt(t))] >= ss(s) {
                     // alreadyHoldsLockAndIsAllowedToProceed (:2975-3008)
                 } else {
                     // enqueueLockingRequest (:3084-3113)
-                    let pos: i64 = qfind(&g, k, rid);
+                    let pos: i64 = qfind(&g, kk(k), rr(rid));
                     if pos >= 0 {
                         // re-scan of a queued (claimed) request: active again (:3094)
-                        g.q_active[qk(k, pos as u64)] = true;
+                        g.q_active[qk(kk(k), pos as u64)] = true;
                     } else {
-                        insert_q(&mut *g, k, rid, s);
+                        insert_q(&mut *g, kk(k), rr(rid), ss(s));
                     }
-                    if should_wait(&g, k, rid, s) {
+                    if should_wait(&g, kk(k), rr(rid), ss(s)) {
                         // constructWaitingState (:2951-2972) + startWaiting (:828)
-                        let ct: i64 = claimant_txn(&g, k, t);
-                        let hd: bool = claimant_held(&g, k, t);
-                        if ct == t as i64 {
+                        let ct: i64 = claimant_txn(&g, kk(k), tt(t));
+                        let hd: bool = claimant_held(&g, kk(k), tt(t));
+                        if ct == tt(t) as i64 {
                             g.ws_kind[r] = 2;   // waitSelf (:2968-2970)
                         } else {
                             g.ws_kind[r] = 1;   // waitFor
@@ -620,13 +635,13 @@ proc request[r in 0..REQS] {
                         g.ws_txn[r] = ct;
                         g.ws_held[r] = hd;
                         // a waiting request drops its latches (:3362-3367 comment)
-                        g.latch[lk(k, rid)] = 0;
+                        g.latch[lk(kk(k), rr(rid))] = 0;
                         waits = true;
                     } else {
                         // claimBeforeProceeding (:3224-3261) + recompute (:2938-2940)
-                        let p2: i64 = qfind(&g, k, rid);
-                        g.q_active[qk(k, p2 as u64)] = false;
-                        recompute(&mut *g, k);
+                        let p2: i64 = qfind(&g, kk(k), rr(rid));
+                        g.q_active[qk(kk(k), p2 as u64)] = false;
+                        recompute(&mut *g, kk(k));
                     }
                 }
             }
@@ -648,19 +663,19 @@ proc request[r in 0..REQS] {
         if choose(0..2) == 1 {
             label acquire;
             lock g = lt {
-                if g.holders[hk(k, t)] != 0 {
+                if g.holders[hk(kk(k), tt(t))] != 0 {
                     // reacquireLock (:3340-3354): strength = max; the ts-increase
                     // recompute (:3348-3352) is omitted with timestamps.
-                    if g.holders[hk(k, t)] < s {
-                        g.holders[hk(k, t)] = s;
+                    if g.holders[hk(kk(k), tt(t))] < ss(s) {
+                        g.holders[hk(kk(k), tt(t))] = ss(s);
                     }
                 } else {
-                    release_txn_requests(&mut *g, k, t);      // :3381
-                    g.holders[hk(k, t)] = s;                  // lockAcquiredOrDiscovered (:2843)
-                    recompute(&mut *g, k);                    // :3429
+                    release_txn_requests(&mut *g, kk(k), tt(t));      // :3381
+                    g.holders[hk(kk(k), tt(t))] = ss(s);              // lockAcquiredOrDiscovered (:2843)
+                    recompute(&mut *g, kk(k));                        // :3429
                 }
                 // evaluation done: SequenceReq drops the entry latch
-                g.latch[lk(k, rid)] = 0;
+                g.latch[lk(kk(k), rr(rid))] = 0;
             }
             acquired = true;
         } else {
@@ -668,13 +683,13 @@ proc request[r in 0..REQS] {
             // requestDone (:3953-4019): claim discharge without acquire; the
             // removal can free requests blocked behind us (:3990-3996).
             lock g = lt {
-                let pos: i64 = qfind(&g, k, rid);
+                let pos: i64 = qfind(&g, kk(k), rr(rid));
                 if pos >= 0 {
-                    remove_slot(&mut *g, k, pos as u64);
-                    recompute(&mut *g, k);
+                    remove_slot(&mut *g, kk(k), pos as u64);
+                    recompute(&mut *g, kk(k));
                 }
                 // evaluation done without an acquisition: drop the entry latch
-                g.latch[lk(k, rid)] = 0;
+                g.latch[lk(kk(k), rr(rid))] = 0;
             }
         }
         label eval;
@@ -684,7 +699,7 @@ proc request[r in 0..REQS] {
         if acquired {
             label release;
             lock g = lt {
-                release_lock(&mut *g, k, t);
+                release_lock(&mut *g, kk(k), tt(t));
             }
         }
     }
