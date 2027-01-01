@@ -137,9 +137,11 @@ model {
     constraint now <= T_CAP;
     constraint forall m in 0..NODES { liv_epoch(kv[m as usize]) <= EPOCH_MAX };
     // prover unroll bounds (formal-induction.md: a loop's bound is a literal or a
-    // param a constraint keeps below one; closedts idiom)
+    // param a constraint keeps below one; closedts idiom). ROUNDS >= 1: with ROUNDS == 0
+    // every process goes start -> done in one step and the induction's start-step pre-state
+    // is arbitrary shared garbage no claim can rule out (measured)
     constraint NODES < 4; constraint EPOCH_MAX < 3; constraint TICKS < 4;
-    constraint T_CAP < 5; constraint ROUNDS < 4;
+    constraint T_CAP < 5; constraint ROUNDS < 4; constraint ROUNDS >= 1;
 }
 
 model full {
@@ -351,41 +353,32 @@ proc node[i in 0..NODES] {
                 // through the handleCondFailed refresh channel (recon 2.3, liveness.go:869-875),
                 // which the beat arm models — measured, own-column gossip buys no claim guard
                 // but triples the smoke space by enabling a renewal cascade (header note).
-                // The peer is the next node over (for NODES=2, the other one), wrapped to 0
-                // at the top: a fixed peer instead of a choose, which would spend half its
-                // outcomes on the m == i no-op. The lock is taken unconditionally so every
-                // loop path keeps an interleaving point (for NODES == 1 the region is empty),
-                // the kv read is inside the lock region, and the slot/row indices are computed
-                // inside the region from the process index i — a cross-region peer local loses
-                // its provenance for the prover (see HB-3's note; measured: choose-locals like
-                // the fence arm's j come back havoc'd at later regions).
+                // The peer is (i+1) % NODES (for NODES=2, the other one): a fixed peer instead
+                // of a choose, which would spend half its outcomes on the m == i no-op; for
+                // NODES == 1 the peer is the node itself — a self-install the real gossip would
+                // never send, an over-approximation the claims are indifferent to (the slot and
+                // the row still match). The whole arm is ONE lock region with NO branches and
+                // every index inline from i: branch conditions inside a lock are folded by the
+                // prover (measured: both install branches fired in the abstract, scattering
+                // copies into slots that did not match their rows), and a local carried across
+                // the load loses its provenance. For NODES >= 2 the peer is always a different
+                // node, so the cross-node gossip shape (header note) is unchanged.
                 lock c = cachet {
-                    if i as u64 + 1 < NODES {
-                        let s: usize = cidx(i as u64, i as u64 + 1);
-                        if mutate_inplace {
-                            // the variant, as in FE-2
-                            c.c[s] = liv_set_present(liv_set_epoch(c.c[s], liv_epoch(load kv[(i as u64 + 1) as usize])), true);
-                        } else {
-                            c.c[s] = load kv[(i as u64 + 1) as usize];
-                        }
-                    } else if i != 0 {
-                        if mutate_inplace {
-                            c.c[cidx(i as u64, 0)] = liv_set_present(liv_set_epoch(c.c[cidx(i as u64, 0)], liv_epoch(load kv[0])), true);
-                        } else {
-                            c.c[cidx(i as u64, 0)] = load kv[0];
-                        }
+                    if mutate_inplace {
+                        // the variant, as in FE-2
+                        c.c[cidx(i as u64, (i as u64 + 1) % NODES)] = liv_set_present(liv_set_epoch(c.c[cidx(i as u64, (i as u64 + 1) % NODES)], liv_epoch(load kv[((i as u64 + 1) % NODES) as usize])), true);
+                    } else {
+                        c.c[cidx(i as u64, (i as u64 + 1) % NODES)] = load kv[((i as u64 + 1) % NODES) as usize];
                     }
                 }
-                if mutate_inplace && (i as u64 + 1 < NODES || i != 0) {
+                if mutate_inplace {
                     // the variant's remaining two field writes, across separate regions (the
-                    // in-place mutation C5 forbids); the slot is the same peer slot as above
-                    let s2: usize = if i as u64 + 1 < NODES { cidx(i as u64, i as u64 + 1) } else { cidx(i as u64, 0) };
-                    let k2: usize = if i as u64 + 1 < NODES { (i as u64 + 1) as usize } else { 0 };
+                    // in-place mutation C5 forbids); same peer slot as above
                     lock c = cachet {
-                        c.c[s2] = liv_set_expiration(c.c[s2], liv_expiration(load kv[k2]));
+                        c.c[cidx(i as u64, (i as u64 + 1) % NODES)] = liv_set_expiration(c.c[cidx(i as u64, (i as u64 + 1) % NODES)], liv_expiration(load kv[((i as u64 + 1) % NODES) as usize]));
                     }
                     lock c = cachet {
-                        c.c[s2] = liv_set_vtag(c.c[s2], liv_vtag(load kv[k2]));
+                        c.c[cidx(i as u64, (i as u64 + 1) % NODES)] = liv_set_vtag(c.c[cidx(i as u64, (i as u64 + 1) % NODES)], liv_vtag(load kv[((i as u64 + 1) % NODES) as usize]));
                     }
                 }
             }
@@ -393,21 +386,23 @@ proc node[i in 0..NODES] {
                 // GetIsLiveMap + the wholesale atomic Store (store_raft.go:1068-1088, tick loop
                 // 995-999), on store 0. IsLive = now < Expiration, no max-offset adjustment
                 // (livenesspb/liveness.go:35-52). The copy runs under Cache.mu in the C, so the
-                // reads and the store share one region here. The lock is taken unconditionally
-                // so every loop path keeps an interleaving point; for i != 0 the region is empty.
+                // reads and the store share one region here. The body is UNCONDITIONAL — every
+                // node snapshots store 0's cache columns, not just node 0: branch conditions
+                // inside a lock are folded by the prover (measured), which would let node 1
+                // snapshot with its own columns while C5's snapshot arm reads cidx(0, _). The
+                // extra snapshots are an over-approximation: any number of stores of a
+                // consistent store-0 view exercise the same C5 contract.
                 lock c = cachet {
-                    if i == 0 {
-                        let t: u64 = load now;
-                        let mut mask: u64 = 0;
-                        for k in 0..NODES {
-                            let w: u64 = c.c[cidx(0, k)];
-                            if liv_present(w) && t < liv_expiration(w) {
-                                mask |= bit_of(k);
-                            }
+                    let t: u64 = load now;
+                    let mut mask: u64 = 0;
+                    for k in 0..NODES {
+                        let w: u64 = c.c[cidx(0, k)];
+                        if liv_present(w) && t < liv_expiration(w) {
+                            mask |= bit_of(k);
                         }
-                        aux { snap_t = t; }
-                        store islive_map = mask;
                     }
+                    aux { snap_t = t; }
+                    store islive_map = mask;
                 }
             }
         }
