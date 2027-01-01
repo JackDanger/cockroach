@@ -527,19 +527,15 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy) {
 
 lemma log_len_bounded: forall a in 0..NODES { node[a].log_len <= LOG_CAP };
 lemma committed_within_log: forall a in 0..NODES { node[a].committed <= node[a].log_len };
-// A node's term and the term of every message in flight bound each other: a node
-// adopts a term only off a message's term field, and every send copies the
-// sender's own term. The five prove together (mutual `by`).
-lemma term_bounded by sent_term_votereq, sent_term_voteresp, sent_term_app, sent_term_appresp:
-    forall a in 0..NODES { node[a].term <= TERM_CAP };
-lemma sent_term_votereq by term_bounded:
-    forall Msg::VoteReq { term, .. } in sent { term <= TERM_CAP };
-lemma sent_term_voteresp by term_bounded:
-    forall Msg::VoteResp { term, .. } in sent { term <= TERM_CAP };
-lemma sent_term_app by term_bounded:
-    forall Msg::App { term, .. } in sent { term <= TERM_CAP };
-lemma sent_term_appresp by term_bounded:
-    forall Msg::AppResp { term, .. } in sent { term <= TERM_CAP };
+// A node's term and the term field of every message in flight bound each other: a
+// node adopts a term only off a message's term field, and every send copies the
+// sender's own term. One conjunctive lemma, so the induction closes on itself.
+lemma term_bounded:
+    forall a in 0..NODES { node[a].term <= TERM_CAP }
+    && forall Msg::VoteReq { term, .. } in sent { term <= TERM_CAP }
+    && forall Msg::VoteResp { term, .. } in sent { term <= TERM_CAP }
+    && forall Msg::App { term, .. } in sent { term <= TERM_CAP }
+    && forall Msg::AppResp { term, .. } in sent { term <= TERM_CAP };
 // The leader's own match is its whole log (raft.go:1150, 1341-1362).
 lemma leader_self_match:
     forall a in 0..NODES { node[a].role != LEADER || node[a].matched[a] == node[a].log_len };
