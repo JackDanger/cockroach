@@ -655,6 +655,13 @@ lemma cleanup_coupling:
             || (!it.in_flight_cleanup[t as usize] && cleanup_holders[t as usize] == 0)
     };
 
+// aux-word bands: final_status carries only ST_NONE/ST_COMMITTED/ST_ABORTED (literal
+// writes at every finalization), rec_creator is a 0/1 witness flag
+lemma aux_bands:
+    forall t in 0..TXNS {
+        final_status[t as usize] <= ST_ABORTED && rec_creator[t as usize] <= 1
+    };
+
 // L0 record_provenance: a non-NONE record was coordinator-created (W1); a pusher only
 // rewrites an existing record (cmd_push_txn.go:305-338, :325-334 comment).
 invariant record_provenance:

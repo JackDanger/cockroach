@@ -590,6 +590,15 @@ lemma app_send_position:
         !node[a].at("send to node[p] : Msg::App { term, from_id : (n + 1) as u64, prev_index")
         || (node[a].role == LEADER && node[a].p != a && node[a].next[node[a].p] >= 1) };
 
+// Only a started node can have sent a message: before a machine's start step
+// its fields are arbitrary in the induction, and start initializes them —
+// without this fact a sent message could survive its sender's start.
+lemma started_sender:
+    forall Msg::VoteReq { .. } from node[s] in sent { !node[s].at("start") }
+    && forall Msg::VoteResp { .. } from node[s] in sent { !node[s].at("start") }
+    && forall Msg::App { .. } from node[s] in sent { !node[s].at("start") }
+    && forall Msg::AppResp { .. } from node[s] in sent { !node[s].at("start") };
+
 // A message's term never exceeds its sender's current term: every send copies
 // the sender's term at send time, and a node's term never decreases
 // (raft.go:1080-1088 setTerm only increases; campaign increments).
