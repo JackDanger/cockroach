@@ -380,8 +380,9 @@ proc replica[r in 0..N] daemon {
                 // current clock, cmd_lease_transfer.go:74-79; seq+1 asserted :81-85), then the
                 // same atomic apply gate as the acquisition (forced_error.go:127-200 governs
                 // TransferLeaseRequest too, recon §4.1 T2). A lost CAS after the revoke leaves
-                // the revoke permanent; the PROSCRIBED trigger below re-enters acquisition
-                // (replica_range_lease.go:1500-1526).
+                // the revoke permanent; recovery re-enters the acquisition path once the
+                // lease lapses (replica_range_lease.go:1500-1526 — the PROSCRIBED arm's
+                // omission is justified at the acquisition trigger below).
                 let t: u64 = choose(0..N) as u64;
                 if t != r as u64 && !w.draining[t as usize] && lease_seq(lw) + 1 < SEQ {
                     if !no_revoke_before_transfer {
