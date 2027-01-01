@@ -540,6 +540,13 @@ lemma cwe_at_cas:
             || liv_epoch(node[p as usize].cw) == node[p as usize].cw_epoch
     };
 
+// the fence gate (a plain comparison, so its premise covers the bump inside the gated block)
+// keeps increments strictly below EPOCH_MAX; slots at or above the cap stay zero.
+lemma won_gate_zero:
+    forall m in 0..NODES {
+        forall e in 0..(EPOCH_MAX + 1) { e < EPOCH_MAX || increment_won[widx(m, e)] == 0 }
+    };
+
 // once an increment off epoch e of row m has won, the row's epoch is past e (the winning
 // fence CPut moved it to e + 1, FE-1, and epochs never go back, L1). This is what makes C2
 // inductive: a second fence CPut off the same epoch can never match again.
