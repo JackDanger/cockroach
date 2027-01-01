@@ -625,18 +625,18 @@ lemma votereq_selfvote:
     forall Msg::VoteReq { term, .. } from node[s] in sent {
         node[s].term > term || node[s].vote == (s + 1) as u64 };
 
-// A granted VoteResp ties the sender's durable vote to that candidate at that
-// term (raft.go:1706-1717 grant records Vote; raft.go:1090-1095 once per term).
-lemma voteresp_vote:
-    forall Msg::VoteResp { term, granted: true, .. } from node[s] to node[c] in sent {
-        node[s].term > term || node[s].vote == (c + 1) as u64 };
-
-// One vote per voter per term (raft.go:1090-1095): two granted responses at one
-// term from one voter go to one candidate.
-lemma vote_once_pair:
-    forall Msg::VoteResp { term, granted: true, .. } from node[s] to node[c] in sent {
-        forall Msg::VoteResp { term: t2, granted: true, .. } from node[s2] to node[d] in sent {
-            s2 != s || t2 != term || d == c } };
+// One vote per voter per term (raft.go:1090-1095 setVote is durable and resets
+// only via setTerm on term increase, raft.go:1080-1088). One conjunctive lemma:
+// the first conjunct ties a granted response to the voter's durable vote; the
+// second needs the first at the send step that creates a second response, the
+// way term_bounded closes over node terms and message terms.
+lemma vote_once:
+    (forall Msg::VoteResp { term: t, granted: true, .. } from node[s] to node[c] in sent {
+        node[s].term > t || node[s].vote == (c + 1) as u64 })
+    && (forall Msg::VoteResp { term: t, granted: true, .. } from node[s] to node[c] in sent {
+        forall d in 0..NODES {
+            !sent(Msg::VoteResp { term: t, granted: true, .. } from node[s] to node[d])
+            || d == c } });
 
 // The tally bitmap is real: a set bit is the candidate's own campaign (self) or
 // a granted response received at the candidate's current term (raft.go:1530-1539
