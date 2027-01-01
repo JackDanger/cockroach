@@ -107,6 +107,9 @@
 //     params); the design text wrote u64. The default (anonymous) model block
 //     carries the mandated smoke shape so the verify command runs it; the
 //     design's larger default is the named model `full`.
+// A13 The reader's pure index derivations (follower/leaseholder node, container
+//     index) are inlined at each use, not held in locals (findings F7 idiom 3;
+//     see the reader proc comment).
 //
 // Claims (recon §5; declaration order = prove consumption order):
 //   container_shape        L1 lemma: non-empty next sits strictly ahead of cur
@@ -710,8 +713,14 @@ proc receiver[n in 0..NODES] daemon mailbox<Wire> {
 // ---- T8: the reader, one per range, on a follower node -----------------------------------------
 
 proc reader[r in 0..RANGES] {
-    let f: usize = (r + 1) % NODES;   // a follower replica (recon §1: follower reads)
-    let l: usize = r % NODES;         // its leaseholder — the stream get() consults
+    // A13 (2027-01-01 prove wave): the follower node (r + 1) % NODES, the
+    // leaseholder node r % NODES and the container index cidx(r, follower)
+    // (recon §1: follower reads) are pure derivations of the process index, so
+    // they are computed INLINE at each use (findings F7 idiom 3: a pure
+    // derivation must sit in the same merged step as its consumer). Held in
+    // proc-top locals they tear from their source in the induction envelope
+    // (observed: reader[0] composing f == 4, poisoning i and __at_c), which
+    // made every position-gated index fact unprovable.
     for _round in 0..(ROUNDS + 1) {
         label get_serve;
         // callers may pass an appliedLAI lower than a previous caller's
@@ -720,12 +729,11 @@ proc reader[r in 0..RANGES] {
         let apl: u64 = choose(0..(al + 1));
         // the sufficient hint is fixed to empty (abstraction A10b), so get()
         // never short-circuits before the promotion/consult arms (:324-327)
-        let i: usize = cidx(r, f);
         let mut serve: u64 = 0;
         let mut consult: bool = true;
         // get(): the RLock snapshot, with the next->cur promotion folded into
         // the same acquisition (abstraction A12; replica_closedts.go:319-341)
-        lock c = cont[i] {
+        lock c = cont[cidx(r, (r + 1) % NODES)] {
             serve = c.cur_ts;
             if c.next_lai != 0 {
                 if c.next_lai > apl {
@@ -751,13 +759,13 @@ proc reader[r in 0..RANGES] {
             // forward-merge is folded under the stream lock (abstraction A12):
             // Go latches recTS/recLAI under the RLock and forwards the latched
             // values after release.
-            lock rs4 = rstream[rsi(f, l)] {
+            lock rs4 = rstream[rsi((r + 1) % NODES, r % NODES)] {
                 if rs4.tracked_present[r] {
                     let rec_ts: u64 = rs4.last_closed[rs4.tracked_pol[r] as usize];
                     let rec_lai: u64 = rs4.tracked_lai[r];
                     if rec_ts > serve {
                         // forward-merge, knownApplied = recLAI <= appliedLAI (:363-367)
-                        serve = ctforward(i, rec_ts, rec_lai, rec_lai <= apl);
+                        serve = ctforward(cidx(r, (r + 1) % NODES), rec_ts, rec_lai, rec_lai <= apl);
                     }
                 }
             }
