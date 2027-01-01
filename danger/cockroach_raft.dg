@@ -540,6 +540,118 @@ lemma term_bounded:
 lemma leader_self_match:
     forall a in 0..NODES { node[a].role != LEADER || node[a].matched[a] == node[a].log_len };
 
+// The aux mirror tracks committed exactly: every commit write updates both in the
+// same step. The transition claim needs this link in its inductive pre-state.
+lemma mirror_eq: forall a in 0..NODES { committed_mirror[a] == node[a].committed };
+
+// ---- election cluster --------------------------------------------------------------------
+
+// from_id is the sender's peer id (abstraction A7); no node sends VoteReq or App
+// to itself (raft.go:1486-1527 broadcasts to peers, raft.go:698-780 to peers).
+lemma from_id_correct:
+    forall Msg::VoteReq { from_id, .. } from node[s] in sent { from_id == (s + 1) as u64 }
+    && forall Msg::VoteResp { from_id, .. } from node[s] in sent { from_id == (s + 1) as u64 }
+    && forall Msg::App { from_id, .. } from node[s] in sent { from_id == (s + 1) as u64 }
+    && forall Msg::AppResp { from_id, .. } from node[s] in sent { from_id == (s + 1) as u64 }
+    && forall Msg::VoteReq { .. } from node[s] to node[d] in sent { s != d }
+    && forall Msg::App { .. } from node[s] to node[d] in sent { s != d };
+
+// A campaign broadcasts VoteReq at the new term with the vote recorded for self
+// (raft.go:1289-1300); while the node stays at that term its vote cannot move
+// (raft.go:1080-1095: setVote is durable, reset only by setTerm on term increase).
+lemma votereq_selfvote:
+    forall Msg::VoteReq { term, .. } from node[s] in sent {
+        node[s].term > term || node[s].vote == (s + 1) as u64 };
+
+// A granted VoteResp ties the sender's durable vote to that candidate at that
+// term (raft.go:1706-1717 grant records Vote; raft.go:1090-1095 once per term).
+lemma voteresp_vote:
+    forall Msg::VoteResp { term, granted: true, .. } from node[s] to node[c] in sent {
+        node[s].term > term || node[s].vote == (c + 1) as u64 };
+
+// One vote per voter per term (raft.go:1090-1095): two granted responses at one
+// term from one voter go to one candidate.
+lemma vote_once_pair:
+    forall Msg::VoteResp { term, granted: true, .. } from node[s] to node[c] in sent {
+        forall Msg::VoteResp { term: t2, granted: true, .. } from node[s2] to node[d] in sent {
+            s2 != s || t2 != term || d == c } };
+
+// The tally bitmap is real: a set bit is the candidate's own campaign (self) or
+// a granted response received at the candidate's current term (raft.go:1530-1539
+// poll/RecordVote). Bits are zeroed whenever the term moves (abstraction A14),
+// so the responses it names are always at the node's current term.
+lemma vote_got_correct:
+    forall a in 0..NODES { forall b in 0..NODES {
+        node[a].vote_got[b + 1] == 0
+        || (b == a && exists Msg::VoteReq { term: t, .. } from node[a] in sent { t == node[a].term })
+        || exists Msg::VoteResp { term: t, from_id: f, granted: true } to node[a] in received {
+            t == node[a].term && f == (b + 1) as u64 } } };
+
+// A leader holds a quorum of tally bits (raft.go:2204-2211 VoteWon at
+// TallyVotes >= majority, quorum/majority.go:165-192); nothing clears the
+// bitmap while it leads.
+lemma leader_bitmap:
+    forall a in 0..NODES {
+        node[a].role != LEADER
+        || (0..NODES).filter(|b| node[a].vote_got[*b + 1] == 1).count() >= NODES / 2 + 1 };
+
+// At most one election per term can collect a quorum (quorum/majority.go:165-192
+// intersecting majorities + raft.go:1090-1095 one vote per term). "Led at t" is
+// witnessed entirely by sent messages: the candidate's own VoteReq broadcast
+// (self vote) plus granted VoteResps from distinct voters.
+lemma led_quorum:
+    forall s1 in 0..NODES { forall s2 in 0..NODES { forall t in 1..(TERM_CAP as usize + 1) {
+        !((0..NODES).filter(|c|
+            (*c == s1 && exists Msg::VoteReq { term: tt, .. } from node[s1] in sent { tt == t as u64 })
+            || exists Msg::VoteResp { term: tt, from_id: f, granted: true } to node[s1] in sent {
+                tt == t as u64 && f == (*c + 1) as u64 })
+            .count() >= NODES / 2 + 1
+          && (0..NODES).filter(|c|
+            (*c == s2 && exists Msg::VoteReq { term: tt, .. } from node[s2] in sent { tt == t as u64 })
+            || exists Msg::VoteResp { term: tt, from_id: f, granted: true } to node[s2] in sent {
+                tt == t as u64 && f == (*c + 1) as u64 })
+            .count() >= NODES / 2 + 1)
+        || s1 == s2 } } };
+
+// ---- log cluster -------------------------------------------------------------------------
+
+// Every log entry was either copied from a received MsgApp (raft.go:2346-2388)
+// or minted by this node while leading the entry's term (raft.go:1124-1161,
+// 1368-1375) — and minting means a quorum elected it (witnesses stay in sent).
+lemma entry_origin:
+    forall a in 0..NODES { forall i in 1..(LOG_CAP as usize + 1) {
+        !(i as u64 <= node[a].log_len && node[a].log_term[i] > 0)
+        || exists Msg::App { prev_index: pi, entry_term: et, .. } to node[a] in received {
+            pi == (i - 1) as u64 && et == node[a].log_term[i] }
+        || (0..NODES).filter(|c|
+            (*c == a && exists Msg::VoteReq { term: tt, .. } from node[a] in sent { tt == node[a].log_term[i] })
+            || exists Msg::VoteResp { term: tt, from_id: f, granted: true } to node[a] in sent {
+                tt == node[a].log_term[i] && f == (*c + 1) as u64 })
+            .count() >= NODES / 2 + 1 } };
+
+// LogMatching, strengthened to close its own induction (one conjunctive lemma,
+// the way term_bounded closes over node terms and message terms):
+//  (A) the claim itself, over node logs;
+//  (C) two in-flight MsgApps carrying the same entry (index, term) carry the
+//      same prev_term — entry contents are frozen at the mint (only a holder
+//      of an entry can send it, raft.go:698-780 reads the leader's own log);
+//  (D) an in-flight MsgApp's prev_term matches the prev entry of every node
+//      that holds the carried entry — the follower's match guard
+//      (log.go:151-154) transfers this from sender to receiver at the write.
+lemma log_matching_aux:
+    (forall a in 0..NODES { forall b in 0..NODES { forall i in 1..(LOG_CAP as usize + 1) {
+        !(i as u64 <= node[a].log_len
+            && i as u64 <= node[b].log_len
+            && node[a].log_term[i] == node[b].log_term[i])
+        || forall k in 1..(i + 1) { node[a].log_term[k] == node[b].log_term[k] } } } })
+    && (forall Msg::App { prev_index: i1, prev_term: pt1, entry_term: e1, .. } in sent {
+        forall Msg::App { prev_index: i2, prev_term: pt2, entry_term: e2, .. } in sent {
+            !(e1 > 0 && e1 == e2 && i1 == i2) || pt1 == pt2 } })
+    && (forall Msg::App { prev_index: pi, prev_term: pt, entry_term: et, .. } in sent {
+        et == 0 || forall a in 0..NODES {
+            !(pi + 1 <= node[a].log_len && node[a].log_term[(pi + 1) as usize] == et)
+            || node[a].log_term[pi as usize] == pt } });
+
 // ---- claims ------------------------------------------------------------------------------
 
 // commit never retreats (commitTo panics otherwise, log.go:402-406; the maybeCommit
