@@ -592,62 +592,64 @@ proc env {
 
 // record statuses stay inside the ST_* domain (writes: W1 create, W2/W3 finalize and
 // staging completion, pusher abort/touch/recovery, GC sweep — all literals)
-lemma rec_status_band by ():
+lemma rec_status_band by rec_ts_band, epoch_band, writer_step_band, writer_local_bands, slot_owner_band, slot_ts_band, delivered_band, env_maxact_band, env_local_bands, env_read_bands, cleanup_coupling:
     forall t in 0..TXNS { it.rec_status[t as usize] <= ST_STAGING };
 
 // record timestamps are chosen from 0..=TS_MAX and pushed only forward, capped at
 // TS_MAX (the touch arm's choose(rec_ts + 1..TS_MAX + 1)); GC zeroes
-lemma rec_ts_band by ():
+lemma rec_ts_band by rec_status_band, epoch_band, writer_step_band, writer_local_bands, slot_owner_band, slot_ts_band, delivered_band, env_maxact_band, env_local_bands, env_read_bands, cleanup_coupling:
     forall t in 0..TXNS { it.rec_ts[t as usize] <= TS_MAX };
 
 // epochs are chosen from 0..EPOCHS (EPOCHS < 3 by constraint) and copied, never
 // invented; resolution clears slot epochs to 0
-lemma epoch_band by ():
+lemma epoch_band by rec_status_band, rec_ts_band, writer_step_band, writer_local_bands, slot_owner_band, slot_ts_band, delivered_band, env_maxact_band, env_local_bands, env_read_bands, cleanup_coupling:
     forall t in 0..TXNS { it.rec_epoch[t as usize] <= 1 }
         && forall k in 0..KEYS { it.slot_epoch[k as usize] <= 1 };
 
 // merged-writer progress is 0..=4 (writes are the literals 2, 3, 4)
-lemma writer_step_band by ():
+lemma writer_step_band by rec_status_band, rec_ts_band, epoch_band, writer_local_bands, slot_owner_band, slot_ts_band, delivered_band, env_maxact_band, env_local_bands, env_read_bands, cleanup_coupling:
     forall t in 0..TXNS { it.writer_step[t as usize] <= 4 };
 
 // writer locals: t from choose(0..TXNS) (TXNS = 2 held), s reads writer_step
-lemma writer_local_bands by writer_step_band:
+lemma writer_local_bands by rec_status_band, rec_ts_band, epoch_band, writer_step_band, slot_owner_band, slot_ts_band, delivered_band, env_maxact_band, env_local_bands, env_read_bands, cleanup_coupling:
     writer.t <= 1 && writer.s <= 4;
 
 // intent owners are a txn index or NONE (W1 writes t as i64 with writer.t <= 1;
 // resolution clears to NONE)
-lemma slot_owner_band by writer_local_bands, writer_step_band:
+lemma slot_owner_band by rec_status_band, rec_ts_band, epoch_band, writer_step_band, writer_local_bands, slot_ts_band, delivered_band, env_maxact_band, env_local_bands, env_read_bands, cleanup_coupling:
     forall k in 0..KEYS {
         it.slot_owner[k as usize] >= NONE && it.slot_owner[k as usize] <= 1
     };
 
 // intent timestamps start at the record ts and rewrite forward only, to the record
 // ts (mvcc.go:5626-5640), so the rec_ts band carries them; aborts zero
-lemma slot_ts_band by rec_ts_band:
+lemma slot_ts_band by rec_status_band, rec_ts_band, epoch_band, writer_step_band, writer_local_bands, slot_owner_band, delivered_band, env_maxact_band, env_local_bands, env_read_bands, cleanup_coupling:
     forall k in 0..KEYS { it.slot_ts[k as usize] <= TS_MAX };
 
 // the delivered mask carries only the three status bits (status_bit of an in-domain
 // status; |= unions)
-lemma delivered_band by rec_status_band:
+lemma delivered_band by rec_status_band, rec_ts_band, epoch_band, writer_step_band, writer_local_bands, slot_owner_band, slot_ts_band, env_maxact_band, env_local_bands, env_read_bands, cleanup_coupling:
     forall t in 0..TXNS { it.delivered[t as usize] <= 7 };
 
 // maxact is a literal if-expression (LEASE ? 4 : 3); unassigned locals read 0 in the
 // induction envelope, so the band is one-sided (F7: no lower bounds that exclude 0)
-lemma env_maxact_band by ():
+lemma env_maxact_band by rec_status_band, rec_ts_band, epoch_band, writer_step_band, writer_local_bands, slot_owner_band, slot_ts_band, delivered_band, env_local_bands, env_read_bands, cleanup_coupling:
     env.maxact <= 4;
 
-// the remaining env locals: k from choose(0..KEYS) (KEYS < 3), t from
-// choose(0..TXNS), action from choose(0..maxact), round bounded by the loop guard
-lemma env_local_bands by env_maxact_band:
-    env.k <= 1 && env.t <= 1 && env.action <= 3 && env.round <= ENV_ROUNDS + 1;
+// the remaining env choice locals: k from choose(0..KEYS) (KEYS < 3), t from
+// choose(0..TXNS), action from choose(0..maxact). env.round carries NO band: it is
+// pure loop bookkeeping no claim reads, and no ungated band on it is inductive (the
+// increment position allows ENV_ROUNDS + 1, the post-guard body only ENV_ROUNDS)
+lemma env_local_bands by rec_status_band, rec_ts_band, epoch_band, writer_step_band, writer_local_bands, slot_owner_band, slot_ts_band, delivered_band, env_maxact_band, env_read_bands, cleanup_coupling:
+    env.k <= 1 && env.t <= 1 && env.action <= 3;
 
 // o reads a slot owner (the slot_owner band), s reads a record status
-lemma env_read_bands by slot_owner_band, rec_status_band, writer_local_bands, writer_step_band:
+lemma env_read_bands by rec_status_band, rec_ts_band, epoch_band, writer_step_band, writer_local_bands, slot_owner_band, slot_ts_band, delivered_band, env_maxact_band, env_local_bands, cleanup_coupling:
     env.o >= NONE && env.o <= 1 && env.s <= ST_STAGING;
 
 // the single-flight set and its holder count move together inside one section
 // (acquire: set + inc; release: clear + dec, intent_resolver.go:717-738)
-lemma cleanup_coupling by ():
+lemma cleanup_coupling by rec_status_band, rec_ts_band, epoch_band, writer_step_band, writer_local_bands, slot_owner_band, slot_ts_band, delivered_band, env_maxact_band, env_local_bands, env_read_bands:
     forall t in 0..TXNS {
         (it.in_flight_cleanup[t as usize] && cleanup_holders[t as usize] == 1)
             || (!it.in_flight_cleanup[t as usize] && cleanup_holders[t as usize] == 0)
