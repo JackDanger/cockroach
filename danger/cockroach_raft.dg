@@ -583,6 +583,13 @@ lemma voteresp_send_position:
         !node[a].at("send to node[(from_id - 1) as usize] : Msg::VoteResp { term, from_id : (n +")
         || node[a].vote == node[a].from_id };
 
+// maybeSendAppend fires only for a leader, to a peer, at Next >= 1
+// (raft.go:698-780). `node[a].p` is the arm's chosen peer.
+lemma app_send_position:
+    forall a in 0..NODES {
+        !node[a].at("send to node[p] : Msg::App { term, from_id : (n + 1) as u64, prev_index")
+        || (node[a].role == LEADER && node[a].p != a && node[a].next[node[a].p] >= 1) };
+
 // from_id is the sender's peer id (abstraction A7); no node sends VoteReq or App
 // to itself (raft.go:1486-1527 broadcasts to peers, raft.go:698-780 to peers).
 lemma from_id_correct:
