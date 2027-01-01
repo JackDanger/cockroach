@@ -662,6 +662,78 @@ lemma aux_bands:
         final_status[t as usize] <= ST_ABORTED && rec_creator[t as usize] <= 1
     };
 
+// ---- relational rungs: the status links the claims speak of. Each is stated over
+// total expressions (no decoded array indexing — F8(2)) so claim evaluation cannot
+// panic in the induction envelope.
+
+// a live intent carries its owner's CURRENT record epoch and a ts at/below the
+// record ts (W1 stamps both from the record; the touch arm only raises rec_ts; the
+// PENDING resolve rewrites slot_ts up TO rec_ts, mvcc.go:5626-5640). This is the
+// fact that makes the mvcc.go:5547-5560 mismatch arm dead in the model — the
+// induction envelope composes it otherwise.
+lemma intent_shape:
+    forall k in 0..KEYS {
+        forall t in 0..TXNS {
+            it.slot_owner[k as usize] != t as i64 || it.slot_committed[k as usize]
+                || (it.slot_epoch[k as usize] == it.rec_epoch[t as usize]
+                    && it.slot_ts[k as usize] <= it.rec_ts[t as usize])
+        }
+    };
+
+// a final record and the final-status witness are written together at every
+// finalization (W2/W3, staging completion, recovery); GC clears the record but
+// leaves the witness; a revival resets both
+lemma rec_final_status:
+    forall t in 0..TXNS {
+        (it.rec_status[t as usize] != ST_COMMITTED
+            || final_status[t as usize] == ST_COMMITTED)
+            && (it.rec_status[t as usize] != ST_ABORTED
+                || final_status[t as usize] == ST_ABORTED)
+    };
+
+// a delivered COMMITTED bit was observed from a COMMITTED record (observe arm,
+// recovery) — rec_final_status lifts it to the witness, which is sticky for the
+// generation
+lemma delivered_committed_final:
+    forall t in 0..TXNS {
+        (it.delivered[t as usize] & BIT_COMMITTED) == 0
+            || final_status[t as usize] == ST_COMMITTED
+    };
+
+// the record is NONE only when no live intent of the txn remains (the GC sweep's
+// own guard, intent_resolver.go:900-958; W1 creates the record WITH its first intent)
+lemma rec_none_intent_free:
+    forall t in 0..TXNS {
+        it.rec_status[t as usize] != ST_NONE
+            || !(exists k in 0..KEYS {
+                it.slot_owner[k as usize] == t as i64
+                    && !it.slot_committed[k as usize] })
+    };
+
+// a live (PENDING/STAGING) record has no final delivered bits yet: within a
+// generation the delivered mask starts at 0 (W1 reset), PUSH_TOUCH adds only
+// BIT_PENDING, and every ABORTED/COMMITTED delivery finalizes the record
+lemma pending_bits:
+    forall t in 0..TXNS {
+        (it.rec_status[t as usize] != ST_PENDING
+            && it.rec_status[t as usize] != ST_STAGING)
+            || (it.delivered[t as usize] & (BIT_COMMITTED | BIT_ABORTED)) == 0
+    };
+
+// a delivered ABORTED bit over a LIVE intent means the txn is abort-final: the
+// synthesized-abort path (cmd_push_txn.go:166-192) needs rec NONE, which
+// rec_none_intent_free shows has no live intents; every other ABORTED delivery
+// writes final_status = ABORTED; a W2 commit starts from PENDING, where
+// pending_bits shows no ABORTED bit can be present
+lemma live_intent_abort_final:
+    forall t in 0..TXNS {
+        (it.delivered[t as usize] & BIT_ABORTED) == 0
+            || final_status[t as usize] == ST_ABORTED
+            || !(exists k in 0..KEYS {
+                it.slot_owner[k as usize] == t as i64
+                    && !it.slot_committed[k as usize] })
+    };
+
 // L0 record_provenance: a non-NONE record was coordinator-created (W1); a pusher only
 // rewrites an existing record (cmd_push_txn.go:305-338, :325-334 comment).
 invariant record_provenance:
