@@ -145,15 +145,20 @@ param TXNS: u64 = 2;
 param REQS: u64 = 2;            // model full: 3 (recon C3/C4: waiters 2-3)
 param ROUNDS: u64 = 1;          // one lock cycle per request in the checker
 
-// The constraints bound every param for the prove tier: the prover only unrolls
+// The constraints pin every param for the prove tier: the prover only unrolls
 // loops whose bounds are literals or constraint-kept params (docs/formal-induction.md),
 // so every helper scan below runs over a literal stride (3 = REQS max) or a
 // constraint-bounded param range, with queue_len checks INSIDE the body. Reachable
 // states always have queue_len <= REQS (L1), so the exhaust tier is unchanged.
+// KEYS/TXNS/ROUNDS are pinned == the model values (the flat arrays are literal-sized
+// for them, and degenerate values like KEYS == 0 make the k-quantifiers vacuous while
+// the raw arrays still read); REQS stays free over 2..3 so one proof covers both tiers.
 model { KEYS = 2; TXNS = 2; REQS = 2; ROUNDS = 1;
-    constraint KEYS < 3; constraint TXNS < 3; constraint REQS < 4; constraint ROUNDS < 2; }
+    constraint KEYS >= 2; constraint KEYS < 3; constraint TXNS >= 2; constraint TXNS < 3;
+    constraint REQS >= 2; constraint REQS < 4; constraint ROUNDS >= 1; constraint ROUNDS < 2; }
 model full { KEYS = 2; TXNS = 2; REQS = 3; ROUNDS = 1;
-    constraint KEYS < 3; constraint TXNS < 3; constraint REQS < 4; constraint ROUNDS < 2; }
+    constraint KEYS >= 2; constraint KEYS < 3; constraint TXNS >= 2; constraint TXNS < 3;
+    constraint REQS >= 2; constraint REQS < 4; constraint ROUNDS >= 1; constraint ROUNDS < 2; }
 
 variant missed_wake;
 variant no_self_skip;

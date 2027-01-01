@@ -592,62 +592,62 @@ proc env {
 
 // record statuses stay inside the ST_* domain (writes: W1 create, W2/W3 finalize and
 // staging completion, pusher abort/touch/recovery, GC sweep — all literals)
-lemma rec_status_band:
+lemma rec_status_band by ():
     forall t in 0..TXNS { it.rec_status[t as usize] <= ST_STAGING };
 
 // record timestamps are chosen from 0..=TS_MAX and pushed only forward, capped at
 // TS_MAX (the touch arm's choose(rec_ts + 1..TS_MAX + 1)); GC zeroes
-lemma rec_ts_band:
+lemma rec_ts_band by ():
     forall t in 0..TXNS { it.rec_ts[t as usize] <= TS_MAX };
 
 // epochs are chosen from 0..EPOCHS (EPOCHS < 3 by constraint) and copied, never
 // invented; resolution clears slot epochs to 0
-lemma epoch_band:
+lemma epoch_band by ():
     forall t in 0..TXNS { it.rec_epoch[t as usize] <= 1 }
         && forall k in 0..KEYS { it.slot_epoch[k as usize] <= 1 };
 
 // merged-writer progress is 0..=4 (writes are the literals 2, 3, 4)
-lemma writer_step_band:
+lemma writer_step_band by ():
     forall t in 0..TXNS { it.writer_step[t as usize] <= 4 };
 
 // writer locals: t from choose(0..TXNS) (TXNS = 2 held), s reads writer_step
-lemma writer_local_bands:
+lemma writer_local_bands by writer_step_band:
     writer.t <= 1 && writer.s <= 4;
 
 // intent owners are a txn index or NONE (W1 writes t as i64 with writer.t <= 1;
 // resolution clears to NONE)
-lemma slot_owner_band:
+lemma slot_owner_band by writer_local_bands, writer_step_band:
     forall k in 0..KEYS {
         it.slot_owner[k as usize] >= NONE && it.slot_owner[k as usize] <= 1
     };
 
 // intent timestamps start at the record ts and rewrite forward only, to the record
 // ts (mvcc.go:5626-5640), so the rec_ts band carries them; aborts zero
-lemma slot_ts_band:
+lemma slot_ts_band by rec_ts_band:
     forall k in 0..KEYS { it.slot_ts[k as usize] <= TS_MAX };
 
 // the delivered mask carries only the three status bits (status_bit of an in-domain
 // status; |= unions)
-lemma delivered_band:
+lemma delivered_band by rec_status_band:
     forall t in 0..TXNS { it.delivered[t as usize] <= 7 };
 
 // maxact is a literal if-expression (LEASE ? 4 : 3); unassigned locals read 0 in the
 // induction envelope, so the band is one-sided (F7: no lower bounds that exclude 0)
-lemma env_maxact_band:
+lemma env_maxact_band by ():
     env.maxact <= 4;
 
 // the remaining env locals: k from choose(0..KEYS) (KEYS < 3), t from
 // choose(0..TXNS), action from choose(0..maxact), round bounded by the loop guard
-lemma env_local_bands:
+lemma env_local_bands by env_maxact_band:
     env.k <= 1 && env.t <= 1 && env.action <= 3 && env.round <= ENV_ROUNDS + 1;
 
 // o reads a slot owner (the slot_owner band), s reads a record status
-lemma env_read_bands:
+lemma env_read_bands by slot_owner_band, rec_status_band, writer_local_bands, writer_step_band:
     env.o >= NONE && env.o <= 1 && env.s <= ST_STAGING;
 
 // the single-flight set and its holder count move together inside one section
 // (acquire: set + inc; release: clear + dec, intent_resolver.go:717-738)
-lemma cleanup_coupling:
+lemma cleanup_coupling by ():
     forall t in 0..TXNS {
         (it.in_flight_cleanup[t as usize] && cleanup_holders[t as usize] == 1)
             || (!it.in_flight_cleanup[t as usize] && cleanup_holders[t as usize] == 0)
@@ -655,7 +655,7 @@ lemma cleanup_coupling:
 
 // L0 record_provenance: a non-NONE record was coordinator-created (W1); a pusher only
 // rewrites an existing record (cmd_push_txn.go:305-338, :325-334 comment).
-invariant record_provenance:
+invariant record_provenance by rec_status_band:
     forall t in 0..TXNS {
         it.rec_status[t as usize] == ST_NONE || rec_creator[t as usize] == 1
     };
@@ -688,7 +688,7 @@ fn slot_step_ok(oo: i64, ots: u64, ocom: bool, no: i64, nts: u64, ncom: bool) ->
     false
 }
 
-transition status_consistent_resolution:
+transition status_consistent_resolution by rec_ts_band, slot_ts_band, slot_owner_band, writer_local_bands, writer_step_band:
     forall k in 0..KEYS {
         slot_step_ok(
             old.it.slot_owner[k as usize], old.it.slot_ts[k as usize], old.it.slot_committed[k as usize],
@@ -697,7 +697,7 @@ transition status_consistent_resolution:
 
 // INT-C2 no_invented_status: a resolution happened only for a status a PushTxn response
 // delivered or the txn's own final record carries (intent_resolver.go:367-384,508-518).
-invariant no_invented_status:
+invariant no_invented_status by delivered_band, rec_status_band:
     forall t in 0..TXNS {
         (!resolved_commit[t as usize]
             || (it.delivered[t as usize] & BIT_COMMITTED) != 0
@@ -719,7 +719,7 @@ invariant no_lost_abort:
 // INT-C3, transition half: while the tombstone is live, no transition creates the record
 // (CanCreateTxnRecord consults it, replica_tscache.go:598-659). The cross-lease form
 // (LEASE=true) is the full-tier experiment — the NEW_LEASE window (replica_tscache.go:641-648).
-transition no_record_create_under_tombstone:
+transition no_record_create_under_tombstone by rec_status_band:
     forall t in 0..TXNS {
         !(old.it.tombstone[t as usize] && old.it.rec_status[t as usize] == ST_NONE)
             || it.rec_status[t as usize] == ST_NONE
@@ -728,7 +728,7 @@ transition no_record_create_under_tombstone:
 // INT-C4 no_cross_status: no intent resolved ABORTED of a txn whose final status is
 // COMMITTED, nor COMMITTED of one whose final status is ABORTED (cmd_push_txn.go:258-271;
 // transaction.go:118-127).
-invariant no_cross_status:
+invariant no_cross_status by rec_status_band:
     forall t in 0..TXNS {
         !(resolved_abort[t as usize] && final_status[t as usize] == ST_COMMITTED)
             && !(resolved_commit[t as usize] && final_status[t as usize] == ST_ABORTED)
@@ -737,7 +737,7 @@ invariant no_cross_status:
 // INT-C5 poison_conservation: an AbortSpan entry implies an abort resolution happened,
 // and a pusher-side poisoning removed an intent (transaction.go:54-67;
 // intent_resolver.go:661,835-841).
-invariant poison_conservation:
+invariant poison_conservation by ():
     forall t in 0..TXNS {
         (!it.abortspan[t as usize] || resolved_abort[t as usize])
             && (!poisoned_by_push[t as usize] || resolved_abort[t as usize])
@@ -746,7 +746,7 @@ invariant poison_conservation:
 // INT-C6 single_flight: at most one cleanup holder per txn at a time
 // (intent_resolver.go:717-738). The push-refcount half (delete-at-zero, :456-476) is an
 // OVERFLOW verdict on underflow, not a claim.
-invariant single_flight:
+invariant single_flight by cleanup_coupling:
     forall t in 0..TXNS {
         cleanup_holders[t as usize] <= 1
     };
