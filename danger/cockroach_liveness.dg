@@ -624,7 +624,8 @@ lemma vtag_order:
 lemma vtag_eq:
     forall n in 0..NODES {
         forall m in 0..NODES {
-            liv_vtag(cachet.c[cidx(n, m)]) != liv_vtag(kv[m as usize])
+            !liv_present(cachet.c[cidx(n, m)])
+                || liv_vtag(cachet.c[cidx(n, m)]) != liv_vtag(kv[m as usize])
                 || cachet.c[cidx(n, m)] == kv[m as usize]
         }
     };
