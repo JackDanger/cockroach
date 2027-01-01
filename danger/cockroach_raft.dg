@@ -165,7 +165,7 @@ const LEADER: u64 = 2;
 #[derive(Clone, Copy)]
 enum Msg {
     VoteReq  { term: u64, from_id: u64, last_index: u64, last_term: u64 }, // raft.go:1486-1527
-    VoteResp { term: u64, from_id: u64, granted: bool },                   // voteRespMsgType
+    VoteResp { term: u64, from_id: u64, to_id: u64, granted: bool },       // voteRespMsgType
     App      { term: u64, from_id: u64, prev_index: u64, prev_term: u64,
                entry_term: u64, leader_commit: u64 },  // raft.go:1124-1161; entry_term == 0 = heartbeat
     AppResp  { term: u64, from_id: u64, match_index: u64, reject: bool },  // raft.go:2384-2385
@@ -232,7 +232,7 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy) {
                     if ((vote == 0 && lead == 0) || vote == from_id) && up_to_date {
                         vote = from_id;   // setVote, durable (raft.go:1090-1095)
                         send to node[(from_id - 1) as usize]: Msg::VoteResp {
-                            term, from_id: (n + 1) as u64, granted: true,
+                            term, from_id: (n + 1) as u64, to_id: from_id, granted: true,
                         };
                     }
                     // no reject reply at the candidate's own term: its only source effect
@@ -243,7 +243,7 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(unordered, lossy) {
             }
         }
 
-        on Msg::VoteResp { term: vterm, from_id, granted } => {
+        on Msg::VoteResp { term: vterm, from_id, granted, .. } => {
             if from_id >= 1 && from_id <= NODES as u64 {
                 if vterm > term {
                     // higher term: concede (raft.go:1546-1627)
@@ -629,14 +629,17 @@ lemma votereq_selfvote:
 // only via setTerm on term increase, raft.go:1080-1088). One conjunctive lemma:
 // the first conjunct ties a granted response to the voter's durable vote; the
 // second needs the first at the send step that creates a second response, the
-// way term_bounded closes over node terms and message terms.
+// way term_bounded closes over node terms and message terms. Both conjuncts are
+// over the PAYLOAD fields (peer ids, abstraction A7): the VoteResp send's
+// recipient is computed (`node[(from_id - 1)]`), and message facts track
+// payload fields where a computed recipient cannot be followed.
 lemma vote_once:
-    (forall Msg::VoteResp { term: t, granted: true, .. } from node[s] to node[c] in sent {
-        node[s].term > t || node[s].vote == (c + 1) as u64 })
-    && (forall Msg::VoteResp { term: t, granted: true, .. } from node[s] to node[c] in sent {
-        forall d in 0..NODES {
-            !sent(Msg::VoteResp { term: t, granted: true, .. } from node[s] to node[d])
-            || d == c } });
+    (forall Msg::VoteResp { term: t, from_id: f, to_id: c, granted: true, .. } in sent {
+        f >= 1 && f <= NODES as u64 && c >= 1 && c <= NODES as u64
+        && (node[(f - 1) as usize].term > t || node[(f - 1) as usize].vote == c) })
+    && (forall Msg::VoteResp { term: t, from_id: f, to_id: c, granted: true, .. } in sent {
+        forall Msg::VoteResp { term: t2, from_id: f2, to_id: d, granted: true, .. } in sent {
+            f2 != f || t2 != t || d == c } });
 
 // The tally bitmap is real: a set bit is the candidate's own campaign (self) or
 // a granted response received at the candidate's current term (raft.go:1530-1539
@@ -646,8 +649,8 @@ lemma vote_got_correct:
     forall a in 0..NODES { forall b in 0..NODES {
         node[a].vote_got[b + 1] == 0
         || (b == a && exists Msg::VoteReq { term: t, .. } from node[a] in sent { t == node[a].term })
-        || exists Msg::VoteResp { term: t, from_id: f, granted: true } to node[a] in received {
-            t == node[a].term && f == (b + 1) as u64 } } };
+        || exists Msg::VoteResp { term: t, from_id: f, to_id: c, granted: true, .. } in received {
+            t == node[a].term && f == (b + 1) as u64 && c == (a + 1) as u64 } } };
 
 // A leader holds a quorum of tally bits (raft.go:2204-2211 VoteWon at
 // TallyVotes >= majority, quorum/majority.go:165-192); nothing clears the
@@ -665,13 +668,13 @@ lemma led_quorum:
     forall s1 in 0..NODES { forall s2 in 0..NODES { forall t in 1..(TERM_CAP as usize + 1) {
         !((0..NODES).filter(|c|
             (*c == s1 && exists Msg::VoteReq { term: tt, .. } from node[s1] in sent { tt == t as u64 })
-            || exists Msg::VoteResp { term: tt, from_id: f, granted: true } to node[s1] in sent {
-                tt == t as u64 && f == (*c + 1) as u64 })
+            || exists Msg::VoteResp { term: tt, from_id: f, to_id: td, granted: true, .. } in sent {
+                tt == t as u64 && f == (*c + 1) as u64 && td == (s1 + 1) as u64 })
             .count() >= NODES / 2 + 1
           && (0..NODES).filter(|c|
             (*c == s2 && exists Msg::VoteReq { term: tt, .. } from node[s2] in sent { tt == t as u64 })
-            || exists Msg::VoteResp { term: tt, from_id: f, granted: true } to node[s2] in sent {
-                tt == t as u64 && f == (*c + 1) as u64 })
+            || exists Msg::VoteResp { term: tt, from_id: f, to_id: td, granted: true, .. } in sent {
+                tt == t as u64 && f == (*c + 1) as u64 && td == (s2 + 1) as u64 })
             .count() >= NODES / 2 + 1)
         || s1 == s2 } } };
 
@@ -687,8 +690,8 @@ lemma entry_origin:
             pi == (i - 1) as u64 && et == node[a].log_term[i] }
         || (0..NODES).filter(|c|
             (*c == a && exists Msg::VoteReq { term: tt, .. } from node[a] in sent { tt == node[a].log_term[i] })
-            || exists Msg::VoteResp { term: tt, from_id: f, granted: true } to node[a] in sent {
-                tt == node[a].log_term[i] && f == (*c + 1) as u64 })
+            || exists Msg::VoteResp { term: tt, from_id: f, to_id: td, granted: true, .. } in sent {
+                tt == node[a].log_term[i] && f == (*c + 1) as u64 && td == (a + 1) as u64 })
             .count() >= NODES / 2 + 1 } };
 
 // LogMatching, strengthened to close its own induction (one conjunctive lemma,
