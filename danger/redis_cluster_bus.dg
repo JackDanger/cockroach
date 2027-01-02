@@ -275,6 +275,30 @@
 //     prove-tier closure of cfg_epoch_mono and no_dual_claim is the only
 //     fence-lifting path.
 //
+// Audit-tier note (audit G2, repair lane 2027-01-02): the smoke exhaust tier
+// (NODES=3 MASTERS=2 SLOTS=1) cannot reach FAIL — with the M3 voting gates a
+// FAIL tally needs voting primaries only (:2887-2890, :3128-3129), master 1
+// owns no slot there, and QUORUM = MASTERS/2+1 = 2 is unattainable — so
+// L4/L5, fail_undo_stable and the election legs of L3/L7 are claim-untested
+// at that tier: their exhaust evidence is "no violation found" at every cap,
+// never "settled" (audit baseline: INCOMPLETE at 250k-60M, 0 broken,
+// 0 settled). The `model audit` block below is now the smallest FAIL-capable
+// shape (NODES=4 MASTERS=3 SLOTS=2 EPOCH_CAP=2): FAIL of the slotless
+// master 2 is shallow (self-count at a slot-owning voter + one voting
+// report), and FAIL of master 0 — the replica-election trigger — is
+// reachable after master 2 acquires a slot through the epoch-guarded rebind
+// (:3411-3450) and reports. FAIL of a slot-owning master still needs that
+// rebind chain, so L4/L5 settle only at the prove tier or a completed
+// audit-tier run; stated plainly per the audit's alternative.
+//
+// Liveness coverage note (audit G8, accepted): the claim set's liveness stops
+// at local PFAIL/FAIL; PFAIL-view dissemination (:5660-5676 append,
+// :2292-2332 add), FAIL -> election start (:6731-6750) and quorum-of-grants
+// -> win (:6752-6768) have no leads_to rung. The natural next rung is
+// `pfail[m] ~> fail[m] || !pfail[m]` under fair lossy delivery; it is
+// deferred until the audit tier above completes a run, since at the smoke
+// tier FAIL is unreachable and the dissemination half would be vacuous.
+//
 // Verify (smoke exhaust, NODES=3 MASTERS=2 SLOTS=1 EPOCH_CAP=2):
 //   bash port/run-model.sh cluster_bus -- --max-states 250000
 // Growth (real 2-of-3 FAIL quorum + election interplay):
@@ -288,7 +312,7 @@
 //   (appended after the runs)
 
 param NODES: usize = 3;      // total nodes; MASTERS masters + 1 replica of master 0 (A1)
-param MASTERS: usize = 2;    // masters with slots; QUORUM = MASTERS/2+1 (cluster_legacy.c:1945)
+param MASTERS: usize = 2;    // masters with slots; QUORUM = MASTERS/2+1 (cluster_legacy.c:2882)
 param SLOTS: usize = 1;      // slot s starts owned by master s (SLOTS <= MASTERS)
 param EPOCH_CAP: u64 = 2;    // bound on currentEpoch/configEpoch (liveness fence, design §1)
 
@@ -298,7 +322,10 @@ model { NODES = 3; MASTERS = 2; SLOTS = 1; EPOCH_CAP = 2;
 model quorum3 { NODES = 4; MASTERS = 3; SLOTS = 2; EPOCH_CAP = 3;
     constraint NODES == MASTERS + 1; constraint MASTERS >= 2; constraint NODES <= 4;
     constraint SLOTS <= 2; constraint EPOCH_CAP <= 4; }
-model audit { NODES = 3; MASTERS = 2; SLOTS = 1; EPOCH_CAP = 2;
+// audit tier: smallest FAIL-capable shape under the M3 voting gates (audit
+// G2; see the audit-tier note in the header) — two slot-owning voting
+// primaries make QUORUM = 2 attainable
+model audit { NODES = 4; MASTERS = 3; SLOTS = 2; EPOCH_CAP = 2;
     constraint NODES == MASTERS + 1; constraint MASTERS >= 2; constraint NODES <= 4;
     constraint SLOTS <= 2; constraint EPOCH_CAP <= 4; }
 
@@ -358,7 +385,7 @@ aux votes_cast: [u64; 20] = [0; 20];             // voter*5 + epoch: granted vot
 aux grant_cand: [u64; 20] = [NONE; 20];          // voter*5 + epoch: who the vote went to
 aux grant_ce: [u64; 20] = [0; 20];               // voter*5 + epoch: candidate's advertised epoch
 aux grant_maxslot: [u64; 20] = [0; 20];          // voter*5 + epoch: max owner epoch over claimed slots
-aux ever_fail_quorum: [bool; 4] = [false; 4];    // C3 certificate: some node saw a master quorum (:1953-1966)
+aux ever_fail_quorum: [bool; 4] = [false; 4];    // C3 certificate: some node saw a master quorum (:2880-2903)
 aux fail_undo_violation: bool = false;           // L6-stability probe flag (see fail_undo_stable)
 aux won_epoch: [u64; 4] = [0; 4];                // election bookkeeping for L5 (0 = never won)
 
@@ -382,7 +409,7 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(lossy) {
     var ping_outstanding: [bool; 4] = [false; 4]; // ping_sent nonzero (:283)
     var ping_digest: [u64; 4] = [DIGEST_NONE; 4]; // last ping content per peer (A17)
     var fail_sets: [u64; 4] = [0; 4];            // fail-set count per subject (A18)
-    var fail_undo_ready: [bool; 4] = [false; 4]; // FAIL undo window elapsed (:1993-2007)
+    var fail_undo_ready: [bool; 4] = [false; 4]; // FAIL undo window elapsed (:2936-2954)
 
     // ---- election state ------------------------------------------------------------------
     var auth_epoch: u64 = 0;                     // failover_auth_epoch (:343)
@@ -550,7 +577,7 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(lossy) {
                                     // (:3411-3450 + isSlotUnclaimed :246-248)
                                     // L3 probe: the guard above admits unclaimed
                                     // escapes; an owned-and-claiming slot must move
-                                    // only to a strictly greater epoch (:2491-2492)
+                                    // only to a strictly greater epoch (:3411-3413)
                                     aux { if owner[s] != NONE && !not_claiming[s]
                                         && !(cfg_epoch[cl] > cfg_epoch[owner[s] as usize])
                                     {
@@ -1009,7 +1036,7 @@ machine node[n in 0..NODES] daemon mailbox<Msg>(lossy) {
                             aux { if tally >= MASTERS / 2 + 1 {
                                 ever_fail_quorum[m] = true;
                             } }
-                            // FAIL broadcast (:1963-1969, :4140-4153), unrolled for the prover
+                            // FAIL broadcast (:2894-2902, :5796-5808), unrolled for the prover
                             // (the prover declines a loop whose turn can skip the
                             // interleaving point; each send was already its own step)
                             if 0 != n && 0 < NODES {
