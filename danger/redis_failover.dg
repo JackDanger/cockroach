@@ -1052,6 +1052,20 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
 
 // ---- lemma ladder (declaration order = consumption order, design §4.12) ------------------
 
+// Prove-tier helper lemmas (raft mirror_eq idiom; findings F7/F13): every mirror is
+// written only alongside its local, in the same step, and only by node a itself —
+// until node a runs its start step (which initializes its fields) the mirror keeps
+// its initial value 0. The transition/invariant claims below need this link in
+// their inductive pre-state; without it the envelope admits mirror/local-desynced
+// states no run reaches (EpochMonotone's first decline, failover-prove log try1).
+lemma cur_mirror_eq: forall a in 0..(MASTERS + REPLICAS) {
+    cur_mirror[a] == 0
+    || (!node[a].at("start") && cur_mirror[a] == node[a].cur_epoch) };
+
+lemma my_mirror_eq: forall a in 0..(MASTERS + REPLICAS) {
+    my_mirror[a] == 0
+    || (!node[a].at("start") && my_mirror[a] == node[a].my_epoch) };
+
 // L1: epochs never decrease (adopt-max 3082-3089; bump-only writes 4748, 1764, 1832).
 // Over aux mirrors because a `transition` reads shared/aux only.
 transition EpochMonotone:
