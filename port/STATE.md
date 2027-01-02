@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Port state (pilot snapshot 2027-01-02T04:20:23Z)
 
 | subsystem | model | strongest tier | review | audit |
@@ -20,19 +19,3 @@
 | kvrehash | redis_kvrehash.dg | PROVE-COMPLETE | APPROVE-WITH-NITS | see docs/audit/kvrehash.md |
 
 fleet: 0 chains; load: 4.38 3.99 3.18
-=======
-# Port state (pilot snapshot 2027-01-02T04:24:20Z)
-
-| subsystem | model | strongest tier | review | audit |
-|---|---|---|---|---|
-| hlc | cockroach_hlc.dg | PROVE-COMPLETE | — | — |
-| raft | cockroach_raft.dg | — | — | — |
-| liveness | cockroach_liveness.dg | PROVE-COMPLETE | — | — |
-| leases | cockroach_leases.dg | PROVE-COMPLETE | — | — |
-| locktable | cockroach_locktable.dg | — | — | — |
-| intents | cockroach_intents.dg | PROVE-COMPLETE | — | — |
-| closedts | cockroach_closedts.dg | — | — | — |
-| splitmerge | cockroach_splitmerge.dg | PROVE-COMPLETE | — | — |
-
-fleet: 6 chains; load: 0.63 0.15 0.04
->>>>>>> 3b95a86 (batching overhaul: detached pilot launched, Rattle aarch64 fast mode restored (F1), wave-2 recon lanes, record lane)
