@@ -309,7 +309,20 @@
 //
 // Verdict rows (this box; filled in by the author lane — see also
 // port/logs/cluster_bus-prove-summary.md):
-//   (appended after the runs)
+//   repair lane 2027-01-02 (post review/audit repair; full rows in
+//   port/logs/cluster_bus-repair-summary.md):
+//     full set + each of the 10 checkable claims, smoke tier, 250k cap:
+//       INCOMPLETE, 250000 states, 0 broken, 0 settled — the documented
+//       verdict class for this model at every cap (audit: 250k-60M); no
+//       claim weakened by the repair
+//     --variant v_fail_no_quorum --only fail_needs_quorum: FAIL at 182
+//       states — the G1 certificate fix gave the expect teeth (previously
+//       unachievable)
+//     --model audit (G2 quorum-shaped tier) --only fail_needs_quorum,
+//       50k cap: INCOMPLETE, 0 broken — block coherent, explores
+//     prove --only cfg_le_cur: undecided at 600s (prove lane owns the
+//       induction tier; lemma not checkable by `check`)
+//   (earlier rows appended by the author lane)
 
 param NODES: usize = 3;      // total nodes; MASTERS masters + 1 replica of master 0 (A1)
 param MASTERS: usize = 2;    // masters with slots; QUORUM = MASTERS/2+1 (cluster_legacy.c:2882)
