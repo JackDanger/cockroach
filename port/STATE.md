@@ -1,4 +1,4 @@
-# Port state (pilot snapshot 2027-01-02T08:09:02Z)
+# Port state (pilot snapshot 2027-01-02T08:19:46Z)
 
 | subsystem | model | strongest tier | review | audit |
 |---|---|---|---|---|
@@ -18,4 +18,4 @@
 | module_gil | redis_module_gil.dg | PROVE-COMPLETE | APPROVE-WITH-NITS | — |
 | kvrehash | redis_kvrehash.dg | — | APPROVE-WITH-NITS | — |
 
-fleet: 6 chains; load: 12.90 13.57 13.52
+fleet: 6 chains; load: 14.45 13.00 12.83
