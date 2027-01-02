@@ -181,3 +181,11 @@ fixed upstream (prototype in `/tmp/<tag>-danger`, gate suite, land in
   `ops/pilot.sh` state machine + `port/run-chain.sh` per-lane wrappers
   (`setsid nohup`), which survive steering and pane respawns; interactive
   dispatches reserved for small waves.
+- P10 (cross-port routing, observed on the redis AOF repair ask): `termag ask`
+  clones cannot edit a project's live checkout (their harness forbids it) and
+  `termag send` cannot reach pane-run agents at all (`not_a_chat`) — repairs
+  must be queued by the OWNING project's session (chat) or its own pilot
+  lanes. Also: `--find` matches ask threads whose titles name a project
+  ("aof repair chain (review+audit fixes)" matched "redis") — two probe
+  messages leaked into a foreign thread; clean up with an explicit --no-reply
+  note. Keep asks/result routing in the thread id, not keyword matches.
