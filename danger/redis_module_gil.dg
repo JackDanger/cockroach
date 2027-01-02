@@ -811,3 +811,13 @@ expect [flush_early] => violates l3_fence_flush, l4a_flush_current;
     // flushing at lock instead of unlock leaves pending > 0 past the final
     // unlock (the module.c:9566-9570 pairing broken — l3), and puts a flush
     // inside the hold (l4a); l4 still passes — one flush per epoch either way
+
+// gates for `danger check --gates --model smoke`: the same expectations bound
+// to the smoke model (1/1/1/1, ~921k states — exhausts), which is the check
+// tier; the unqualified expects above bind the default model, which does not
+// exhaust (prove-tier only). `selected()` matches an expect by exact model.
+expect [] model smoke => pass;
+expect [no_timeout_guard] model smoke => pass;
+expect [eager_unload] model smoke => violates l13_unload_gate, l14_timer_nofire;
+expect [reply_to_gone] model smoke => violates l7_bc_noreplygone;
+expect [flush_early] model smoke => violates l3_fence_flush, l4a_flush_current;
