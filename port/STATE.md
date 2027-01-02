@@ -1,4 +1,4 @@
-# Port state (pilot snapshot 2027-01-02T07:26:31Z)
+# Port state (pilot snapshot 2027-01-02T07:37:15Z)
 
 | subsystem | model | strongest tier | review | audit |
 |---|---|---|---|---|
@@ -15,7 +15,7 @@
 | scripts | redis_scripts.dg | — | APPROVE-WITH-NITS | — |
 | pubsubtrack | redis_pubsubtrack.dg | — | APPROVE-WITH-NITS | — |
 | streamsgroup | redis_streamsgroup.dg | — | APPROVE-WITH-NITS | — |
-| module_gil | redis_module_gil.dg | — | APPROVE-WITH-NITS | — |
+| module_gil | redis_module_gil.dg | PROVE-COMPLETE | APPROVE-WITH-NITS | — |
 | kvrehash | redis_kvrehash.dg | — | APPROVE-WITH-NITS | — |
 
-fleet: 6 chains; load: 11.24 12.52 13.69
+fleet: 6 chains; load: 10.88 11.67 12.89
