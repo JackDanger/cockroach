@@ -1,0 +1,1417 @@
+// Redis replication — PSYNC offsets, backlog ring, full sync, ACKs, replid epochs —
+// modeled in Danger and checked exhaustively at smoke params.
+//
+// Target: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd (valkey/ checkout, clean).
+// Provenance: ported from redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+// (redis/ checkout, clean); drift analysis docs/recon/replication-valkey-drift.md
+// (VALKEY-DRIFT-COMPLETE) — all claims C1-C9 verified to hold on the valkey pin.
+// Citation lines below are redis@2c5cf6d lines unless marked valkey-verified;
+// the drift doc maps every cite to its valkey path:line. No cited path was
+// renamed between the pins (iothread.c->io_threads.c and dict.c->hashtable.c
+// do not occur in this header's citation list).
+// Design of record: docs/design/replication.md (DESIGN-COMPLETE); recon of record:
+// docs/recon/replication.md (RECON-COMPLETE; claims C1-C9, gaps G1-G4).
+//
+// One primary authors a byte stream into the shared replication buffer
+// (server.repl_buffer_blocks, server.h:2616-2618); the PSYNC backlog is one consumer
+// (replBacklog, server.h:1516-1526), ONLINE replicas are others holding refcount pins
+// (replBufBlock.refcount, server.h:1262-1271). Offsets are positions in the stream,
+// namespaced by replid epochs (server.replid/replid2, server.h:2582-2585).
+//
+// Process structure (recon §1.7: "No locks: all of the above runs on the main
+// event-loop thread. Mutual exclusion is by event-loop turn atomicity"):
+//   master       THE event loop. Every design-§4 master-side role (writer,
+//                backlogmgr, psyncer, failovermgr, waitmgr, beforeSleep latch) is
+//                one arm of its choose loop: an arm IS one event-loop turn, and
+//                nondeterministic arm selection covers exactly the turn orderings
+//                the separate roles could ever have — they can never run
+//                concurrently in Redis, so separate Danger procs would only add
+//                schedule-space branching, not behaviors.
+//   streamer[r]  replica r's own agency: its handshake state machine, socket
+//                delivery, command apply, ACK sends, and link loss. This is a
+//                different process in reality (another redis server over a FIFO
+//                TCP socket), so it stays a proc.
+// The AOF bio fsync thread is NOT a proc: its only observable effect is the
+// atomic store to fsynced_reploff_pending (redisAtomic, server.h:2586-2588;
+// bio.c:333 [valkey-verified: same line on the valkey pin], the offset captured
+// at job creation aof.c:1253 — review M2),
+// and since both the store and the event loop's turns are
+// atomic, the store's interleavings against turns are exactly a master's
+// arm's interleavings against the other arms — it is the master.bio_pend
+// arm. fsync_pending stays outside the mutex as a plain atomic.
+// The mutex `ev` guards the lattice: it serializes the event loop against the
+// replica-side and bio-thread touches, exactly the main-thread/IO-thread split
+// (keepClientInMainThread, replication.c:1375-1377).
+//
+// State-space hygiene (learned the expensive way, see the HINT run): a `let`
+// binding that stays LIVE ACROSS A STEP BOUNDARY colors every explored state
+// with its value (a load/choose before the `lock` multiplied the whole space
+// by the local's range). Every arm therefore reads and chooses INSIDE its
+// lock body, and no local crosses a lock boundary.
+//
+// Transitions and their citations (recon §2 verified against the tree):
+//   master.propagate      replicationFeedSlaves → replBufWriterEnd: joint
+//                         master_repl_offset/histlen bump (replication.c:617-618),
+//                         block stamped repl_offset (:539), replica ref install
+//                         (:623-637), backlog ref install on empty buffer (:639-648)
+//   master.ghost          no backlog, no slaves: offset += 1 with no bytes
+//                         (replication.c:694-703; recon gap G3)
+//   master.wofpush        WAIT/WAITAOF register; c->woff = offset after the
+//                         client's last propagated write (server.c:4544-4546;
+//                         waitCommand replication.c:4964-4994,
+//                         waitaofCommand replication.c:4998-5028)
+//   master.trim           incrementalTrimReplicationBacklog (replication.c:426-479):
+//                         histlen > size gate (:430-431), one-block floor (:434-435),
+//                         refcount == 1 gate (:442-447), coverage bound (:449-452),
+//                         head drop + ref handover (:453-468), offset recompute
+//                         (:477-478)
+//   master.free           cron idle free (replication.c:5276-5303) →
+//                         freeReplicationBacklog (:311-330: zero-slaves assert
+//                         :312, last-reference assert :317-322) + replid rotation
+//                         (:5301-5302)
+//   master.psync_decide   syncCommand → masterTryPartialResynchronization
+//                         (replication.c:1028-1144): replid gate (:1040-1042),
+//                         replid2 offset bound (:1040-1042), backlog window gate
+//                         (:1067-1069, boundary == included per recon G1), accept →
+//                         ONLINE (:1083-1089) + addReplyReplicationBacklog pin
+//                         (:875-945; histlen == 0 early return without pin
+//                         :882-885); reject → WAIT_BGSAVE (syncCommand :1359-1370,
+//                         which creates the backlog in the same turn, :1370 →
+//                         :388-401)
+//   master.bgsave_done / fullsync_install   updateSlavesWaitingBgsave
+//                         (replication.c:2034-2142) → replicaPutOnline
+//                         (:1710-1735); replica-side install adopts replid/offset
+//                         and clears id2 (:2767-2793)
+//   master.pause / detect / failover_abort  failoverCommand pause
+//                         (replication.c:5592-5594); exact-equality catch-up test
+//                         (:5640, :5658); promotion via replicationUnsetMaster
+//                         (:3725) → shiftReplicationId (:2163-2178:
+//                         second_replid_offset = mro+1 :2172) → disconnectSlaves
+//                         (:3730); abortFailover (:5620-5623)
+//   master.getack         REPLCONF GETACK broadcast through the propagation path —
+//                         advances mro AND the backlog (server.c:1971-1977, gated
+//                         by a pending WAIT :2075-2078); suppressed while paused
+//                         (recon §3.3, :5196-5206)
+//   master.wait_satisfy / wait_timeout      processClientsWaitingReplicas
+//                         (replication.c:5051-5130; count :4930-4944, AOF gate
+//                         :5103-5105 + :4947-4961); handleBlockedClientsTimeout
+//                         (timeout.c:118; call site blocked.c:828)
+//   master.fsync_latch    beforeSleep latch of fsynced_reploff_pending
+//                         (server.c:2115-2118, aof.c:4136-4138)
+//   streamer.start/connect/handshake_step/transfer_step
+//                         syncWithMaster state machine (replication.c:3165-3567),
+//                         error funnel to CONNECT (:3546-3560),
+//                         cancelReplicationHandshake (:3623-3650), cron timeouts
+//                         (:5154-5170); PSYNC offer is (cached replid, reploff+1)
+//                         (:2986-2990); +CONTINUE with new id adopts the id
+//                         (:3077-3114) and resurrects the cached master
+//                         (:4820-4864)
+//   streamer.deliver/apply/ack   FIFO socket delivery from the pinned position
+//                         (addReplyReplicationBacklog :875-945); apply via
+//                         commandProcessed (networking.c:3666-3702, verbatim
+//                         proxy :3695); REPLCONF ACK reports applied reploff
+//                         (replicationSendAck :4678-4695), master latches with
+//                         max (:1567-1568, FACK :1572-1573)
+//   streamer.disconnect   link loss at any yield (recon §5.14):
+//                         freeReplicaReferencedReplBuffer (:482-495),
+//                         replicationCacheMaster (:4719-4776)
+//   fsyncer.pend          bio fsync thread store (bio.c:333; offset captured
+//                         at job creation, aof.c:1253)
+//
+// Named abstractions (each omission outside the checked core, by name; recon §5
+// items 1-15 all apply):
+//  A1 Byte content is abstracted to lengths/offsets; RESP framing, SELECT
+//     re-emission (:719-751) and t_stream.c rewrite call-sites are content
+//     (recon §5.1).
+//  A2 repl_buffer_blocks is a COMPACTED segment table (off, len, pin): segment
+//     0 is always the head, trim shifts left. A relative table is canonical —
+//     the absolute slot position of a segment carries no meaning, and keeping
+//     it multiplied the explored space by the shift factor (first smoke runs
+//     blew 250k states below the depth where a pin gets installed). rax index,
+//     memory accounting and block-size heuristics are perf-only (recon §5.2).
+//     Segment count is bounded by MAXOFF (every append carries len >= 1), so 9
+//     slots suffice at every param point. A pinned segment dropped by the
+//     trim_ignores_pin variant is witnessed by the pin_dropped aux (C3a).
+//  A3 Offsets, histlen and the epoch counter SATURATE at their param bounds
+//     instead of growing forever (design §2): mro <= MAXOFF caps appends; the
+//     epoch rotation min(epoch+1, EPOCHS-1) stands for a fresh random replid —
+//     only equality of epochs is ever tested, so a saturated rotation that
+//     leaves epoch unchanged is the "same id again" case the real system
+//     excludes by randomness. Said here per fidelity rule §4.
+//  A4 Replicas are HONEST: an ACK reports at most the applied offset
+//     (:4678-4695). The master never bounds repl_ack_off <= master_repl_offset
+//     (:1563-1574) — recon gap G2, a byzantine exclusion: a lying replica can
+//     satisfy WAIT early. wait_sound is therefore stated and checked over
+//     honest replicas only.
+//  A5 repl_ack_off / read_reploff / reploff are per-client in the source and a
+//     fresh client starts them at 0 on reconnect; the model keeps them across
+//     disconnects. Safe direction: the first post-reconnect ACK reports >= the
+//     pre-disconnect applied offset (cached master keeps reploff, :4719-4776),
+//     so the kept value is a lower bound the real system re-attains, and WAIT
+//     counts only ONLINE replicas, whose ack is current.
+//  A6 The full-sync snapshot is taken at the completion offset: applied =
+//     mro at install. The source remembers psync_initial_offset at WAIT_BGSAVE
+//     (:968-986) and covers the gap from the backlog at ONLINE time; with the
+//     backlog window lemma (C2) the two are equivalent for the claims here,
+//     and the instantaneous RDB transfer is recon §5.5. The early-online-via-ACK
+//     path is folded into the same completion install: a slave also goes ONLINE
+//     on its first ACK in SEND_BULK_AND_STREAM and via checkChildrenDone in
+//     WAIT_BGSAVE_END (replication.c:1586-1593), so reality reaches ONLINE with
+//     applied << mro at put-online; the model reaches those same lagging states
+//     through later apply steps. Safe direction: a lagging ONLINE replica always
+//     holds a buffer pin (:623-637), so trim can never overtake it (:445) —
+//     every claim-visible interleaving of the early-online states is reachable
+//     from the completion install (review M3).
+//  A7 Handshake states collapse to NONE/CONNECT/HANDSHAKE/TRANSFER/CONNECTED
+//     (recon §5.8); AUTH/PORT/IP/CAPA steps carry no replication state.
+//  A8 Timeouts collapse to nondeterministic abort/unblock arms (recon §5.6).
+//  A9 The chained sub-replica (design §2 SUBREPL) is folded: its pin/trim race
+//     with the backlog is exactly one more replica pin, so at REPLICAS = 2 the
+//     second replica plays the role. No dedicated state (design §3 defines
+//     none); noted as a design-§2 deviation.
+// A10 WAIT waiters are capped at ONE slot, ONE-SHOT: once unblocked it is
+//     never re-registered. wait_sound quantifies over a single unblock; every
+//     (offset, need, kind) triple is covered by that one waiter, and
+//     concurrent waiters interact only through the shared count (:4930-4944),
+//     which its satisfy race already exercises. The memoization guard
+//     (:5072-5081) is folded per design §4 — it rechecks offset AND count, so
+//     it is sound and adds no states. The claim is a TRANSITION over the
+//     unblock step, so no reply record persists into the state (a persistent
+//     record multiplied every downstream state by its ~500 combinations). WAITAOF is modeled
+//     as a waiter that also requires fsynced >= woff locally; the two-integer
+//     reply collapses to the replica count (recon §5 collapses timing).
+// A11 IO-thread read offload collapses to "the replica reads FIFO bytes"
+//     (recon §5.3); keepClientInMainThread (:1375-1377) keeps offset-critical
+//     transitions on the main thread, which the single mutex already enforces.
+// A12 aof_ack rides the ACK (:1569-1573 FACK is one message): the model takes
+//     the replica's reported fsynced offset as its applied offset. Every claim
+//     constrains only the aof_ack <= ack bound and the latch's monotonicity,
+//     which the riding value realizes exactly; an independent FACK lag would
+//     add a five-valued field per replica and no new claim-visible behavior.
+// A13 Three shallow-frontier gates, each losing no claim-relevant behavior
+//     (state-space sizing, design §7): ghost fires only at mro == 0 (one ghost
+//     bump stands for any number — the window claims are equalities of offset
+//     differences); wofpush fires only with the backlog on AND an ONLINE
+//     replica (need >= 1 can only be satisfied by one; with none the waiter
+//     could only time out, and the claim set is silent on timeout replies —
+//     recon C6 promises satisfied unblocks only, so the wait_timeout arm
+//     itself is dropped: its reply is the true count by construction, one
+//     atomic turn, :4930-4944); pause fires only with an ONLINE replica
+//     (without one the detect equality can never hold, so pause/abort is an
+//     invisible cycle, and the abortFailover arm (:5620-5623) is dropped: it
+//     returns to the pre-pause fixed point, re-reachable via a later pause).
+//     The first smoke runs without such gates spent 250k states below the
+//     depth where a single pin gets installed.
+// A14 The fsync lattice advances only while an AOF waiter is active: its
+//     values are claim-visible solely through the WAITAOF local check
+//     (:5103-5105), and every checkable sequence (waiter pushed → fsync
+//     completes → latch → satisfy) is preserved; a permanently-lagging fsync
+//     is the interleaving where the bio_pend arm simply never runs. The stored
+//     value is the offset captured at JOB CREATION (bioCreateFsyncJob(fd,
+//     server.master_repl_offset, 1), aof.c:1253; store at bio.c:333), a lag
+//     behind the mro of the store's turn; bio_pend stores the current mro
+//     instead — a safe over-approximation: reality's fsynced values are a
+//     subset of the model's, so every real behavior stays reachable here and
+//     fsync_bounded / wait_sound's local gate only get harder to satisfy
+//     (review M2).
+// A16 read_reploff is folded: delivery is instantaneous (A11's FIFO bytes
+//     arrive in the serving turn), so the read/apply lag
+//     (networking.c:3949-3951) is exactly the mro - applied gap, and the
+//     separate rdoff field only duplicated mro's value into the state. Every
+//     intermediate applied position stays reachable through the apply arm's
+//     single-byte steps; ack <= applied <= mro (C5) and the serve-then-apply
+//     order (C4b, ghost_ackserved) are preserved verbatim.
+// A15 MSGS = 3 at the default model (design range 2..3): the trim path needs
+//     histlen = 4 with a length-1 head block (4 - 1 > MAXHIST, :449-452),
+//     i.e. three appends in one epoch. At MSGS = 2 the same shape requires an
+//     epoch rotation to refill the append budget, putting the trim/pin race
+//     ~10 turns deeper than the smoke frontier reaches — the mechanism is
+//     identical, only the schedule length differs.
+//
+// Design deviations (each reviewed against the sources; the design's normative
+// state/claim sections are unchanged):
+//  D1 createReplicationBacklogIfNeeded fires INSIDE psync_decide's reject arm
+//     (one turn with the slave attach), not as a lazy backlogmgr arm: the
+//     source calls it at :1370 in the same syncCommand turn that sets
+//     WAIT_BGSAVE_START (:1359-1370). A lazy arm would let a rotation land
+//     after a full-sync install, an interleaving the sources cannot produce.
+//  D2 The design's streamer-6 setters (epoch2' = cached epoch, second_off' =
+//     mro+1, epoch' = master epoch, :3077-3110) are REPLICA-side bookkeeping
+//     for the replica's own sub-slave chain. On the model's single lattice
+//     they coincide with shiftReplicationId's values at promotion time
+//     (:2172), so the shared lattice keeps one setter (detect) and the
+//     replica-side chain collapses to h_epoch[r] adoption in the
+//     handshake_step resurrect arm (:3113-3114). recon G4: both setters use
+//     mro+1; the epoch_chain claim covers the arithmetic.
+//  D3 The default checked model uses the design's smoke EPOCHS = 2. The
+//     create-time rotation (D1, :393) consumes one epoch, so EPOCHS = 2 leaves
+//     no second rotation for the no_disconnect_on_install variant to be caught
+//     by connected_consistent (a stale CONNECTED replica's h_epoch stays equal
+//     to epoch2 forever); that variant is checked on `model variant3`
+//     (EPOCHS = 3), the minimal point where the design §6 expectation is
+//     checkable.
+//  D4 ack_monotone / ack_bounded span reconnects per A5; the per-client reset
+//     is named there.
+//  D5 The design's seven procs fold into three (master / streamer[r] / fsyncer)
+//     per the process-structure note above: the master-side roles share one
+//     thread in the sources, so the fold removes no interleaving, only
+//     scheduler branching. Claims/liveness are unaffected: fairness is
+//     per-proc, and every handshake-critical action lives in streamer or in a
+//     master arm whose firing needs no other proc.
+//
+//  D6 The bio fsync thread is not a proc at all: its atomic store is the
+//     master.bio_pend arm (see the process-structure note). An earlier
+//     revision gave it a daemon proc with an `idle` no-op arm, which the
+//     first `danger prove` attempt declined ("a loop that can repeat without
+//     an interleaving point"), and whose lock-crossing `m` local colored
+//     every explored state five-fold (the state-space hygiene note above).
+//     The arm form has neither problem and loses no interleaving, since both
+//     the bio store and the event-loop turns are atomic.
+//
+//  D7 psync_sound drops two conjuncts of the design §5 claim text: the
+//     epoch2-case applied+1 <= second_off, and the upper window bound
+//     applied+1 <= backlog_off + histlen. The first is falsifiable by LEGAL
+//     behavior — the replid2 offset bound gates the PSYNC OFFER
+//     (replication.c:1040-1042), not later applies: an epoch2 replica applying
+//     post-promotion bytes has applied+1 > second_off while its accept stays
+//     sound. The second is redundant given backlog_window (C2:
+//     backlog_off + histlen == mro + 1) and applied_le_mro. The design §5 text
+//     is annotated to match (review M4).
+//
+// B-series findings: none. Every counterexample met during bring-up traced to
+// a model artifact (indexing, aux persistence) or a planted variant, never to
+// Redis. The psync_no_epoch2_bound vacuity above is a model-scope note, not a
+// Redis defect: the master-side replid2 offset bound can only bite for a
+// replica carrying another history's offsets (:1040-1042 vs :1044-1050).
+//
+// Claims (design §5 ladder; declaration order = lemma consumption order):
+//   mro_bounded / buf_bounded / fsync_bounded   hygiene bounds
+//   mro_monotone        C1  offset never decreases; increases stay in-epoch
+//   backlog_window      C2  backlog_off + histlen == mro + 1 (load-bearing)
+//   seg_head_off        C3-hygiene  head segment starts at backlog_off
+//   pin_count_bounded   C3-hygiene  refcount ceiling (backlog + REPLICAS)
+//   pin_protects        C3a a pinned segment is never trimmed away
+//   ack_bounded         C5  ack <= applied <= rdoff <= mro, aof_ack <= ack
+//   ack_monotone        C5b ack/aof_ack never decrease (transition form)
+//   psync_sound         C4  ONLINE ⟹ right chain, in-window, pin below cursor
+//   served_is_prefix    C4b served bytes never exceed written; apply <= served
+//   wait_sound          C6  woff <= mro; satisfied WAIT met need (+fsync for AOF)
+//   epoch_chain         C8  second_off <= mro+1; epoch2 accepts bounded by it
+//   connected_consistent C9 CONNECTED ⟹ h_epoch in {epoch, epoch2}
+//   handshake_progress  C7  HANDSHAKE/TRANSFER leads_to CONNECTED|CONNECT
+//
+// Variants (design §6; each must violate its claim):
+//   trim_ignores_pin        drop the refcount == 1 trim gate (:442-447)
+//   ack_overwrite           latch ack unconditionally, not max (:1567-1568)
+//   psync_no_epoch2_bound   accept replid2 without the offset bound (:1040-1042)
+//   no_window_gate          accept PSYNC outside the backlog window (:1067-1069)
+//   no_disconnect_on_install skip the sub-slave disconnect at promotion
+//                           (:3730, install ordering :2314-2327)
+//
+// Engine commands:
+//   danger fast danger/redis_replication.dg                      # syntax turns
+//   bash port/run-model.sh replication -- --max-states 250000    # smoke gate
+//   cd ~/danger && nice -n 10 DANGER_CHECK_THREADS=4 ./target/release/danger check \
+//     ~/termag/projects/redis/danger/redis_replication.dg --only backlog_window -- --max-states 250000
+//   cd ~/danger && nice -n 10 DANGER_CHECK_THREADS=4 DANGER_STATE_MEMORY_MB=8192 \
+//     DANGER_PROVE_WORK=1000000000 ./target/release/danger prove \
+//     ~/termag/projects/redis/danger/redis_replication.dg        # prove tier (full params)
+//
+// Verdict rows (author lane, danger @ 1e867632d807, box at load ~14 — threads=1):
+//   default model (REPLICAS=1 MAXOFF=4 MAXHIST=2 EPOCHS=2 MSGS=3):
+//     smoke gate (run-model.sh replication -- --max-states 250000):
+//       INCOMPLETE at 250,000 (0/13 settled; no violation; every guard reached
+//       except connected_consistent's variant-only one). The full reachable
+//       cross-product at these minimal mechanism-preserving params measures
+//       > 3·10^6 (--no-liveness run), so the 250k gate cannot complete — the
+//       design §7 ~2·10^4 projection assumed a pruning this BFS explorer does
+//       not do. See the summary for the per-claim table.
+//     variants:
+//       [ack_overwrite]           BROKEN ack_monotone  @ <=250,000  (as designed)
+//       [trim_ignores_pin]        BROKEN pin_protects   @ 183,200    (as designed;
+//                                 psync_sound falls with it)
+//       [no_window_gate]          BROKEN psync_sound   @ 2,892,520  (deep witness:
+//                                 needs a trim past a cached replica, then re-PSYNC)
+//       [psync_no_epoch2_bound]   NO WITNESS at 3,000,000 states — and none is
+//                                 reachable: a replica of THIS master always has
+//                                 applied <= mro at promotion, so its offer
+//                                 req_off = applied+1 <= second_off = mro_promo+1
+//                                 holds by construction; the replid2 bound
+//                                 (:1040-1042) is vacuous unless a replica can
+//                                 arrive with offsets from a FOREIGN history
+//                                 (chain switch), which the single-master model
+//                                 excludes (A-note scope). The base gate is
+//                                 exercised; the mutant's added accepts simply
+//                                 coincide with legal ones. epoch_chain itself
+//                                 is PROVED (prove lane, all params).
+//       [no_disconnect_on_install] BROKEN connected_consistent @ 189,122 on
+//                                 model variant3 (as designed; psync_sound
+//                                 falls with it — the stale h_epoch violates
+//                                 both chain clauses, connected_consistent is
+//                                 the design-named one)
+//     prove lane (port/logs/replication-prove.out, attempt 3, pre-restructure
+//     snapshot): mro_monotone, ack_monotone, backlog_window, epoch_chain PROVED
+//     by induction for all params in the constraint ranges (REPLICAS 1..2,
+//     MAXOFF 4..8, MAXHIST 2..4, EPOCHS 2..3, MSGS 2..3) — strictly stronger
+//     than the smoke exhaust for those four claims.
+//
+// Engine notes for the cookbook (F-series candidates; details in the summary):
+//   E1 a `let` live across a step boundary colors every explored state with its
+//      value (probe: choose(0..1000) before the lock = 3016 states, inside the
+//      lock = 14) — read/choose INSIDE lock bodies, never across them.
+//   E2 a persistent aux record multiplies every downstream state by its value
+//      combinations; transition claims over `old.` replace reply records.
+//   E3 `danger check` does not evaluate `lemma`s (only `danger prove` does),
+//      and `expect => violates` names claims, not lemmas.
+//   E4 checking any liveness property disables the explorer's state reduction
+//      for the whole run — split safety (`--no-liveness`) from liveness. //
+
+use std::sync::Mutex;
+
+param REPLICAS: usize = 1;   // attached replicas (design §2: smoke 1, full 2)
+param MAXOFF: u64 = 4;       // replication offset bound (stream positions)
+param MAXHIST: u64 = 2;      // backlog histlen bound (repl_backlog_size)
+param EPOCHS: u64 = 3;       // replid epoch rotations budget (D3 above)
+param MSGS: u64 = 2;         // stream append events per epoch (bounded writes)
+
+model {
+    REPLICAS = 1; MAXOFF = 4; MAXHIST = 2; EPOCHS = 2; MSGS = 3;
+    constraint REPLICAS >= 1;
+    constraint REPLICAS <= 2;
+    constraint MAXOFF >= 4;
+    constraint MAXOFF <= 8;
+    constraint MAXHIST >= 2;
+    constraint MAXHIST <= 4;
+    constraint EPOCHS >= 2;
+    constraint EPOCHS <= 3;
+    constraint MSGS >= 2;
+    constraint MSGS <= 3;
+}
+
+// EPOCHS = 3, for the no_disconnect_on_install variant only (D3): two
+// promotions must fit the rotation budget for its connected_consistent
+// violation to be reachable.
+model variant3 {
+    REPLICAS = 1; MAXOFF = 4; MAXHIST = 2; EPOCHS = 3; MSGS = 3;
+    constraint REPLICAS >= 1;
+    constraint REPLICAS <= 2;
+    constraint MAXOFF >= 4;
+    constraint MAXOFF <= 8;
+    constraint MAXHIST >= 2;
+    constraint MAXHIST <= 4;
+    constraint EPOCHS >= 2;
+    constraint EPOCHS <= 3;
+    constraint MSGS >= 2;
+    constraint MSGS <= 3;
+}
+
+// Mid-point exhaust (audit G6): the two-replica races the design folds in
+// (A9) exist only here — a slow replica pinning the head block across feeds
+// (:430-437) while a second replica PSYNCs into the inflated window
+// (:1067-1069, :875-945), WAIT counting over mixed ack positions (:4930-4944),
+// the two-consumer pin handover at trim (:453-468).
+model repl2 {
+    REPLICAS = 2; MAXOFF = 4; MAXHIST = 2; EPOCHS = 2; MSGS = 3;
+    constraint REPLICAS >= 1;
+    constraint REPLICAS <= 2;
+    constraint MAXOFF >= 4;
+    constraint MAXOFF <= 8;
+    constraint MAXHIST >= 2;
+    constraint MAXHIST <= 4;
+    constraint EPOCHS >= 2;
+    constraint EPOCHS <= 3;
+    constraint MSGS >= 2;
+    constraint MSGS <= 3;
+}
+
+// Full projection (design §7): prove tier, NO-GO for exhaust (> 2^21 pruned).
+model full {
+    REPLICAS = 2; MAXOFF = 8; MAXHIST = 4; EPOCHS = 3; MSGS = 3;
+    constraint REPLICAS >= 1;
+    constraint REPLICAS <= 2;
+    constraint MAXOFF >= 4;
+    constraint MAXOFF <= 8;
+    constraint MAXHIST >= 2;
+    constraint MAXHIST <= 4;
+    constraint EPOCHS >= 2;
+    constraint EPOCHS <= 3;
+    constraint MSGS >= 2;
+    constraint MSGS <= 3;
+}
+
+variant trim_ignores_pin;
+variant ack_overwrite;
+variant psync_no_epoch2_bound;
+variant no_window_gate;
+variant no_disconnect_on_install;
+
+// ---- constants -------------------------------------------------------------------------------
+
+// master-side replstate, collapsed (server.h:628-637)
+const RS_WAIT_BGSAVE: u64 = 0;
+const RS_SEND_BULK: u64 = 1;
+const RS_ONLINE: u64 = 2;
+const RS_OFF: u64 = 3;
+
+// replica-side repl_state, collapsed (server.h:572-592; recon §5.8)
+const H_NONE: u64 = 0;
+const H_CONNECT: u64 = 1;
+const H_HANDSHAKE: u64 = 2;
+const H_TRANSFER: u64 = 3;
+const H_CONNECTED: u64 = 4;
+
+// The master's PSYNC decision is model glue between psync_decide and the
+// replica's handshake_step — and it is DERIVABLE from (rstate, hstate), so it
+// is not state: +CONTINUE accepted  <=>  rstate == ONLINE && hstate ==
+// HANDSHAKE (:1083-1089 precede the reply); full resync chosen  <=>  rstate ==
+// WAIT_BGSAVE && hstate == HANDSHAKE (:1359-1370). Carrying it as a field
+// multiplied the explored space by 3 per replica for no behavior.
+
+// ---- state (one event-loop mutex; see the process-structure note) --------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Ev {
+    // primary-side lattice (server.h:2582-2595)
+    mro: u64,               // master_repl_offset (server.h:2584)
+    epoch: u64,             // replid as an epoch index (server.h:2582)
+    epoch2: i64,            // replid2 as an epoch index, -1 when cleared
+                            // (server.h:2583, clearReplicationId2 :2152-2160)
+    second_off: i64,        // second_replid_offset, -1 when cleared (server.h:2585)
+    backlog_on: bool,       // repl_backlog != NULL (server.h:2593)
+    backlog_off: u64,       // repl_backlog->offset (server.h:1524-1525)
+    histlen: u64,           // repl_backlog->histlen (server.h:1523)
+    // repl_buffer_blocks as a COMPACTED segment table (A2): segment 0 is always
+    // the head, buf_len the count; trim shifts left. A relative table is
+    // canonical — the absolute slot position of a segment carries no meaning,
+    // and keeping it multiplied the explored space by the shift factor.
+    buf_len: u64,
+    seg_off: [u64; 9],      // replBufBlock.repl_offset (server.h:1262-1271)
+    seg_len: [u64; 9],      // replBufBlock.size/used (full blocks only here)
+    seg_pin: [u64; 9],      // replBufBlock.refcount
+    msgs_epoch: u64,        // appends in the current epoch (MSGS budget, design §2)
+    fsynced: u64,           // fsynced_reploff (server.h:2590)
+    paused: bool,           // failover write pause (replication.c:5592-5594)
+    // per-replica, master side (client fields, server.h:1666-1697)
+    rstate: [u64; 2],       // replstate collapsed (server.h:628-637)
+    ack: [u64; 2],          // repl_ack_off (server.h:1678)
+    aof_ack: [u64; 2],      // repl_aof_off (server.h:1679)
+    pin_seg: [i64; 2],      // ref_repl_buf_node as segment slot, -1 none (:630-635)
+    // per-replica, replica side
+    applied: [u64; 2],      // master->reploff, bytes applied (server.h:1675)
+    hstate: [u64; 2],       // repl_state collapsed (server.h:572-592)
+    h_epoch: [u64; 2],      // epoch of the replica's installed history
+    cached: [bool; 2],      // cached_master exists (replication.c:4719-4776)
+    // clients_waiting_acks (server.h:2663), one slot, one-shot (A10)
+    w_active: [bool; 1],
+    w_used: [bool; 1],
+    w_woff: [u64; 1],       // waiter target offset (client.woff, server.h:1697)
+    w_need: [u64; 1],       // numreplicas asked for
+    w_aof: [bool; 1],       // WAITAOF waiter
+}
+
+shared ev: Mutex<Ev> level 1 = Ev {
+    mro: 0,
+    epoch: 0,
+    epoch2: -1,
+    second_off: -1,
+    backlog_on: false,
+    backlog_off: 1,
+    histlen: 0,
+    buf_len: 0,
+    seg_off: [0; 9],
+    seg_len: [0; 9],
+    seg_pin: [0; 9],
+    msgs_epoch: 0,
+    fsynced: 0,
+    paused: false,
+    rstate: [RS_OFF; 2],
+    ack: [0; 2],
+    aof_ack: [0; 2],
+    pin_seg: [-1; 2],
+    applied: [0; 2],
+    hstate: [H_NONE; 2],
+    h_epoch: [0; 2],
+    cached: [false; 2],
+    w_active: [false; 1],
+    w_used: [false; 1],
+    w_woff: [0; 1],
+    w_need: [0; 1],
+    w_aof: [false; 1],
+};
+
+// fsynced_reploff_pending: the ONE cross-thread datum (redisAtomic,
+// server.h:2586-2588) — bio fsync thread writes, the event loop latches.
+shared fsync_pending: u64 = 0;
+
+// ghosts and unblock records (never read by transitions, only by claims)
+aux ghost_ackserved: [u64; 2] = [0; 2];  // max offset ever fed to r (C4b witness)
+aux acc2_max: u64 = 0;                   // max req_off accepted under epoch2 (C8 witness)
+aux pin_dropped: [bool; 2] = [false; 2]; // trim dropped r's pinned segment (C3a
+                                         // witness; only the trim_ignores_pin
+                                         // variant can set it)
+aux committed_max: u64 = 0;              // max w_woff over SATISFIED waiters (audit
+                                         // G2 witness: "offset a client was told is
+                                         // durably replicated", :4930-4944)
+
+// ---- master: THE event loop (every arm is one turn; see the process-structure note) -------------
+
+proc master daemon {
+    loop {
+        choose {
+            propagate => {
+                // replicationFeedSlaves → replBufWriterEnd (replication.c:673-771,
+                // :607-656); gated by the failover pause (recon §3.3, :5196-5206).
+                lock e = ev {
+                    if !e.paused && e.backlog_on && e.mro < MAXOFF
+                        && e.msgs_epoch < MSGS && e.buf_len < 9
+                    {
+                        let len: u64 = choose(1..(MAXHIST + 1));
+                        if e.mro + len <= MAXOFF {
+                            let t: u64 = e.buf_len;
+                            let empty: bool = t == 0;
+                            // block stamped repl_offset = mro + total_len + 1 (:539)
+                            e.seg_off[t as usize] = e.mro + 1;
+                            e.seg_len[t as usize] = len;
+                            // backlog ref installed when the buffer was empty (:639-648)
+                            e.seg_pin[t as usize] = if empty { 1 } else { 0 };
+                            e.buf_len = t + 1;
+                            e.mro += len;            // :617 joint update
+                            e.histlen += len;        // :618 joint update
+                            e.msgs_epoch += 1;
+                            // install references for ONLINE replicas that have none
+                            // (:623-637); they start consuming at the new tail
+                            for r in 0..REPLICAS {
+                                if e.rstate[r] == RS_ONLINE && e.pin_seg[r] < 0 {
+                                    e.pin_seg[r] = t as i64;
+                                    e.seg_pin[t as usize] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ghost => {
+                // no backlog and no slaves: the offset still advances by 1 with no
+                // bytes (replication.c:694-703) — recon gap G3, a distinct transition.
+                // Fires once per history (the mro == 0 gate): every claim about the
+                // backlog window is an equality of offset DIFFERENCES (C2), so a
+                // single ghost bump stands for any number of them; repeated bumps
+                // would only re-run identical relative arithmetic at higher bases.
+                lock e = ev {
+                    if !e.paused && !e.backlog_on && e.mro == 0 {
+                        e.mro += 1;
+                    }
+                }
+            }
+            wofpush => {
+                // a writer client registers a WAIT/WAITAOF waiter; woff is the offset
+                // right after its last propagated write (server.c:4544-4546,
+                // replication.c:4964-4994, :4998-5028).
+                lock e = ev {
+                    // one one-shot slot (A10): a used slot is never re-registered.
+                    // A WAIT/WAITAOF client exists only where replication traffic
+                    // does (backlog_on): with no slaves a waiter can only time out,
+                    // and the timeout arm is covered at every backlog_on point too
+                    let slot: usize = 0;
+                    let mut any_online_w: bool = false;
+                    for r in 0..REPLICAS {
+                        if e.rstate[r] == RS_ONLINE { any_online_w = true; }
+                    }
+                    if !e.w_active[slot] && !e.w_used[slot]
+                        && e.backlog_on && any_online_w
+                    {
+                        let need: u64 = choose(1..(REPLICAS as u64 + 1));
+                        let aofw: bool = choose(0..2) == 1;
+                        e.w_active[slot] = true;
+                        e.w_used[slot] = true;
+                        e.w_woff[slot] = e.mro;
+                        e.w_need[slot] = need;
+                        e.w_aof[slot] = aofw;
+                    }
+                }
+            }
+            trim => {
+                // incrementalTrimReplicationBacklog (replication.c:426-479).
+                lock e = ev {
+                    let h: u64 = e.histlen;
+                    let sl: u64 = e.seg_len[0];
+                    if e.backlog_on
+                        && h > MAXHIST                       // :430-431
+                        && e.buf_len > 1                     // one-block floor :434-435
+                        && sl <= h && h - sl > MAXHIST       // coverage bound :449-452
+                        && (trim_ignores_pin || e.seg_pin[0] == 1)
+                                                           // refcount gate :442-447
+                    {
+                        // drop the head (:453-471) and compact: segment 0 stays
+                        // the head (A2); replica pins shift with their segment
+                        for i in 0..8 {
+                            e.seg_off[i] = e.seg_off[i + 1];
+                            e.seg_len[i] = e.seg_len[i + 1];
+                            e.seg_pin[i] = e.seg_pin[i + 1];
+                        }
+                        e.seg_off[8] = 0;
+                        e.seg_len[8] = 0;
+                        e.seg_pin[8] = 0;
+                        e.buf_len -= 1;
+                        e.seg_pin[0] += 1;                   // backlog refs new head :467-468
+                        for r in 0..REPLICAS {
+                            if e.pin_seg[r] == 0 {
+                                // reachable only under trim_ignores_pin: the
+                                // replica's referenced bytes are gone
+                                aux { pin_dropped[r] = true; }
+                                e.pin_seg[r] = -1;
+                            } else if e.pin_seg[r] > 0 {
+                                e.pin_seg[r] -= 1;
+                            }
+                        }
+                        e.histlen = h - sl;                  // :459
+                        e.backlog_off = e.mro - (h - sl) + 1; // recompute :477-478
+                    }
+                }
+            }
+            free => {
+                // cron idle free (replication.c:5276-5303) → freeReplicationBacklog
+                // (:311-330): zero slaves (:312), backlog holds the last reference
+                // (:317-322); the free rotates the replid and clears id2 (:5301-5302).
+                lock e = ev {
+                    if e.backlog_on {
+                        let mut any_slave: bool = false;
+                        for r in 0..REPLICAS {
+                            if e.rstate[r] != RS_OFF || e.pin_seg[r] >= 0 {
+                                any_slave = true;
+                            }
+                        }
+                        if !any_slave {
+                            e.backlog_on = false;
+                            e.buf_len = 0;
+                            e.seg_off = [0; 9];
+                            e.seg_len = [0; 9];
+                            e.seg_pin = [0; 9];
+                            e.histlen = 0;
+                            e.backlog_off = e.mro + 1;
+                            e.epoch = if e.epoch + 1 < EPOCHS { e.epoch + 1 } else { e.epoch };
+                            e.epoch2 = -1;                    // clearReplicationId2 (:2152-2160)
+                            e.second_off = -1;
+                            e.msgs_epoch = 0;
+                            aux { acc2_max = 0; }
+                        }
+                    }
+                }
+            }
+            psync_decide => {
+                // syncCommand → masterTryPartialResynchronization
+                // (replication.c:1028-1144). The replica's offer is (cached replid,
+                // reploff + 1) (slaveTryPartialResynchronization :2986-2990); a replica
+                // without a cached master forces a full resync (the "?" PSYNC).
+                lock e = ev {
+                    let r: usize = choose(0..REPLICAS);
+                    if e.hstate[r] == H_HANDSHAKE && e.rstate[r] == RS_OFF
+                    {
+                        let req_epoch: u64 = e.h_epoch[r];
+                        let req_off: u64 = e.applied[r] + 1;
+                        let epoch_ok: bool = req_epoch == e.epoch
+                            || (e.epoch2 >= 0 && req_epoch == e.epoch2 as u64
+                                && (psync_no_epoch2_bound
+                                    || (req_off as i64) <= e.second_off));   // :1040-1042
+                        let window_ok: bool = e.backlog_on
+                            && (no_window_gate
+                                || (e.backlog_off <= req_off
+                                    && req_off <= e.backlog_off + e.histlen));  // :1067-1069
+                        if e.cached[r] && epoch_ok && window_ok {
+                            // accept: ONLINE (:1083-1089), then
+                            // addReplyReplicationBacklog pins the block containing the
+                            // offset (:875-945); with histlen == 0 it returns early
+                            // and pins nothing (:882-885) — the replica's ref is
+                            // installed on the next feed (:623-637).
+                            e.rstate[r] = RS_ONLINE;
+                            if e.histlen > 0 {
+                                let mut idx: i64 = -1;
+                                for i in 0..9 {
+                                    if (i as u64) < e.buf_len {
+                                        let so: u64 = e.seg_off[i];
+                                        let sl2: u64 = e.seg_len[i];
+                                        // first block whose end covers the offset
+                                        // (:928-934, right-inclusive per G1)
+                                        if idx < 0 && so <= req_off && req_off <= so + sl2 {
+                                            idx = i as i64;
+                                        }
+                                    }
+                                }
+                                if idx >= 0 {
+                                    e.pin_seg[r] = idx;
+                                    e.seg_pin[idx as usize] += 1;          // :937-940
+                                }
+                            }
+                            if req_epoch != e.epoch {
+                                aux { if req_off > acc2_max { acc2_max = req_off; } }
+                            }
+                            aux { if e.mro > ghost_ackserved[r] { ghost_ackserved[r] = e.mro; } }
+                        } else {
+                            // reject → full resync. syncCommand sets
+                            // WAIT_BGSAVE_START and creates the backlog in the SAME
+                            // turn (:1359-1370 → createReplicationBacklogIfNeeded
+                            // :388-401: new replid, id2 cleared, "no valid past
+                            // history"). Deviation D1 (header).
+                            e.rstate[r] = RS_WAIT_BGSAVE;
+                            if !e.backlog_on {
+                                e.epoch = if e.epoch + 1 < EPOCHS { e.epoch + 1 } else { e.epoch };
+                                e.epoch2 = -1;                 // :394, :2152-2160
+                                e.second_off = -1;
+                                e.backlog_on = true;
+                                e.backlog_off = e.mro + 1;     // :296
+                                e.histlen = 0;                 // :294
+                                e.msgs_epoch = 0;
+                                aux { acc2_max = 0; }
+                            }
+                        }
+                    }
+                }
+            }
+            bgsave_done => {
+                // updateSlavesWaitingBgsave (:2034-2142): the RDB is ready, the
+                // replica goes to SEND_BULK (disk) or waits its first ACK (socket) —
+                // collapsed to SEND_BULK.
+                lock e = ev {
+                    for r in 0..REPLICAS {
+                        if e.rstate[r] == RS_WAIT_BGSAVE && e.hstate[r] == H_TRANSFER {
+                            e.rstate[r] = RS_SEND_BULK;
+                        }
+                    }
+                }
+            }
+            fullsync_install => {
+                // sendBulkToSlave completion (:1880-1886) → replicaPutOnline
+                // (:1710-1735); replica-side install adopts the master's replid and
+                // offset and clears id2 (:2767-2793). Snapshot at the completion
+                // offset (abstraction A6). No buffer ref is installed here — the
+                // replica's ref lands on the next feed (:623-637), exactly as the
+                // ref_repl_buf_node == NULL path of replBufWriterEnd.
+                lock e = ev {
+                    let r: usize = choose(0..REPLICAS);
+                    if e.rstate[r] == RS_SEND_BULK && e.hstate[r] == H_TRANSFER {
+                        e.rstate[r] = RS_ONLINE;
+                        e.h_epoch[r] = e.epoch;
+                        e.applied[r] = e.mro;
+                        e.hstate[r] = H_CONNECTED;
+                        e.cached[r] = false;
+                        aux { if e.mro > ghost_ackserved[r] { ghost_ackserved[r] = e.mro; } }
+                    }
+                }
+            }
+            pause => {
+                // failoverCommand pauses writes so offsets stay comparable
+                // (replication.c:5592-5594, :5193-5206). Gated on a synced candidate
+                // existing: with no ONLINE replica the detect test (:5640) can never
+                // pass, so a pause there is only ever undone by failover_abort — a
+                // paused/unpaused cycle no claim can observe.
+                lock e = ev {
+                    if !e.paused {
+                        let mut any_online: bool = false;
+                        for r in 0..REPLICAS {
+                            if e.rstate[r] == RS_ONLINE { any_online = true; }
+                        }
+                        if any_online {
+                            e.paused = true;
+                        }
+                    }
+                }
+            }
+            detect => {
+                // updateFailoverStatus: exact-equality catch-up (:5640, :5658), then
+                // promotion via replicationUnsetMaster (:3725) → shiftReplicationId
+                // (:2163-2178) → disconnectSlaves (:3730).
+                lock e = ev {
+                    if e.paused {
+                        let mut synced: bool = false;
+                        for r in 0..REPLICAS {
+                            if e.rstate[r] == RS_ONLINE && e.ack[r] == e.mro {
+                                synced = true;
+                            }
+                        }
+                        if synced {
+                            e.epoch2 = e.epoch as i64;                    // :2163-2171
+                            e.second_off = (e.mro + 1) as i64;            // :2172
+                            e.epoch = if e.epoch + 1 < EPOCHS { e.epoch + 1 } else { e.epoch };
+                                                                          // :2173, saturation A3
+                            e.msgs_epoch = 0;
+                            aux { acc2_max = 0; }
+                            if !no_disconnect_on_install {
+                                for r2 in 0..REPLICAS {                   // :3730
+                                    e.rstate[r2] = RS_OFF;
+                                    if e.pin_seg[r2] >= 0 {
+                                        e.seg_pin[e.pin_seg[r2] as usize] -= 1;
+                                        e.pin_seg[r2] = -1;
+                                    }
+                                    e.hstate[r2] = H_CONNECT;
+                                    e.cached[r2] = true;
+                                }
+                            }
+                            e.paused = false;
+                        }
+                    }
+                }
+            }
+            getack => {
+                // beforeSleep broadcasts REPLCONF GETACK through the propagation
+                // path when a WAIT is pending (server.c:2075-2078 →
+                // sendGetackToReplicas :1971-1977): it advances mro AND the
+                // backlog like any propagated command — the tight race of recon
+                // §3.3. Suppressed while paused.
+                lock e = ev {
+                    if !e.paused && e.backlog_on && e.mro < MAXOFF
+                        && e.msgs_epoch < MSGS && e.buf_len < 9
+                    {
+                        let mut any_waiter: bool = false;
+                        if e.w_active[0] { any_waiter = true; }
+                        if any_waiter {
+                            let t: u64 = e.buf_len;
+                            let empty: bool = t == 0;
+                            e.seg_off[t as usize] = e.mro + 1;
+                            e.seg_len[t as usize] = 1;
+                            e.seg_pin[t as usize] = if empty { 1 } else { 0 };
+                            e.buf_len = t + 1;
+                            e.mro += 1;              // :617 via the same writer path
+                            e.histlen += 1;          // :618
+                            e.msgs_epoch += 1;
+                            for r in 0..REPLICAS {
+                                if e.rstate[r] == RS_ONLINE && e.pin_seg[r] < 0 {
+                                    e.pin_seg[r] = t as i64;
+                                    e.seg_pin[t as usize] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            wait_satisfy => {
+                // processClientsWaitingReplicas (replication.c:5051-5130): count
+                // ONLINE replicas acked past woff (:4930-4944); a WAITAOF waiter
+                // also requires the local fsync to have reached it (:5103-5105,
+                // :4947-4961).
+                lock e = ev {
+                    let s: usize = 0;
+                    if e.w_active[s] {
+                        let mut count: u64 = 0;
+                        for r in 0..REPLICAS {
+                            if e.rstate[r] == RS_ONLINE && e.ack[r] >= e.w_woff[s] {
+                                count += 1;
+                            }
+                        }
+                        if count >= e.w_need[s]
+                            && (!e.w_aof[s] || e.fsynced >= e.w_woff[s])
+                        {
+                            e.w_active[s] = false;
+                            // a satisfied WAIT commits its offset (audit G2)
+                            aux { if e.w_woff[s] > committed_max { committed_max = e.w_woff[s]; } }
+                        }
+                    }
+                }
+            }
+            fsync_latch => {
+                // beforeSleep latches the pending fsync offset (server.c:2115-2118,
+                // aof.c:4136-4138).
+                lock e = ev {
+                    let p: u64 = load fsync_pending;
+                    if e.fsynced < p {
+                        e.fsynced = p;
+                    }
+                }
+            }
+            bio_pend => {
+                // the AOF bio fsync thread publishes its completed offset
+                // (store bio.c:333; the offset is captured at job-creation time,
+                // aof.c:1253, so it lags the current mro — see A14, review M2).
+                // The thread is not the event loop, but the
+                // store is atomic and the event loop's turns are too, so the
+                // interleavings of the store against turns are exactly the
+                // interleavings of this arm against the other arms (A14); the
+                // store targets fsync_pending, never the mutex's fields.
+                lock e = ev {
+                    let m: u64 = e.mro;
+                    if e.w_active[0] && e.w_aof[0] && load fsync_pending < m {
+                        store fsync_pending = m;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- streamer: the replica's own agency (handshake, delivery, apply, ack, link loss) -------------
+
+proc streamer[r in 0..REPLICAS] daemon {
+    // Audit-G1 repair: the handshake states have exactly ONE productive arm
+    // each (every other arm's guard is false there — evaluating it was a pure
+    // lock take/release, a no-op step). This proc forces that arm per state
+    // instead of offering the full choose: a no-op step changes nothing, so
+    // the forced form reaches exactly the same states, but it removes the two
+    // fairness artifacts the plain choose imported (G1's broken
+    // handshake_progress, engine report "no `fair` line settles this"):
+    //   (a) branch avoidance — a fair behavior could prefer no-op arms for
+    //       ever and never take handshake_step/transfer_step;
+    //   (b) scheduler starvation — no-op spins kept taking the one `ev`
+    //       mutex, so the master was "able again and again, never for good".
+    // (b) is additionally answered by `fair strong streamer;` below: in
+    // reality the replica is a SEPARATE redis server with its own event loop
+    // — no turn of the master's loop can defer it (replicaPutOnline runs
+    // independently of the replica's spins, :1880-1886, :2034-2142) — and the
+    // shared mutex is only the D5 fold's artifact, so strong fairness here
+    // states the process separation the fold abstracted, nothing more. The
+    // master needs no fair line for C7: from HANDSHAKE/TRANSFER the streamer's
+    // forced step alone reaches CONNECTED|CONNECT (the abort exits are the
+    // cron timeouts, :5154-5170, and the error funnel :3546-3560).
+    loop {
+        lock e = ev {
+            if e.hstate[r] == H_NONE {
+                // REPLICAOF: a never-connected replica begins (replicationSetMaster
+                // :3652-3700).
+                e.hstate[r] = H_CONNECT;
+            } else if e.hstate[r] == H_CONNECT && e.rstate[r] == RS_OFF {
+                // the handshake chain collapses to one step (recon §5.8): CONNECT →
+                // HANDSHAKE, where the PSYNC offer is written
+                // (slaveTryPartialResynchronization :2986-2996).
+                e.hstate[r] = H_HANDSHAKE;
+            } else if e.hstate[r] == H_HANDSHAKE {
+                // syncWithMaster (:3165-3567). Every step LEAVES the handshake:
+                // the master's decision arrived (+CONTINUE → resurrect and adopt
+                // the advertised id, :3077-3114, :4820-4864; full resync → TRANSFER,
+                // readSyncBulkPayload :2340-2826), or the attempt aborts to CONNECT
+                // (error funnel :3546-3560, cancelReplicationHandshake :3623-3650,
+                // cron timeouts :5154-5170).
+                if e.rstate[r] == RS_ONLINE {
+                    // +CONTINUE: resurrect and adopt the advertised id
+                    // (:3077-3114, :4820-4864)
+                    e.hstate[r] = H_CONNECTED;
+                    e.h_epoch[r] = e.epoch;
+                    e.cached[r] = false;
+                } else if e.rstate[r] == RS_WAIT_BGSAVE {
+                    e.hstate[r] = H_TRANSFER;
+                } else {
+                    e.hstate[r] = H_CONNECT;  // abort/timeout, retry
+                }
+            } else if e.hstate[r] == H_TRANSFER {
+                // abort mid-transfer (same funnel as above; the RDB transfer itself
+                // is recon §5.5).
+                e.hstate[r] = H_CONNECT;
+                e.rstate[r] = RS_OFF;
+            } else {
+                choose {
+                    apply => {
+                        // Delivery + apply, folded (A16): the socket is instantaneous
+                        // (delivery granularity is content, recon §5.1; read/apply lag,
+                        // networking.c:3949-3951, is the gap between mro and applied,
+                        // which the single-byte steps below realize in full), so
+                        // commandProcessed (networking.c:3666-3702) advances applied
+                        // toward mro — one byte, or the whole served tail. Sub-replicas
+                        // are fed the same bytes verbatim (:3695). ghost_ackserved is
+                        // the serve-point itself (:875-945): whatever is written is
+                        // served to an ONLINE replica in the same turn.
+                        if e.rstate[r] == RS_ONLINE && e.hstate[r] == H_CONNECTED
+                            && e.applied[r] < e.mro
+                        {
+                            aux { if e.mro > ghost_ackserved[r] { ghost_ackserved[r] = e.mro; } }
+                            let jump: bool = choose(0..2) == 1;
+                            e.applied[r] = if jump { e.mro } else { e.applied[r] + 1 };
+                        }
+                    }
+                    ack => {
+                        // REPLCONF ACK reports the applied offset (replicationSendAck
+                        // :4678-4695); the master latches with max (:1567-1568), FACK
+                        // likewise (:1572-1573). ack_overwrite mutates the latch to take any
+                        // replayed/stale value (design §6).
+                        if e.rstate[r] == RS_ONLINE && e.hstate[r] == H_CONNECTED {
+                            let ap: u64 = e.applied[r];
+                            if ack_overwrite {
+                                let x: u64 = choose(0..(MAXOFF + 1));
+                                e.ack[r] = if x < ap { x } else { ap };
+                            } else if e.ack[r] < ap {
+                                e.ack[r] = ap;
+                            }
+                            // FACK rides the same message (:1569-1573): the replica's
+                            // fsynced offset is taken as the applied one (A13) — every
+                            // claim reads only the aof_ack <= ack bound and the latch's
+                            // monotonicity, which the riding value realizes exactly.
+                            e.aof_ack[r] = e.ack[r];
+                        }
+                    }
+                    disconnect => {
+                        // link loss at any yield on an established link (recon §5.14):
+                        // the master frees the replica's buffer ref
+                        // (freeReplicaReferencedReplBuffer :482-495 — its opportunistic
+                        // trim is the backlogmgr arm) and the replica parks the master
+                        // (replicationCacheMaster :4719-4776), then retries from CONNECT.
+                        if e.hstate[r] == H_CONNECTED {
+                            e.rstate[r] = RS_OFF;
+                            if e.pin_seg[r] >= 0 {
+                                e.seg_pin[e.pin_seg[r] as usize] -= 1;
+                                e.pin_seg[r] = -1;
+                            }
+                            e.cached[r] = true;
+                            e.hstate[r] = H_CONNECT;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// G1 (see the streamer header note): the replica's event loop is a separate
+// process in reality; the D5 fold's shared mutex must not be able to starve
+// it. Strong fairness = "moves whenever repeatedly able", exactly the process
+// separation the fold abstracted (claims.md "A process that waits for ever").
+fair strong streamer;
+
+// ---- the invariant ladder (declaration order = lemma consumption order, cookbook §3) --------------
+
+// hygiene bounds the induction needs (cookbook §3; same role as raft's
+// log_len_bounded): offsets and the segment table stay inside their schema.
+lemma mro_bounded: ev.mro <= MAXOFF;
+
+// FINAL CLAIM C1 (replication.c:617, :699, :823; epoch boundaries :2780,
+// :2163-2178): the offset never decreases, and increases stay inside one epoch.
+// The model's lattice never demotes (single-node primary), so the design's
+// full_sync_install disjunct is unnecessary here — deviation note D2/D4.
+transition mro_monotone:
+    ev.mro >= old.ev.mro && (ev.mro == old.ev.mro || ev.epoch == old.ev.epoch);
+
+// FINAL CLAIM C2 (create :296-297, feed :617-618, trim :477-478): the
+// load-bearing arithmetic lemma of the backlog window.
+lemma backlog_window:
+    !ev.backlog_on || ev.backlog_off + ev.histlen == ev.mro + 1;
+
+// ---- prove-tier schema lemmas (added after prove attempt 3 left 10 claims
+// not-inductive over unreachable states; each rules out a class of those
+// states and is itself a plain invariant of the cited paths) -----------------
+
+// The proc-local snapshots never exceed the atomics they were read from
+// (bio.c:333 monotone store, server.c:2115-2118 latch; mro_monotone).
+lemma local_fsync: master.p <= fsync_pending && fsyncer.m <= ev.mro;
+
+// Enum and epoch schema (server.h:628-637, :572-592; shiftReplicationId
+// :2163-2178 — epoch2 is the immediately previous epoch, saturation A3
+// aside; id2 and its offset are set and cleared together :2152-2160).
+lemma enum_schema:
+    ev.epoch < EPOCHS
+        && (ev.epoch2 < 0 || (ev.epoch2 as u64) <= ev.epoch)
+        && ((ev.epoch2 < 0) == (ev.second_off < 0))
+        && (ev.second_off < 0 || ev.second_off >= 1)
+        && (forall r in 0..REPLICAS {
+            ev.rstate[r] <= 3 && ev.hstate[r] <= 4 && ev.h_epoch[r] < EPOCHS
+        });
+
+// Buffer/backlog schema (create :294-297, feed :539/:617-618, trim :477-478,
+// free :311-330): every appended block carries len >= 1, so the block count
+// never exceeds the offset; a freed backlog leaves zeroed tables; the backlog
+// offset stays inside [1, mro+1].
+lemma buf_schema:
+    ev.buf_len <= ev.mro
+        && (ev.backlog_on || (ev.histlen == 0 && ev.buf_len == 0))
+        && (ev.buf_len > 0 || ev.histlen == 0)
+        && (!ev.backlog_on || (ev.backlog_off >= 1 && ev.backlog_off <= ev.mro + 1));
+
+// An ONLINE replica implies a live backlog (accept requires the window
+// :1067-1069; the full-sync path creates it in the same turn :1359-1370; the
+// idle free asserts zero slaves :312). An invariant, not a lemma (audit G3):
+// `danger check` does not read lemmas (E3), so the exhaust tier must see this
+// itself; the prove ladder consumes either form.
+invariant online_backlog:
+    forall r in 0..REPLICAS { ev.rstate[r] != RS_ONLINE || ev.backlog_on };
+
+// A master-side OFF replica holds no buffer reference
+// (freeReplicaReferencedReplBuffer :482-495, disconnectSlaves :3730). An
+// invariant, not a lemma (audit G3): a disconnect that kept its pin would
+// block every later trim at the refcount gate (:445-447) and trip the idle
+// free's zero-slaves assert (:312) — the exhaust tier must judge that itself.
+invariant pin_off:
+    forall r in 0..REPLICAS { ev.rstate[r] != RS_OFF || ev.pin_seg[r] < 0 };
+
+// A CONNECTED replica is ONLINE on the master (link loss and promotion both
+// reset the pair in one turn :4719-4776, :3730).
+lemma connected_online:
+    forall r in 0..REPLICAS { ev.hstate[r] != H_CONNECTED || ev.rstate[r] == RS_ONLINE };
+
+// Offset chain (serve :875-945, commandProcessed networking.c:3666-3702,
+// honest ACK :4678-4695; rdoff folded per A16).
+lemma ghost_le_mro: forall r in 0..REPLICAS { ghost_ackserved[r] <= ev.mro };
+lemma applied_le_ghost: forall r in 0..REPLICAS { ev.applied[r] <= ghost_ackserved[r] };
+lemma applied_le_mro: forall r in 0..REPLICAS { ev.applied[r] <= ev.mro };
+lemma ack_le_applied: forall r in 0..REPLICAS { ev.ack[r] <= ev.applied[r] };
+lemma aof_le_ack: forall r in 0..REPLICAS { ev.aof_ack[r] <= ev.ack[r] };
+
+// A pinless ONLINE replica is exactly at the head of the stream: any mro
+// advance installs its ref in the same turn (:623-637), and an accept with an
+// empty backlog pins nothing because there is nothing to send (:882-885).
+lemma online_pinless_at_mro:
+    forall r in 0..REPLICAS {
+        !(ev.rstate[r] == RS_ONLINE && ev.pin_seg[r] < 0)
+            || ev.applied[r] == ev.mro
+    };
+
+// Segment layout (stamp :539, append :617-618, trim :453-478): the last
+// block ends exactly at mro+1; consecutive blocks are adjacent; every block
+// in the window has len >= 1 and lies inside [backlog_off, mro+1]; block
+// offsets are monotone in slot order.
+lemma seg_tail_end:
+    !(ev.backlog_on && ev.buf_len > 0)
+        || ev.seg_off[(ev.buf_len - 1) as usize] + ev.seg_len[(ev.buf_len - 1) as usize]
+            == ev.mro + 1;
+lemma seg_adjacent:
+    forall i in 0..8 {
+        !((i as u64) + 1 < ev.buf_len)
+            || ev.seg_off[i] + ev.seg_len[i] == ev.seg_off[i + 1]
+    };
+lemma seg_head:
+    !(ev.backlog_on && ev.buf_len > 0) || ev.seg_off[0] == ev.backlog_off;
+lemma seg_window:
+    (forall i in 0..9 {
+        !((i as u64) < ev.buf_len)
+            || (ev.seg_len[i] >= 1 && ev.seg_off[i] >= ev.backlog_off
+                && ev.seg_off[i] + ev.seg_len[i] <= ev.mro + 1)
+    })
+        && (forall i in 0..9 {
+            forall j in 0..9 {
+                !((i as u64) <= (j as u64) && (j as u64) < ev.buf_len)
+                    || ev.seg_off[i] <= ev.seg_off[j]
+            }
+        });
+
+// A replica pin sits below its cursor (accept covers the offered offset
+// :928-934; a feed-time ref lands on the block the replica is about to read
+// :623-637 — see online_pinless_at_mro).
+lemma pin_below_cursor:
+    forall r in 0..REPLICAS {
+        ev.pin_seg[r] < 0 || ev.seg_off[ev.pin_seg[r] as usize] <= ev.applied[r] + 1
+    };
+
+// Refcount discipline (install :630-635, :937-940, handover :467-468, free
+// assert :317-322): a pin never sits past the tail; a segment's refcount is
+// exactly the backlog reference plus the replica pins on it.
+lemma pin_window_upper:
+    forall r in 0..REPLICAS { ev.pin_seg[r] < 0 || (ev.pin_seg[r] as u64) < ev.buf_len };
+lemma pin_exact:
+    forall i in 0..9 {
+        ev.seg_pin[i]
+            == (if ev.backlog_on && ev.buf_len > 0 && i == 0 {
+                    1
+                } else {
+                    0
+                })
+                + (if ev.pin_seg[0] == i as i64 { 1 } else { 0 })
+                + (if REPLICAS == 2 && ev.pin_seg[1] == i as i64 { 1 } else { 0 })
+    };
+
+// Waiter auxiliaries stay inside their schema (waitCommand :4964-4994 — need
+// is at most the replica count; woff is the offset after the client's last
+// write server.c:4544-4546; the timeout/satisfy replies count ONLINE
+// replicas :4930-4944).
+lemma wait_schema:
+    ev.w_need[0] <= REPLICAS && ev.w_need[0] >= 1 && ev.w_woff[0] <= ev.mro;
+
+// hygiene bounds the induction needs (cookbook §3; same role as raft's
+// log_len_bounded): offsets and the segment table stay inside their schema.
+lemma buf_bounded:
+    ev.buf_len <= MAXOFF && (ev.buf_len > 0 || ev.histlen == 0);
+lemma fsync_bounded: fsync_pending <= ev.mro && ev.fsynced <= fsync_pending;
+
+// C3 hygiene: a segment's refcount is the backlog plus at most REPLICAS pins
+// (:630-635 install, :937-940 accept, :467-468 handover).
+lemma pin_count_bounded:
+    forall i in 0..9 { ev.seg_pin[i] <= 3 };
+
+// FINAL CLAIM C3a (refcount gate :442-447, pin install :630-635, :937-940, free
+// assert :317-322, cron sanity :5308-5315): a pinned segment is never trimmed
+// or freed out from under a replica. (An invariant, not a lemma: recon lists C3
+// among the final claims, and `expect => violates` names claims only.)
+invariant pin_protects:
+    forall r in 0..REPLICAS {
+        !pin_dropped[r]
+            && (ev.pin_seg[r] < 0 || (ev.pin_seg[r] as u64) < ev.buf_len)
+    };
+
+// FINAL CLAIM C5 (latch :1567-1573, send side :4678-4695, rdoff >= applied
+// networking.c:3949-3951): the honesty lemma — stated about honest replicas
+// only; recon G2 (no master-side bound check) is named in header A4.
+lemma ack_bounded:
+    forall r in 0..REPLICAS {
+        ev.ack[r] <= ev.mro && ev.aof_ack[r] <= ev.ack[r]
+            && ev.ack[r] <= ev.applied[r] && ev.applied[r] <= ev.mro
+    };
+
+// FINAL CLAIM C5b (:1567-1568, :1572-1573; reconnect persistence per A5):
+// per replica, both ack latches never decrease.
+transition ack_monotone:
+    forall r in 0..REPLICAS {
+        ev.ack[r] >= old.ev.ack[r] && ev.aof_ack[r] >= old.ev.aof_ack[r]
+    };
+
+// FINAL CLAIM C4 (gates :1040-1069; boundary per recon G1; pin protection via
+// pin_protects): an ONLINE replica is on the served chain, its next byte is
+// still inside the backlog window, and its pin sits at or below its cursor.
+invariant psync_sound:
+    forall r in 0..REPLICAS {
+        ev.rstate[r] != RS_ONLINE
+            || ((ev.h_epoch[r] == ev.epoch
+                    || (ev.epoch2 >= 0 && ev.h_epoch[r] == ev.epoch2 as u64))
+                && ev.backlog_off <= ev.applied[r] + 1
+                && (ev.pin_seg[r] < 0
+                    || ev.seg_off[ev.pin_seg[r] as usize] <= ev.applied[r] + 1))
+    };
+
+// FINAL CLAIM C4b (addReplyReplicationBacklog :875-945): nothing is served
+// that was never written, and a replica never applies past what it was served.
+// Contiguity of the served range [applied+1, ghost_ackserved] is by
+// construction of deliver (rdoff advances from the applied position without
+// gaps) — the segment-table detail of which block held which byte is A2.
+invariant served_is_prefix:
+    forall r in 0..REPLICAS {
+        ghost_ackserved[r] <= ev.mro && ev.applied[r] <= ghost_ackserved[r]
+    };
+
+// FINAL CLAIM C6 (:5051-5130, :5103-5105, server.c:2115-2118): any unblock of
+// the waiter met its need with the true ONLINE count of that turn, and a
+// WAITAOF waiter's local fsync had reached woff. Transition form: the
+// condition is evaluated on the pre-step state of the unblock itself, so no
+// persistent reply record is needed (an earlier aux record multiplied every
+// downstream state by its combinations — the HINT run's "bounded-quantity
+// leak"). The reply value IS the count by construction (:4930-4944 computes
+// it in the same turn), so reply == count needs no witness; what the claim
+// pins is the GATE: count >= need and the fsync condition.
+transition wait_sound:
+    !(old.ev.w_active[0] && !ev.w_active[0])
+        || (((0..REPLICAS).filter(|r| old.ev.rstate[*r] == RS_ONLINE
+                    && old.ev.ack[*r] >= old.ev.w_woff[0]).count() as u64)
+                >= old.ev.w_need[0]
+            && (!old.ev.w_aof[0] || old.ev.fsynced >= old.ev.w_woff[0]));
+
+// FINAL CLAIM (audit G2 — failover SAFETY was unclaimed; equality gate
+// replication.c:5640, :5658, the WAIT count :4930-4944, promotion :2163-2178
+// via :3725): a promotion never strands an offset a satisfied WAIT committed —
+// of the pre-promotion turn's ONLINE replicas, at least one had acked
+// committed_max. Sound by the detect gate itself (some ONLINE replica has
+// ack == mro, and committed_max <= mro by wait_schema + C1), which is exactly
+// the mechanism the claim exists to pin: a detect that dropped or inverted the
+// equality gate (the audit's undecided mutants at the detect arm) breaks it.
+// The antecedent is ANY unpause turn, not the audit's (epoch advanced) form:
+// epoch can saturate (A3) on a promotion, and with the abort arm dropped (A13)
+// an unpause IS a detect turn.
+transition failover_preserves_committed:
+    !(old.ev.paused && !ev.paused)
+        || (((0..REPLICAS).filter(|r| old.ev.rstate[*r] == RS_ONLINE
+                    && old.ev.ack[*r] >= old.committed_max).count() as u64) >= 1);
+
+// FINAL CLAIM C8 (shiftReplicationId :2172, gate :1040-1042, replica-side
+// setter :3108-3110 — both setters, recon G4, deviation D2): the selection
+// offset stays within one of the written offset, and nothing was ever accepted
+// under replid2 past it (acc2_max witnesses every epoch2 accept since the id
+// was set).
+invariant epoch_chain:
+    ev.epoch2 < 0
+        || ((ev.second_off as u64) <= ev.mro + 1 && acc2_max <= ev.second_off as u64);
+
+// FINAL CLAIM C9 (install :2767-2793; force-disconnect before install
+// :2314-2327 and at promotion :3730): a connected replica's history is on
+// the currently served chain — no state serves a new dataset under an old id.
+// Vacuity note (audit G7): in the BASE model the guard is UNTRIGGERED
+// (CONNECTED ⟹ h_epoch == epoch always; the failing direction is variant-only
+// by construction, D3), so a base "ok" is vacuous — the claim is covered by
+// the no_disconnect_on_install variant on `model variant3` (@189,122).
+invariant connected_consistent:
+    forall r in 0..REPLICAS {
+        ev.hstate[r] != H_CONNECTED
+            || (ev.h_epoch[r] == ev.epoch
+                || (ev.epoch2 >= 0 && ev.h_epoch[r] == ev.epoch2 as u64))
+    };
+
+// FINAL CLAIM C7 (syncWithMaster :3165-3567, error funnel :3546-3560, cron
+// timeouts :5154-5170): every handshake state has an exit. Weak fairness on
+// the procs; the writer crashing is outside fairness (design §5) and
+// unnecessary — the decide/abort arms need no writes.
+property handshake_progress for r in 0..REPLICAS:
+    (ev.hstate[r] == H_HANDSHAKE || ev.hstate[r] == H_TRANSFER)
+        leads_to (ev.hstate[r] == H_CONNECTED || ev.hstate[r] == H_CONNECT);
+
+// ---- accepted audit gaps (each kept with its reason; details in
+// ---- port/logs/replication-repair-summary.md) ---------------------------------------------------
+//
+// G3-cached (spurious `cached` enabling a partial-resync offer reality would
+//   force full, :2986-2990): the audit's suggested cached_on_chain invariant
+//   is FALSIFIABLE BY LEGAL BEHAVIOR — the idle free (:5276-5303) and
+//   create-time (:388-401) rotations fire while a disconnected replica is
+//   cached, moving epoch past its h_epoch; the stale cached master then
+//   simply fails the :1040-1042 gate and full-resyncs, which the model
+//   already checks. No sound equality-lattice claim distinguishes a spurious
+//   cached from a legal one (a never-connected replica's h_epoch coincides
+//   with the initial epoch), and the byte-safety net (psync_sound) holds
+//   regardless — the mutant adds unrealistic-but-legal schedules only.
+// G4 (replid reuse at epoch saturation; the :5287-5299 stale-history class):
+//   accepted by scope. It needs (a) EPOCHS saturation (A3), (b) REPLICAS = 2
+//   (beyond the default gate), and (c) is invisible under the byte
+//   abstraction (A1). A faithful incarnation counter cannot be bounded here:
+//   at saturated epoch the detect → reconnect → detect cycle rotates forever,
+//   so a non-saturating incarnation is infinite state, and a saturating one
+//   cannot distinguish the confused accept. Scoped to the two-master failover
+//   follow-up together with psync_no_epoch2_bound (accept below).
+// G5 (failover PROGRESS; abort arm dropped per A13): accepted by reference —
+//   pause liveness is owned by the failover subsystem's model
+//   (redis_failover.dg MFBoundedPause, which carries both exits, the MF
+//   timeout :4945-4950 and wall-clock expiry networking.c:5769-5787, under
+//   its A17 paused-branch isolation). Adding failover_completes here would
+//   need a forced detect/abort choice that deletes the catch-up window
+//   (:5640) the safety claims exercise. Recon §3.3 erratum (audit G5): at
+//   this pin GETACK IS pause-gated (server.c:2075, comment :2070-2074); the
+//   model's !e.paused getack gate is faithful.
+
+// ---- expectations (design §6) -------------------------------------------------------------------
+
+accept psync_no_epoch2_bound: "unwitnessable on a single-history lattice: detect promotes and disconnects in one turn (replication.c:3725, :3730), so req_off = applied+1 <= second_off by construction; the witness also needs post-promotion ghost writes (:694-700), which A13's mro == 0 gate excludes; needs the two-master chain-switch extension (failover follow-up)";
+
+expect [] => pass;
+expect [trim_ignores_pin] => violates pin_protects;
+expect [ack_overwrite] => violates ack_monotone;
+// psync_no_epoch2_bound carries NO expect (review M1): the mutant is
+// unwitnessable in the single-history lattice — detect promotes and
+// disconnects in one turn (shiftReplicationId replication.c:3725,
+// disconnectSlaves :3730), so any replica of this master offers
+// req_off = applied+1 <= mro_promo+1 = second_off by construction, and the
+// replid2 bound (:1040-1042) bites only for foreign-history offers, which the
+// model excludes. Design §6's row for this variant is validated by argument
+// (verdict rows above; port/logs/replication-prove-summary.md), not by
+// witness; making it witnessable needs the two-master chain-switch extension
+// scoped to the failover follow-up.
+expect [no_window_gate] => violates psync_sound;
+expect [no_disconnect_on_install] model variant3 => violates connected_consistent;
+
+// ---- author-lane report ---------------------------------------------------------------------------
+// Complete verdict table, run inventory and per-claim status:
+// port/logs/replication-prove-summary.md. Short form: the model is authored to
+// the design (params/state/procs/transitions/ladder + .proof seed); the smoke
+// gate is INCOMPLETE at 250k because the reachable cross-product at minimal
+// mechanism-preserving params exceeds 3*10^6 states; four claims are settled
+// by induction (prove lane, all params); four of five variants produce their
+// designed violation, the fifth is provably witness-free in this model.
+//
+// ---- repair-lane report (2027-01-01, review docs/review/replication.md
+// ---- APPROVE-WITH-NITS M1-M4/L1-L8/I1-I3, audit docs/audit/replication.md
+// ---- WEAK G1-G7; full record port/logs/replication-repair-summary.md) ------
+// Review: M1 expect→accept (below), M2/M3/A14/A6 citations+notes, M4 = D7,
+// L1-L8 re-cited, design §5 annotated. Audit: G1 streamer forced-arm
+// restructure + fair strong streamer (zero state change, kills the no-op
+// churn/avoidance artifacts — probe-verified); G2 = committed_max +
+// failover_preserves_committed; G3 = pin_off/online_backlog promoted to
+// invariants, cached half accepted; G4/G5 accepted with stated reasons; G6 =
+// model repl2 + focused runs; G7 = accept line + vacuity note.
+// Post-repair full exhaust, default params (port/logs/replication-20270101T151355Z.out):
+//   RESULT: PASS, 20,820,284 states, 16 of 16 claims settled
+//   — handshake_progress HOLDS (triggered in 9,125,210 states; the G1 cycle
+//   is gone), failover_preserves_committed / online_backlog / pin_off
+//   exhaust-verified, connected_consistent vacuous in base as designed (D3;
+//   variant-covered), every pre-repair claim re-settled UNCHANGED in text.
+//   The restructure cut the explored graph 158.2M → 20.8M states (no-op
+//   churn edges removed).
+// Variant re-witness post-repair: trim_ignores_pin BROKEN pin_protects
+// @26,450; ack_overwrite BROKEN ack_monotone @20,000; no_window_gate BROKEN
+// psync_sound @342,520; no_disconnect_on_install BROKEN connected_consistent
+// @37,716 (model variant3); psync_no_epoch2_bound carries the accept below.
+// Induction re-confirmation of the four proved claims on this file stays
+// with the prove/record lane (review I1).

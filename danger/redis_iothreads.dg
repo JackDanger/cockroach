@@ -1,0 +1,1201 @@
+// Redis threaded I/O — the main<->io-thread client handoff protocol — modeled in Danger.
+// Target pin: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd (`valkey/` checkout).
+// Provenance: modeled against redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0 (`redis/`
+// checkout), which remains the design of record for every mechanism below. Valkey drift is
+// assessed in docs/recon/iothreads-valkey-drift.md: valkey's io_threads.c (renamed from
+// redis's iothread.c) is a DIFFERENT design — main-owned clients + lock-free job queues,
+// no pause/resume protocol, no 8-list handoff ring, no event notifiers — so every
+// io_threads.c/server.h/networking.c/server.c/replication.c LINE NUMBER in the citation
+// list below is a (redis@2c5cf6d line); only the path rename is applied. The threads_mngr.c
+// citations below WERE renumbered and verified against valkey (tagged "valkey lines").
+// Recon: docs/recon/iothreads.md · Design: docs/design/iothreads.md (params, state, procs,
+// invariant ladder L1-L7, variants). Brief: port/briefs/iothreads.txt.
+//
+// Modeled (every transition cites the C):
+//
+//   the 8-list handoff ring       io_threads.c:22-28 (main side), server.h:1819-1824 (io side):
+//                                 main_pend2io[t] -> pend[t] -> proc[t] -> managed[t] ->
+//                                 pend2main[t] -> main_pend[t] -> main_proc[t] -> process ->
+//                                 back to main_pend2io[t]. Lists are compacted arrays + len
+//                                 (lmgr idiom) inside one Mutex<Proto>: guard data is plain,
+//                                 so each critical section (join / pop+process / move) folds
+//                                 into ONE explorer step — the fused-critical-section idiom.
+//   fan-out (main -> io)          sendPendingClientsToIOThreadIfNeeded io_threads.c:592-617
+//                                 (mutex join :605-608, elided trigger :615) and
+//                                 processClientsFromMainThread :801-870 (drain :802-804,
+//                                 flag assert :813, link :820-822, re-enable :834-835,
+//                                 drain-complete assert :868).
+//   fan-in (io -> main)           enqueuePendingClientsToMainThread :116-145 (staging flush
+//                                 :131-133, READ|WRITE clear :134, unlink/link :136-138),
+//                                 sendPendingClientsToMainThreadIfNeeded :31-52 (mutex join
+//                                 :36-40, elided trigger :47-50), processClientsFromIOThread
+//                                 :628-742 (join :630-632, one-at-a-time pop :655-658,
+//                                 assert :661, running_tid=MAIN :665, free :677, keep
+//                                 :711, replica stays :717, return :725-726).
+//   wakeup elision + re-drains    IOThreadBeforeSleep :872-907 (running=0 :894 then re-drain
+//                                 :896) vs main beforeSleep server.c:2126-2140 (running=0
+//                                 :2135 then re-poll :2138); afterSleep stores running=1
+//                                 (io_threads.c:914, server.c:2256). The running read and the
+//                                 notifier store stay OUTSIDE the proto lock as separate
+//                                 atomic steps — the elision race windows live between them.
+//   pause/resume handshake        pauseIOThreadsRange :425-457 (count++ :434, PAUSING :442,
+//                                 notifier :445, spin :452-454), handlePauseAndResume
+//                                 :486-500 (PAUSED :491, spin :493-494, UNPAUSED :496),
+//                                 resumeIOThreadsRange :459-484 (count-- :466, RESUMING :475,
+//                                 spin :476-478); nesting counter PausedIOThreads[] :422.
+//   replica pending_read          readQueryFromClient gate networking.c:4073-4078, replica
+//                                 return putReplicasInPendingClientsToIOThreads
+//                                 replication.c:153-198 (:186-190 checks).
+//   ThreadsManager barrier        ThreadsManager_runOnThreads threads_mngr.c:78-107 (valkey
+//                                 lines; test-and-set :113-119, stores :85-93, tgkill :96-99,
+//                                 wait :132-155, cleanups :157-163) + invoke_callback :121-130
+//                                 as an async signal-handler proc. Valkey keeps this design
+//                                 verbatim but with C11 relaxed stdatomic ops in place of
+//                                 redisAtomic seq_cst (threads_mngr.c:47-49, :115, :126, :148
+//                                 — valkey lines).
+//
+// Hand-rolled memory-ordering abstractions (brief rule — named, kept):
+//   1. `paused_w`, `running`, `notif_*`, `pend_read`, ThreadsManager globals are seq_cst
+//      Danger atomics (atomicGet/SetWithSync, atomicvar.h:111-115 — redis@2c5cf6d line;
+//      valkey REMOVED atomicvar.h and uses C11 <stdatomic.h> directly). The relaxed metrics
+//      counters (atomicIncr, networking.c:2973/:4085) are modeled away (recon 7.10).
+//   2. `paused_w[t]` packs PausedIOThreads[t] (io_threads.c:420, main-only plain memory) and
+//      IOThread.paused (server.h:1816, seq_cst atomic) into ONE atomic word
+//      (count * 4 + state): the C updates the plain count and the atomic state in program
+//      order on main, and no other thread reads the count — the packed word is exactly the
+//      observable content of both, and keeps the nesting gate (:432-434/:465-467) atomic
+//      with the signal store it gates.
+//   3. `proto` (one Mutex) holds every owner-only piece of protocol state: the ring lists,
+//      cstate/flags/run_tid/home_tid/has_replies/bound per client. The C's two mutexes
+//      (t->pending_clients_mutex server.h:1822, mainThreadPendingClientsMutexes
+//      io_threads.c:27) protect exactly the join/length sections fused here; owner-only list
+//      surgery and owner-only client fields are unobservable mid-update to any other
+//      thread, so fusing them under one lock neither adds nor hides an interleaving at step
+//      granularity. Cross-thread atomics are NEVER written inside a proto section that
+//      moves a client (every such section is a single step — checked by the invariants).
+//   4. Event notifiers (eventfd) are boolean pending flags; spurious/duplicate triggers are
+//      harmless by design (recon 1.5), so flag-OR is the right abstraction. The notify_always
+//      variant proves robustness to extra triggers.
+//   5. Spin-waits (pause barrier, TM wait, event-loop sleep) are poll loops; event-loop
+//      sleeps also break on a nondet timer/socket wakeup (aeApiPoll wakes on more than the
+//      notifier). The pend_read stash (:4073-4075) store is its own atomic step with the
+//      rdeliv token held across it (repair H2), so main's quiescence barrier cannot pass
+//      between the store and its visibility. NOTE (engine semantics, learned from trace
+//      iothreads-20270101T134353Z.out): an atomic access INSIDE a lock section splits the
+//      section into separate explorer steps, and other threads' lock-free atomic steps
+//      interleave at the splits (same-mutex sections still exclude each other). Any gate
+//      whose VALUE authorizes later action must therefore be guarded by a token acquired
+//      before the read, not by reading it "inside the section".
+//
+// Design-faithful abstractions (each named, per recon 7 and design "Scope"):
+//   - IO_THREAD_MAX_PENDING_CLIENTS thresholds (:31-33, :594-595) abstract to 1: any
+//     non-empty staging flushes at the next IfNeeded call; the unconditional :905/:736
+//     flushes are kept. The :728 per-client ASAP flush folds into the end-of-drain :736 flush.
+//   - The C's beforeSleep fan-out sendPendingClientsToIOThreads (:528-547) triggers the
+//     notifier UNCONDITIONALLY (:536-540); the base model uses the IfNeeded elision
+//     (:615) at both fan-out sites — the strictly weaker wakeup policy, so a lost wakeup
+//     is found, never masked — and the notify_always variant checks the unconditional form.
+//   - assignClientToIOThread (:351-381) picks the least-loaded thread; with equal loads the
+//     pick is arbitrary and round-robin (client c -> thread 1 + c % IOT) stands for it. All
+//     clients are assigned in main's first step (connect time is not interleaved state).
+//   - The notifier-path drain (handleClientsFromMainThread :782-799) and the beforeSleep poll
+//     (:886) are one drain site per io-loop iteration; both call the same C function.
+//   - enqueuePendingClientsToMainThread's CLOSE_ASAP hop through t->clients (:820-822 then
+//     :136-138) is netted to proc[t] -> pend2main[t]; the landing in t->clients is owner-only
+//     and invisible between fused steps.
+//   - ThreadsManager wall-clock timeout (RUN_ON_THREADS_TIMEOUT :26) is not time-modeled;
+//     the tm_late_signal variant forces the timeout outcome to exercise the documented
+//     straggler hazard (:70-76, :109-114). Cleanup order is the C's (:148-156, review
+//     M4): callback NULL (:149), len 0 (:150), done 0 (:151), in_progress 0 last (:154) —
+//     callback first, so a straggler that re-reads it stops incrementing. The len<done
+//     cleanup transient is scoped out of tm_barrier by the tm_cleaning window.
+//   - Review/audit repairs (2027-01-01, repair chain; docs/review/iothreads.md,
+//     docs/audit/iothreads.md): H1 ownership main_proc join window (:630-632 vs :665); H2
+//     rdeliv delivery tokens close the gate-then-act window vs main's quiescence barrier;
+//     M3 per-client conservation; M4 ThreadsManager cleanup order + tm_cleaning scope; M5
+//     keep arm re-enables READ|WRITE (command consumed at :687-695); L7 CLOSE_ASAP is bit
+//     4 (server.h:509); L8 citation refresh; L9 paused-window full-content comparison; L10
+//     pause count bound 2 labelled as the model's nesting parameter. M3/L9 are STRICTER,
+//     no claim weakened.
+//   - Prove-tier repairs (2027-01-01, iothreads prove chain): lemma assign_from_empty
+//     (ring empty at main's start/assign — the induction pre-states there are otherwise
+//     unconstrained); the io event branch re-reads the rounds gate INSIDE its proto
+//     section (a stale gate let an io thread stash or enqueue past main's quiescence
+//     barrier — a real round_closure gap the induction counterexample construction
+//     exposed, never hit by the 32M exhaust since main.done() stayed untriggered); the
+//     barrier itself now also requires every pend_read stash delivered (true quiescence).
+//   - Modeled away (recon 7): epoll/ae glue, command parse/exec and reply buffer internals
+//     (booleans cmd/has_replies), replication backlog refcounting, compression, TLS pending
+//     data, prefetch, metrics, AOF fsync gating, kill/init paths, module GIL pauser (= main),
+//     freeClient internals (client leaves the system), client cron (folded into read events).
+//
+// Client roles (design "Params"): client 0 is the replica (exercises pending_read and the
+// replication.c:153-198 return path); clients 1..CLIENTS-1 are normal.
+//
+// Sizing (design "Sizing projection"): worst-case domain product ~2^56, reachability pruning
+// on the handoff protocol removes 4-6 orders (lmgr/locktable analogs) -> expected 2^19-2^22
+// at smoke size. Smoke = exhaust tier; model full (IOT=3, CLIENTS=4) is the prove-tier
+// candidate. Growth knob is CLIENTS (loc domain linear per client).
+//
+//   danger fast danger/redis_iothreads.dg                        syntax turns
+//   bash port/run-model.sh iothreads -- --max-states 250000      smoke exhaust
+//   cd ~/danger && nice -n 10 DANGER_PROVE_WORK=1000000000 \
+//     ./target/release/danger prove danger/redis_iothreads.dg    induction tier
+
+// ---- params (design "Params") ------------------------------------------------------------------
+
+param IOT: usize = 2;        // io threads (full tier: 3)
+param CLIENTS: usize = 3;    // clients in flight (growth knob)
+param ROUNDS: u64 = 3;       // beforeSleep cycles of main, bounded in the model block (brief)
+
+model { IOT = 2; CLIENTS = 3; ROUNDS = 3;
+        constraint CLIENTS <= 8; constraint IOT <= 4; }   // smoke / exhaust tier (design)
+model full { IOT = 3; CLIENTS = 4; ROUNDS = 3;
+        constraint CLIENTS <= 8; constraint IOT <= 4; }   // prove-tier candidate
+// sizing probes (the design's 2^19-2^22 projection undershot; the default smoke exceeds
+// 32M states on 2027-01-01 — these find the largest exhaust that completes on this box)
+model c2r2 { IOT = 2; CLIENTS = 2; ROUNDS = 2;
+        constraint CLIENTS <= 8; constraint IOT <= 4; }
+model c3r2 { IOT = 2; CLIENTS = 3; ROUNDS = 2;
+        constraint CLIENTS <= 8; constraint IOT <= 4; }
+model c2r3 { IOT = 2; CLIENTS = 2; ROUNDS = 3;
+        constraint CLIENTS <= 8; constraint IOT <= 4; }
+model tiny { IOT = 1; CLIENTS = 2; ROUNDS = 1;
+        constraint CLIENTS <= 8; constraint IOT <= 4; }   // deep probe: >173M states, no
+                                                          // completion in 2h (review M6)
+model mini { IOT = 1; CLIENTS = 1; ROUNDS = 1;
+        constraint CLIENTS <= 8; constraint IOT <= 4; }   // completes end-to-end: gates +
+                                                          // liveness tier (review M6, audit G1-G2)
+model audit { IOT = 1; CLIENTS = 1; ROUNDS = 1;
+        constraint CLIENTS <= 8; constraint IOT <= 4; }   // `danger audit` picks this up (audit G1)
+
+// ---- variants (design "Variants"; proof the checks are live) ------------------------------------
+
+variant no_redrain_io;      // drop the running=0 -> re-drain at iothread.c:894-897
+variant no_redrain_main;    // drop the running=0 -> re-poll at server.c:2135-2140
+variant skip_flag_clear;    // enqueuePendingClientsToMainThread skips the :134 flag clear
+variant notify_always;      // trigger notifiers unconditionally (drop :47-50/:615 elision)
+variant resume_early;       // resume signals while PausedIOThreads[] > 0 (drop :465-467 gate)
+variant tm_late_signal;     // wait_threads times out; a straggler handler poisons the next run
+
+// ---- ring geometry (list = compacted array + len, lmgr idiom) -----------------------------------
+// 7 list kinds x 4 thread slots x 4 client slots. Slot s of the flat ring: kind = s/16,
+// thread = (s%16)/4, index = s%4. Capacities cover the largest model (full: IOT=3, CLIENTS=4);
+// smoke leaves the tail slots unused (lmgr idiom: arrays sized for the largest model).
+
+const K_M2IO: usize = 0;   // mainThreadPendingClientsToIOThreads[t] (iothread.c:23), main-owned
+const K_PEND: usize = 1;   // t->pending_clients (server.h:1819)            [pending_clients_mutex]
+const K_PROC: usize = 2;   // t->processing_clients (server.h:1820), io-owned drain
+const K_MAN: usize = 3;    // t->clients (server.h:1824), io-owned managed set
+const K_P2M: usize = 4;    // t->pending_clients_to_main_thread (server.h:1823), io-owned staging
+const K_MPEND: usize = 5;  // mainThreadPendingClients[t] (iothread.c:25)   [mainThreadPending...]
+const K_MPROC: usize = 6;  // mainThreadProcessingClients[t] (iothread.c:24), main-owned drain
+
+fn ri(k: usize, t: usize, s: u64) -> usize { k * 16 + t * 4 + s as usize }
+fn rlen_i(k: usize, t: usize) -> usize { k * 4 + t }
+fn slen(s: usize) -> usize { (s / 16) * 4 + (s % 16) / 4 }
+fn skind(s: usize) -> usize { s / 16 }
+fn sthr(s: usize) -> u64 { ((s % 16) / 4) as u64 }
+
+// per-client off-list states (cstate)
+const CS_NEW: u64 = 0;        // created in main, not yet assigned
+const CS_RING: u64 = 1;       // on exactly one ring list (conservation counts the ring)
+const CS_MAIN_HELD: u64 = 2;  // replica waiting in main (:717; replication.c:153-198 returns it)
+const CS_MAIN_KEPT: u64 = 3;  // keepClientInMainThread (:708-711, :222-244), terminal
+const CS_FREE: u64 = 4;       // freeClient (:677), terminal
+
+// paused_w packing (header 2): word = pause_count * 4 + pause_state
+const P_UNPAUSED: u64 = 0;    // server.h:783-786
+const P_PAUSING: u64 = 1;
+const P_PAUSED: u64 = 2;
+const P_RESUMING: u64 = 3;
+fn pstate(w: u64) -> u64 { w % 4 }
+fn pcount(w: u64) -> u64 { w / 4 }
+
+// io_flags bits (server.h:505-511): bit0 READ_ENABLED, bit1 WRITE_ENABLED,
+// bit2 PENDING_COMMAND, bit4 CLOSE_ASAP (review L7: bit3 is REUSABLE_QUERYBUFFER;
+// REUSABLE_QUERYBUFFER/PENDING_CRON/COMPRESSION are modeled away).
+
+// ---- shared state (design "State") --------------------------------------------------------------
+
+use std::sync::Mutex;
+
+// owner-only protocol state (header 3): guard data is plain, so each section is one step
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Proto {
+    ring: [i64; 112],          // the 8-list ring (client ids; -1 = empty slot)
+    ring_len: [u64; 28],       // per-list lengths
+    cstate: [u64; 4],          // CS_* per client (main-only writer)
+    flags: [u64; 4],           // io_flags (server.h:505-511)
+    run_tid: [u64; 4],         // running_tid (server.h:1598); 0 = main
+    home_tid: [u64; 4],        // tid (server.h:1597); 0 until assigned
+    has_replies: [bool; 4],    // clientHasPendingReplies abstraction
+    bound: [bool; 4],          // conn bound to an io event loop (:837-841)
+    rdeliv: [bool; 4],         // io delivery in flight: gate/stash detection -> the
+                               // managed->pend2main enqueue completes (review H2/audit G5:
+                               // closes the gate-then-act window vs main's quiescence barrier)
+}
+shared proto: Mutex<Proto> = Proto {
+    ring: [-1; 112],
+    ring_len: [0; 28],
+    cstate: [CS_NEW; 4],
+    flags: [0; 4],
+    run_tid: [0; 4],
+    home_tid: [0; 4],
+    has_replies: [false; 4],
+    bound: [false; 4],
+    rdeliv: [false; 4],
+};
+
+// cross-thread atomics, seq_cst (atomicvar.h:111-115) — each access is its own step
+shared paused_w: [u64; 4] = [0; 4];            // header 2; [0] unused
+shared running: [bool; 4] = [true; 4];         // IOThread.running (server.h:1817);
+                                               // running[0] = server.running
+shared notif_io: [bool; 4] = [false; 4];       // pending_clients_notifier (server.h:1821)
+shared notif_main: [bool; 4] = [false; 4];     // mainThreadPendingClientsNotifiers (iothread.c:28)
+shared pend_read: [bool; CLIENTS] = |k| false; // pending_read atomic (server.h:1793)
+
+shared tm_inprog: bool = false;                // g_in_progress (threads_mngr.c:28)
+shared tm_cb_set: bool = false;                // g_callback != NULL (:29)
+shared tm_len: u64 = 0;                        // g_tids_len (:31)
+shared tm_done: u64 = 0;                       // g_num_threads_done (:32)
+shared tm_sig: [bool; 4] = [false; 4];         // SIGUSR2 in flight per tid (:79-83)
+
+shared rounds_done: u64 = 0;                   // main's completed cycles; gates NEW work
+shared main_done: bool = false;                // main left its loop (quiescence marker)
+
+aux tm_fired: [u64; 4] = [0; 4];               // callback fires per run per tid (L6 ghost)
+aux tm_cleaning: bool = false;               // main inside ThreadsManager_cleanups (review M4)
+aux cs_move_t: u64 = 0;                        // thread whose rows main's pause CS may touch
+aux io_hs: [bool; 4] = [false; 4];             // io[t] inside handlePauseAndResume (:486-500)
+
+// ---- main thread (design "Procs": one beforeSleep cycle per round) ------------------------------
+
+proc main {
+    let mut round: u64 = 0;
+    let mut flush_t: u64 = 0;      // thread whose fan-out join->trigger window is open (L5)
+    let mut pause_target: u64 = 0; // thread the live pause scope waits on (C3 property)
+
+    // assignClientToIOThread (:351-381) for every client at connect time: clear io_flags
+    // (:375), then enqueuePendingClienstToIOThreads (:377 -> :147-193): running_tid = tid
+    // (:190), push main_pend2io (:191). Round-robin stands for least-loaded (header).
+    label assign;   // induction anchor for lemma assign_from_empty (runs reach this once)
+    lock p = proto {
+        for c in 0..CLIENTS {
+            let t: usize = 1 + (c % IOT);
+            p.home_tid[c] = t as u64;
+            p.run_tid[c] = t as u64;
+            p.ring[ri(K_M2IO, t, p.ring_len[rlen_i(K_M2IO, t)])] = c as i64;
+            p.ring_len[rlen_i(K_M2IO, t)] += 1;
+            p.cstate[c] = CS_RING;
+        }
+    }
+
+    loop {
+        round += 1;
+
+        // ---- optional pause scope (pauseIOThread/resumeIOThread :507-515) --------------
+        if round <= ROUNDS {
+            let do_pause: bool = choose(0..2) == 1;
+            if do_pause {
+                let t1: usize = choose(1..(IOT + 1));
+                let t2: usize = choose(1..(IOT + 1));
+                let nest: bool = choose(0..2) == 1;
+                let targets: [usize; 2] = [t1, t2];
+                let np: u64 = if nest { 2 } else { 1 };
+                for pi in 0..2usize {
+                    if (pi as u64) < np {
+                        let tt: usize = targets[pi];
+                        pause_target = tt as u64;
+                        // pauseIOThreadsRange (:425-457): count++ (:434); first level asserts
+                        // UNPAUSED (:441), stores PAUSING (:442), wakes a polling io thread
+                        // (:445). Packed word: count and signal move atomically (header 2).
+                        let w: u64 = load paused_w[tt];
+                        if pstate(w) == P_UNPAUSED {
+                            store paused_w[tt] = w + 4 - P_UNPAUSED + P_PAUSING;
+                            store notif_io[tt] = true;              // :446
+                        } else {
+                            store paused_w[tt] = w + 4;             // nested: count++ only
+                        }
+                        label pause_wait;
+                        loop {
+                            let w2: u64 = load paused_w[tt];
+                            if pstate(w2) == P_PAUSED { break; }    // spin (:452-454)
+                        }
+                        label pause_done;
+                    }
+                }
+                // critical section under pause: freeClientAsync (networking.c:2505-2517)
+                // unbinds and hands a managed client to main for closing
+                pause_target = t1 as u64;
+                let cc: usize = choose(0..CLIENTS);
+                label pause_cs;
+                lock p = proto {
+                    aux { cs_move_t = t1 as u64; }
+                    if p.home_tid[cc] == t1 as u64 {
+                        let mut inm: bool = false;
+                        {
+                            let ml: u64 = p.ring_len[rlen_i(K_MAN, t1)];
+                                                        for i in 0..4usize {
+                                if (i as u64) < ml {
+                                    if p.ring[ri(K_MAN, t1, i as u64)] == cc as i64 { inm = true; }
+                                }
+                            }
+                        }
+                        if inm {
+                            p.bound[cc] = false;
+                            p.flags[cc] = (p.flags[cc] & !0b11) | 0b10000;  // CLIENT_IO_CLOSE_ASAP (1<<4)
+                            // unlink managed[t1] (:136), push pend2main[t1] (:137-138)
+                            {
+                                let ml: u64 = p.ring_len[rlen_i(K_MAN, t1)];
+                                let mut f: u64 = ml;
+                                                                for i in 0..4usize {
+                                    if (i as u64) < ml {
+                                        if p.ring[ri(K_MAN, t1, i as u64)] == cc as i64 { f = i as u64; }
+                                    }
+                                }
+                                                                for j in 0..3usize {
+                                    if (j as u64) >= f && (j as u64) + 1 < ml {
+                                        p.ring[ri(K_MAN, t1, j as u64)] = p.ring[ri(K_MAN, t1, j as u64 + 1)];
+                                    }
+                                }
+                                p.ring[ri(K_MAN, t1, ml - 1)] = -1;
+                                p.ring_len[rlen_i(K_MAN, t1)] = ml - 1;
+                            }
+                            p.ring[ri(K_P2M, t1, p.ring_len[rlen_i(K_P2M, t1)])] = cc as i64;
+                            p.ring_len[rlen_i(K_P2M, t1)] += 1;
+                        }
+                    }
+                }
+                // resumeIOThreadsRange (:459-484), reverse order: count-- (:466); last level
+                // asserts PAUSED (:473), stores RESUMING (:475), spins (:476-478)
+                for pj in 0..2usize {
+                    if (pj as u64) < np {
+                        let tt: usize = targets[(np - 1 - pj as u64) as usize];
+                        let w: u64 = load paused_w[tt];
+                        if pcount(w) == 1 || resume_early {
+                            store paused_w[tt] = w - 4 - pstate(w) + P_RESUMING;
+                        } else {
+                            store paused_w[tt] = w - 4;             // nested: count-- only
+                        }
+                        if tt == t1 { aux { cs_move_t = 0; } }
+                        loop {
+                            let w2: u64 = load paused_w[tt];
+                            if pstate(w2) != P_RESUMING { break; }  // spin (:476-478); a nested
+                        }                                           // resume did not signal
+                    }
+                }
+            }
+
+            // ---- optional ThreadsManager run (threads_mngr.c:59-90) ---------------------
+            let do_tm: bool = choose(0..2) == 1;
+            if do_tm {
+                if !(load tm_inprog) {
+                    store tm_inprog = true;              // test_and_start (:94-101); sole invoker
+                    store tm_cb_set = true;              // g_callback (:67)
+                    store tm_len = IOT as u64;           // g_tids_len (:70)
+                    store tm_done = 0;                   // :73-76 (anti-straggler reset)
+                    aux {
+                        for t in 1..(IOT + 1) { tm_fired[t] = 0; }
+                    }
+                    for t in 1..(IOT + 1) { store tm_sig[t] = true; }   // tgkill (:79-83)
+                    label tm_wait;
+                    loop {
+                        if load tm_done >= IOT as u64 { break; }        // wait_threads (:124-138)
+                        if tm_late_signal {
+                            let to: u64 = choose(0..2);
+                            if to == 1 { break; }                       // timeout (:137-143)
+                        }
+                    }
+                    // ThreadsManager_cleanups (:148-156, C order, review M4): callback NULL
+                    // (:149) — a straggler re-reading it stops incrementing; then len 0
+                    // (:150), done 0 (:151), in_progress 0 last (:154). The len<done
+                    // transient is scoped out of tm_barrier by tm_cleaning.
+                    aux { tm_cleaning = true; }
+                    store tm_cb_set = false;
+                    store tm_len = 0;
+                    store tm_done = 0;
+                    aux { tm_cleaning = false; }
+                    store tm_inprog = false;
+                }
+            }
+        }
+
+        // ---- fan-in poll + conditional sleep commit (server.c:2126-2140) ----------------
+        // processClientsOfAllIOThreads (:771-779) at server.c:2129; if nothing processed:
+        // running=0 (:2135) then re-poll (:2138). The poll body appears once, inside the loop.
+        let rg: bool = (load rounds_done) < ROUNDS;
+        let mut processed: u64 = 0;
+        let mut npoll: u64 = 0;
+        loop {
+            let mut p: u64 = 0;
+            for t in 1..(IOT + 1) {
+                // one interleaving point per iteration for the prover (a read-only probe;
+                // processClientsFromIOThread reads server state the same way)
+                let probe: bool = load notif_main[t];
+                if probe { }
+                // processClientsFromIOThread (:628-742): join under the mutex (:630-632)
+                lock p = proto {
+                    let la: u64 = p.ring_len[rlen_i(K_MPEND, t)];
+                    let lb: u64 = p.ring_len[rlen_i(K_MPROC, t)];
+                                        for i in 0..4usize {
+                        if (i as u64) < la {
+                            p.ring[ri(K_MPROC, t, lb + i as u64)] = p.ring[ri(K_MPEND, t, i as u64)];
+                            p.ring[ri(K_MPEND, t, i as u64)] = -1;
+                        }
+                    }
+                    p.ring_len[rlen_i(K_MPROC, t)] = lb + la;
+                    p.ring_len[rlen_i(K_MPEND, t)] = 0;
+                }
+                // one client at a time (:655-658, reentrancy-safe pop)
+                loop {
+                    let mut more: bool = false;
+                    let keep: bool = choose(0..2) == 1;   // isClientMustHandledByMainThread (:708)
+                    let mkrep: bool = choose(0..2) == 1;  // command produced replies
+                    lock p = proto {
+                        if p.ring_len[rlen_i(K_MPROC, t)] > 0 {
+                            more = true;
+                            // pop head of main_proc[t]
+                            let mc: i64 = p.ring[ri(K_MPROC, t, 0)];
+                            {
+                                let pl: u64 = p.ring_len[rlen_i(K_MPROC, t)];
+                                                                for i in 0..3usize {
+                                    if (i as u64) + 1 < pl {
+                                        p.ring[ri(K_MPROC, t, i as u64)] = p.ring[ri(K_MPROC, t, i as u64 + 1)];
+                                    }
+                                }
+                                p.ring[ri(K_MPROC, t, pl - 1)] = -1;
+                                p.ring_len[rlen_i(K_MPROC, t)] = pl - 1;
+                            }
+                            // flags READ|WRITE asserted clear at :661 (claim flag_safety);
+                            // running_tid = MAIN (:665)
+                            p.run_tid[mc as usize] = 0;
+                            let fl: u64 = p.flags[mc as usize];
+                            if fl & 0b10000 != 0 {
+                                // asked to close in the io thread: freeClient (:677)
+                                p.cstate[mc as usize] = CS_FREE;
+                                p.flags[mc as usize] = 0;
+                                p.has_replies[mc as usize] = false;
+                                p.bound[mc as usize] = false;
+                                store pend_read[mc as usize] = false;
+                            } else if mc == 0 {
+                                // replica: handled by putReplicasInPendingClientsToIOThreads
+                                // in beforeSleep (:717); command consumed (:693-700)
+                                p.flags[0] = fl & !0b100;
+                                p.cstate[0] = CS_MAIN_HELD;
+                            } else if keep {
+                                // keepClientInMainThread (:711, :222-244); terminal here.
+                                // The pending command was CONSUMED by main's own processing
+                                // before the keep (:687-695 precedes :711) — consumption,
+                                // not erasure (review M5/audit G7); keep re-enables
+                                // READ|WRITE on main's loop (:234), tid=MAIN (:235)
+                                p.flags[mc as usize] = 0b11;
+                                p.cstate[mc as usize] = CS_MAIN_KEPT;
+                                p.bound[mc as usize] = false;
+                                store pend_read[mc as usize] = false;
+                            } else {
+                                // return to the io thread (:717-726): command consumed,
+                                // replies may pend, running_tid = tid (:725), push
+                                // main_pend2io (:726)
+                                if mkrep && rg { p.has_replies[mc as usize] = true; }
+                                p.flags[mc as usize] = fl & !0b100;
+                                let h: u64 = p.home_tid[mc as usize];
+                                p.run_tid[mc as usize] = h;
+                                p.ring[ri(K_M2IO, h as usize, p.ring_len[rlen_i(K_M2IO, h as usize)])] = mc;
+                                p.ring_len[rlen_i(K_M2IO, h as usize)] += 1;
+                                p.cstate[mc as usize] = CS_RING;
+                            }
+                        }
+                    }
+                    if more { p += 1; } else { break; }
+                }
+                // send returned clients ASAP (:737, check_size = 0; the :730 per-client
+                // flush folds into this one — header). Mutex join (:605-608), elided
+                // trigger (:615).
+                flush_t = t as u64;
+                let mut did: bool = false;
+                let mut old1: u64 = 0;
+                lock p = proto {
+                    let l2: u64 = p.ring_len[rlen_i(K_M2IO, t)];
+                    if l2 > 0 {
+                        old1 = p.ring_len[rlen_i(K_PEND, t)];
+                                                for i in 0..4usize {
+                            if (i as u64) < l2 {
+                                p.ring[ri(K_PEND, t, old1 + i as u64)] = p.ring[ri(K_M2IO, t, i as u64)];
+                                p.ring[ri(K_M2IO, t, i as u64)] = -1;
+                            }
+                        }
+                        p.ring_len[rlen_i(K_PEND, t)] = old1 + l2;
+                        p.ring_len[rlen_i(K_M2IO, t)] = 0;
+                        did = true;
+                    }
+                }
+                let rt: bool = load running[t];
+                if did && old1 == 0 && !rt { store notif_io[t] = true; }   // :615
+                if did && notify_always { store notif_io[t] = true; }      // :536-540 form
+                flush_t = 0;
+            }
+            processed += p;
+            npoll += 1;
+            if npoll == 1 && p == 0 {
+                store running[0] = false;              // :2135
+                if no_redrain_main { break; }          // VARIANT: drop the :2138 re-poll
+            }
+            if npoll == 2 || p > 0 { break; }
+        }
+
+        // ---- replica return (:2159 -> replication.c:153-198) ---------------------------
+        let nd: u64 = choose(0..2);   // new repl data may propagate while the replica waits
+        let pr: bool = load pend_read[0];
+        lock p = proto {
+            if p.cstate[0] == CS_MAIN_HELD {
+                if nd == 1 && rg { p.has_replies[0] = true; }
+                if pr || p.has_replies[0] {
+                    // :186-190 -> enqueuePendingClienstToIOThreads (:147-193): flags clear,
+                    // running_tid = tid (:190), push main_pend2io (:191)
+                    let h: u64 = p.home_tid[0];
+                    p.flags[0] = p.flags[0] & !0b11;
+                    p.run_tid[0] = h;
+                    p.ring[ri(K_M2IO, h as usize, p.ring_len[rlen_i(K_M2IO, h as usize)])] = 0;
+                    p.ring_len[rlen_i(K_M2IO, h as usize)] += 1;
+                    p.cstate[0] = CS_RING;
+                }
+            }
+        }
+
+        // ---- fan-out (:2161 -> sendPendingClientsToIOThreads :528-547) ------------------
+        // Base model: the IfNeeded elision (:615) at this site too (header).
+        for t in 1..(IOT + 1) {
+            flush_t = t as u64;
+            let mut did: bool = false;
+            let mut old1: u64 = 0;
+            lock p = proto {
+                let l2: u64 = p.ring_len[rlen_i(K_M2IO, t)];
+                if l2 > 0 {
+                    old1 = p.ring_len[rlen_i(K_PEND, t)];
+                                        for i in 0..4usize {
+                        if (i as u64) < l2 {
+                            p.ring[ri(K_PEND, t, old1 + i as u64)] = p.ring[ri(K_M2IO, t, i as u64)];
+                            p.ring[ri(K_M2IO, t, i as u64)] = -1;
+                        }
+                    }
+                    p.ring_len[rlen_i(K_PEND, t)] = old1 + l2;
+                    p.ring_len[rlen_i(K_M2IO, t)] = 0;
+                    did = true;
+                }
+            }
+            let rt: bool = load running[t];
+            if did && old1 == 0 && !rt { store notif_io[t] = true; }       // :615
+            if did && notify_always { store notif_io[t] = true; }          // :536-540 form
+            flush_t = 0;
+        }
+
+        // ---- sleep (aeApiPoll); wake on any io->main notifier or a timer ----------------
+        if processed == 0 {
+            label main_asleep;
+            loop {
+                let mut any: bool = false;
+                for t in 1..(IOT + 1) {
+                    if load notif_main[t] { any = true; }
+                }
+                if any { break; }
+                let w: u64 = choose(0..2);
+                if w == 1 { break; }                 // ae timer wakeup
+            }
+            for t in 1..(IOT + 1) { store notif_main[t] = false; }   // handleEventNotifier (:752)
+            store running[0] = true;                                 // afterSleep (server.c:2256)
+        }
+
+        store rounds_done = round;
+
+        // ---- round barrier: leave once ROUNDS cycles ran and the ring drained ------------
+        let mut inflight: u64 = 0;
+        let mut newc: u64 = 0;
+        let mut stash: u64 = 0;
+        let mut toks: u64 = 0;
+        // true quiescence (round_closure): no stashed read may outlive main's loop, and no
+        // io delivery may be in flight. rdeliv tokens (review H2/audit G5, two rounds): an
+        // io thread acquires its token BEFORE reading the rounds gate — the gate's atomic
+        // loads split a lock section, and a stale gate once let io stash past this scan
+        // and deliver after main_done (trace iothreads-20270101T134353Z.out) — and holds
+        // it until the enqueue lands (act 1/2), the stash store lands (event while
+        // unmanaged), or the decision is a no-op. So: a stash the scan below missed is
+        // still token-covered (toks > 0), and a token acquired after this barrier passed
+        // re-reads rounds_done >= ROUNDS and does nothing.
+        lock p = proto {
+            for k in 0..7usize {
+                if k != K_MAN {
+                    for t in 0..4usize {
+                        inflight += p.ring_len[rlen_i(k, t)];
+                    }
+                }
+            }
+            for c in 0..CLIENTS {
+                if p.cstate[c] == CS_NEW { newc += 1; }
+            }
+            // the stash scan is INSIDE this section (review H2 round 3, trace
+            // iothreads-20270101T135330Z.out): scanned outside, a stale-gated io stash
+            // store could land after the scan but before its token release, and this
+            // section then saw toks == 0. Inside, an io stash store that lands
+            // mid-section does so with rdeliv[t] still held (the io token-release needs
+            // this same mutex), so the toks check below catches it; a stash that landed
+            // before the section is seen by the scan itself.
+            for c in 0..CLIENTS {
+                if load pend_read[c] { stash += 1; }
+            }
+            for t in 1..(IOT + 1) {
+                if p.rdeliv[t] { toks += 1; }
+            }
+        }
+        if round >= ROUNDS && inflight == 0 && newc == 0 && stash == 0 && toks == 0 { break; }
+    }
+    store main_done = true;
+}
+
+// ---- io threads (design "Procs": one event-loop iteration per cycle) ----------------------------
+
+proc io[t0 in 0..IOT] daemon {
+    let t: usize = t0 + 1;      // this io thread's id (proc sets index from 0)
+    let mut fm: bool = false;   // this thread's flush join->trigger window is open (L5)
+    loop {
+        // main only finishes at true quiescence (round_closure); no io work exists after
+        if load main_done { break; }
+        // notifier drain (handleClientsFromMainThread :782-799): consume the flag; the drain
+        // itself is the beforeSleep site below (one drain site per iteration — header)
+        if load notif_io[t] { store notif_io[t] = false; }
+
+        // ---- read/write events (readQueryFromClient networking.c:4062, :4011-4014,
+        // :3997-4000; writeToClient :2970-2971) ------------------------------------------
+        // stashed read delivery first: a read event that arrived while the client was not
+        // readable set pending_read (:4073-4075); epoll re-fires it level-triggered once the
+        // client is managed and readable again (:4077-4078)
+        let mut dc: i64 = -1;
+        lock p = proto {
+            for c in 0..CLIENTS {
+                let prc: bool = load pend_read[c];
+                if dc < 0 && p.home_tid[c] == t as u64 && prc {
+                    let mut inm: bool = false;
+                    {
+                        let ml: u64 = p.ring_len[rlen_i(K_MAN, t)];
+                                                for i in 0..4usize {
+                            if (i as u64) < ml {
+                                if p.ring[ri(K_MAN, t, i as u64)] == c as i64 { inm = true; }
+                            }
+                        }
+                    }
+                    if inm && p.flags[c] & 1 == 1 { dc = c as i64; p.rdeliv[t] = true; }
+                }
+            }
+        }
+        if dc >= 0 {
+            store pend_read[dc as usize] = false;                  // :4077-4078
+            let pd: u64 = choose(0..2);
+            if pd == 1 {
+                // the stashed read parses a full command (:4011-4014): drainage of an
+                // already-arrived event — allowed past the rounds gate.
+                // enqueuePendingClientsToMainThread (:116-145): flush staging first
+                // (:131-133, threshold abstracted to 1) ...
+                fm = true;
+                let mut did: bool = false;
+                let mut old5: u64 = 0;
+                lock p = proto {
+                    let l4: u64 = p.ring_len[rlen_i(K_P2M, t)];
+                    if l4 > 0 {
+                        old5 = p.ring_len[rlen_i(K_MPEND, t)];
+                                                for i in 0..4usize {
+                            if (i as u64) < l4 {
+                                p.ring[ri(K_MPEND, t, old5 + i as u64)] = p.ring[ri(K_P2M, t, i as u64)];
+                                p.ring[ri(K_P2M, t, i as u64)] = -1;
+                            }
+                        }
+                        p.ring_len[rlen_i(K_MPEND, t)] = old5 + l4;
+                        p.ring_len[rlen_i(K_P2M, t)] = 0;
+                        did = true;
+                    }
+                }
+                if did {
+                    let r0: bool = load running[0];
+                    if old5 == 0 && !r0 { store notif_main[t] = true; }   // :47-50
+                    if notify_always { store notif_main[t] = true; }
+                }
+                fm = false;
+                // ... then clear READ|WRITE (:134) and move managed -> pend2main (:136-138)
+                lock p = proto {
+                    if skip_flag_clear {
+                        p.flags[dc as usize] = p.flags[dc as usize] | 0b100;   // VARIANT: no :134
+                    } else {
+                        p.flags[dc as usize] = (p.flags[dc as usize] & !0b11) | 0b100;
+                    }
+                    {
+                        let ml: u64 = p.ring_len[rlen_i(K_MAN, t)];
+                        let mut f: u64 = ml;
+                                                for i in 0..4usize {
+                            if (i as u64) < ml {
+                                if p.ring[ri(K_MAN, t, i as u64)] == dc { f = i as u64; }
+                            }
+                        }
+                                                for j in 0..3usize {
+                            if (j as u64) >= f && (j as u64) + 1 < ml {
+                                p.ring[ri(K_MAN, t, j as u64)] = p.ring[ri(K_MAN, t, j as u64 + 1)];
+                            }
+                        }
+                        p.ring[ri(K_MAN, t, ml - 1)] = -1;
+                        p.ring_len[rlen_i(K_MAN, t)] = ml - 1;
+                    }
+                    p.ring[ri(K_P2M, t, p.ring_len[rlen_i(K_P2M, t)])] = dc;
+                    p.ring_len[rlen_i(K_P2M, t)] += 1;
+                    p.rdeliv[t] = false;    // delivery complete (review H2)
+                }
+            } else {
+                lock p = proto { p.rdeliv[t] = false; }   // no command parsed; release token
+            }
+        } else {
+            // a fresh event on one of this thread's clients (or no event)
+            let c: usize = choose(0..(CLIENTS + 1));
+            if c < CLIENTS {
+                let ev: u64 = choose(0..4);
+                let mut act: u64 = 0;   // 1 command, 2 close, 3 write-consume, 4 repl data
+                let mut dostash: bool = false;
+                // review H2 round 2 (trace iothreads-20270101T134353Z.out): acquire the
+                // delivery token BEFORE the rounds gate is read — the gate's atomic loads
+                // split a lock section, so a token set in the same section lands after the
+                // gate could go stale, and main's barrier slips between the load and the
+                // landing.
+                lock p = proto { p.rdeliv[t] = true; }
+                lock p = proto {
+                    // re-read the rounds gate INSIDE the section: a gate loaded at the top
+                    // of the iteration goes stale once main stores rounds_done = ROUNDS,
+                    // and a stale gate would let this thread stash or enqueue a client
+                    // after main's quiescence barrier (round_closure). A stale read is now
+                    // harmless: the rdeliv token acquired above is held through whatever
+                    // this section authorizes, so main's barrier sees it (review H2 r2 —
+                    // the older "read-only split is safe" note was falsified by trace
+                    // iothreads-20270101T134353Z.out).
+                    let g2: bool = (load rounds_done) < ROUNDS && !(load main_done);
+                    if p.bound[c] && p.home_tid[c] == t as u64 {
+                        let mut inm: bool = false;
+                        {
+                            let ml: u64 = p.ring_len[rlen_i(K_MAN, t)];
+                                                        for i in 0..4usize {
+                                if (i as u64) < ml {
+                                    if p.ring[ri(K_MAN, t, i as u64)] == c as i64 { inm = true; }
+                                }
+                            }
+                        }
+                        let fl: u64 = p.flags[c];
+                        if inm && fl & 1 == 1 {
+                            store pend_read[c] = false;              // :4077-4078
+                            if ev == 0 && g2 { act = 1; }          // full command (:4011-4014)
+                            if ev == 1 && g2 { act = 2; }          // fatal read error (:3997-4000)
+                            if ev == 2 { act = 3; }                  // writable event
+                            if ev == 3 && g2 && c == 0 { act = 4; } // repl data propagated
+                        } else if g2 {
+                            // event fires while the client is not readable: stash it
+                            // (:4073-4075). The store is its own atomic step (below); the
+                            // token stays held until it lands, so main's barrier cannot
+                            // pass between a stale gate read and the stash's visibility.
+                            dostash = true;
+                        }
+                    }
+                }
+                if dostash {
+                    store pend_read[c] = true;                       // :4073-4075
+                    lock p = proto { p.rdeliv[t] = false; }          // stash visible; release
+                } else if !(act == 1 || act == 2) {
+                    lock p = proto { p.rdeliv[t] = false; }          // no delivery; release
+                }
+                if act == 1 || act == 2 {
+                    // enqueuePendingClientsToMainThread (:116-145) — same shape as the
+                    // stashed-delivery site above
+                    fm = true;
+                    let mut did: bool = false;
+                    let mut old5: u64 = 0;
+                    lock p = proto {
+                        let l4: u64 = p.ring_len[rlen_i(K_P2M, t)];
+                        if l4 > 0 {
+                            old5 = p.ring_len[rlen_i(K_MPEND, t)];
+                                                        for i in 0..4usize {
+                                if (i as u64) < l4 {
+                                    p.ring[ri(K_MPEND, t, old5 + i as u64)] = p.ring[ri(K_P2M, t, i as u64)];
+                                    p.ring[ri(K_P2M, t, i as u64)] = -1;
+                                }
+                            }
+                            p.ring_len[rlen_i(K_MPEND, t)] = old5 + l4;
+                            p.ring_len[rlen_i(K_P2M, t)] = 0;
+                            did = true;
+                        }
+                    }
+                    if did {
+                        let r0: bool = load running[0];
+                        if old5 == 0 && !r0 { store notif_main[t] = true; }   // :47-50
+                        if notify_always { store notif_main[t] = true; }
+                    }
+                    fm = false;
+                    lock p = proto {
+                        let eflag: u64 = if act == 1 { 0b100 } else { 0b10000 };
+                        if skip_flag_clear {
+                            p.flags[c] = p.flags[c] | eflag;                      // VARIANT
+                        } else {
+                            p.flags[c] = (p.flags[c] & !0b11) | eflag;            // :134
+                        }
+                        {
+                            let ml: u64 = p.ring_len[rlen_i(K_MAN, t)];
+                            let mut f: u64 = ml;
+                                                        for i in 0..4usize {
+                                if (i as u64) < ml {
+                                    if p.ring[ri(K_MAN, t, i as u64)] == c as i64 { f = i as u64; }
+                                }
+                            }
+                                                        for j in 0..3usize {
+                                if (j as u64) >= f && (j as u64) + 1 < ml {
+                                    p.ring[ri(K_MAN, t, j as u64)] = p.ring[ri(K_MAN, t, j as u64 + 1)];
+                                }
+                            }
+                            p.ring[ri(K_MAN, t, ml - 1)] = -1;
+                            p.ring_len[rlen_i(K_MAN, t)] = ml - 1;
+                        }
+                        p.ring[ri(K_P2M, t, p.ring_len[rlen_i(K_P2M, t)])] = c as i64;
+                        p.ring_len[rlen_i(K_P2M, t)] += 1;
+                        p.rdeliv[t] = false;    // delivery complete (review H2)
+                    }
+                }
+                if act == 3 {
+                    // writeToClient (:2970-2971 gate passes): the socket takes everything
+                    lock p = proto { p.has_replies[c] = false; }
+                }
+                if act == 4 {
+                    lock p = proto { p.has_replies[0] = true; }   // repl data (:186-190 feeds)
+                }
+            }
+        }
+
+        // ---- IOThreadBeforeSleep (:872-907) ----------------------------------------------
+        // processClientsFromMainThread poll (:886); if empty: running=0 (:894) and re-drain
+        // (:896). dont_sleep (:888-892) skips the running=0 store entirely.
+        let mut dont_sleep: bool = false;
+        let mut dpass: u64 = 0;
+        loop {
+            let mut nd: u64 = 0;
+            lock p = proto {
+                let la: u64 = p.ring_len[rlen_i(K_PEND, t)];
+                let lb: u64 = p.ring_len[rlen_i(K_PROC, t)];
+                                for i in 0..4usize {
+                    if (i as u64) < la {
+                        p.ring[ri(K_PROC, t, lb + i as u64)] = p.ring[ri(K_PEND, t, i as u64)];
+                        p.ring[ri(K_PEND, t, i as u64)] = -1;
+                    }
+                }
+                p.ring_len[rlen_i(K_PROC, t)] = lb + la;
+                p.ring_len[rlen_i(K_PEND, t)] = 0;
+            }
+            loop {
+                let mut more: bool = false;
+                let wc: u64 = choose(0..2);
+                lock p = proto {
+                    if p.ring_len[rlen_i(K_PROC, t)] > 0 {
+                        more = true;
+                        let hc: i64 = p.ring[ri(K_PROC, t, 0)];
+                        let hf: u64 = p.flags[hc as usize];
+                        if hf & 0b10000 != 0 {
+                            // asked to close: hand to main for freeClient
+                            // (:829-831 -> :116-145); the hop through t->clients is netted
+                            // out (header). Pop proc[t] head, push pend2main[t].
+                            {
+                                let pl: u64 = p.ring_len[rlen_i(K_PROC, t)];
+                                                                for i in 0..3usize {
+                                    if (i as u64) + 1 < pl {
+                                        p.ring[ri(K_PROC, t, i as u64)] = p.ring[ri(K_PROC, t, i as u64 + 1)];
+                                    }
+                                }
+                                p.ring[ri(K_PROC, t, pl - 1)] = -1;
+                                p.ring_len[rlen_i(K_PROC, t)] = pl - 1;
+                            }
+                            p.ring[ri(K_P2M, t, p.ring_len[rlen_i(K_P2M, t)])] = hc;
+                            p.ring_len[rlen_i(K_P2M, t)] += 1;
+                        } else {
+                            // flags READ|WRITE asserted clear at :813 (claim flag_safety);
+                            // pop proc[t] head, link into managed[t] (:820-822)
+                            {
+                                let pl: u64 = p.ring_len[rlen_i(K_PROC, t)];
+                                                                for i in 0..3usize {
+                                    if (i as u64) + 1 < pl {
+                                        p.ring[ri(K_PROC, t, i as u64)] = p.ring[ri(K_PROC, t, i as u64 + 1)];
+                                    }
+                                }
+                                p.ring[ri(K_PROC, t, pl - 1)] = -1;
+                                p.ring_len[rlen_i(K_PROC, t)] = pl - 1;
+                            }
+                            p.ring[ri(K_MAN, t, p.ring_len[rlen_i(K_MAN, t)])] = hc;
+                            p.ring_len[rlen_i(K_MAN, t)] += 1;
+                            // enable read and write, clear PENDING_COMMAND (:834-835); bind
+                            // the conn once (:837-841); write pending replies (:854)
+                            p.flags[hc as usize] = (hf | 0b11) & !0b100;
+                            p.bound[hc as usize] = true;
+                            if wc == 1 && p.has_replies[hc as usize] {
+                                p.has_replies[hc as usize] = false;
+                            }
+                        }
+                    }
+                }
+                if more { nd += 1; } else { break; }
+            }
+            // the drain's CLOSE_ASAP path staged clients for main: flush them now
+            // (:131-133 inside the per-client enqueue, threshold abstracted to 1)
+            fm = true;
+            let mut did: bool = false;
+            let mut old5: u64 = 0;
+            lock p = proto {
+                let l4: u64 = p.ring_len[rlen_i(K_P2M, t)];
+                if l4 > 0 {
+                    old5 = p.ring_len[rlen_i(K_MPEND, t)];
+                                        for i in 0..4usize {
+                        if (i as u64) < l4 {
+                            p.ring[ri(K_MPEND, t, old5 + i as u64)] = p.ring[ri(K_P2M, t, i as u64)];
+                            p.ring[ri(K_P2M, t, i as u64)] = -1;
+                        }
+                    }
+                    p.ring_len[rlen_i(K_MPEND, t)] = old5 + l4;
+                    p.ring_len[rlen_i(K_P2M, t)] = 0;
+                    did = true;
+                }
+            }
+            let r0: bool = load running[0];
+            if did && old5 == 0 && !r0 { store notif_main[t] = true; }   // :47-50
+            if did && notify_always { store notif_main[t] = true; }
+            fm = false;
+            dpass += 1;
+            if dpass == 1 {
+                if nd > 0 {
+                    dont_sleep = true;              // :888-892
+                    break;
+                }
+                store running[t] = false;           // :894
+                if no_redrain_io { break; }         // VARIANT: drop the :896 re-drain
+            }
+            if dpass == 2 { break; }
+        }
+
+        // handlePauseAndResume (:486-500, called at :902)
+        let pw: u64 = load paused_w[t];
+        if pstate(pw) == P_PAUSING {
+            store paused_w[t] = pw - P_PAUSING + P_PAUSED;   // :491
+            aux { io_hs[t] = true; }
+            loop {
+                let pw2: u64 = load paused_w[t];
+                if pstate(pw2) == P_RESUMING { break; }      // spin (:493-494)
+            }
+            let pw3: u64 = load paused_w[t];                 // reload: the count is main's
+            store paused_w[t] = pw3 - P_RESUMING + P_UNPAUSED; // :496
+            aux { io_hs[t] = false; }
+        }
+
+        // aeApiPoll sleep; wake on the notifier or any socket/timer event on this loop
+        if !dont_sleep {
+            label io_asleep;
+            loop {
+                if load notif_io[t] { break; }
+                let w: u64 = choose(0..2);
+                if w == 1 { break; }
+            }
+            store notif_io[t] = false;              // handleEventNotifier (:790-792)
+        }
+        // IOThreadAfterSleep (:909-916)
+        store running[t] = true;                    // :914
+    }
+}
+
+// ---- ThreadsManager signal handlers (threads_mngr.c:104-115, async) -----------------------------
+
+proc sigh[t in 1..(IOT + 1)] daemon {
+    loop {
+        if load main_done { break; }   // ThreadsManager runs only during main's rounds
+        if load tm_sig[t] {
+            store tm_sig[t] = false;
+            // invoke_callback: read g_callback (:108) ...
+            let cb: bool = load tm_cb_set;
+            label sig_cb_read;
+            if cb {
+                // ... run it and count done (:110-111). The label above is the interleaving
+                // point of the documented hazard: a handler that observed a live callback may
+                // increment g_num_threads_done after a timed-out run's cleanup (:70-76).
+                fetch tm_done += 1;
+                aux { tm_fired[t] += 1; }
+            }
+            // else: NULL callback (:109-112) — logs, never increments; wait_threads then
+            // hangs to its timeout
+        }
+    }
+}
+
+// ---- the invariant ladder (design "Invariant ladder"; bottom-up, each before the ones above) ----
+
+// strengthening fact for the ladder: the initial assignment step runs exactly once, from
+// the initial state, so the ring is still empty when it runs. Without it the induction
+// pre-states the claims allow at main.at(assign) include states no run reaches (a 2400s
+// guard run on slots_valid named exactly this step: ring_len[M2IO,1]==3 with all clients
+// CS_RING satisfies every claim, and the assignment loop then pushes a list past length 4).
+lemma assign_from_empty:
+    !(main.at(assign) || main.at("start") || main.at("lock p = proto", 1))
+        || (forall i in 0..28 { proto.ring_len[i] == 0 });
+
+// structural floor: lengths bounded, live slots hold real client ids
+invariant slots_valid:
+    (forall i in 0..28 { proto.ring_len[i] <= 4 })
+        && (forall s in 0..112 {
+            !(((s % 4) as u64) < proto.ring_len[slen(s)])
+                || (proto.ring[s] >= 0 && proto.ring[s] < CLIENTS as i64)
+        });
+
+// L1 (C4): a client in any transfer list has READ|WRITE clear
+// (set iothread.c:134/:375; asserted :661/:813)
+invariant flag_safety:
+    forall s in 0..112 {
+        !(proto.ring[s] >= 0 && ((s % 4) as u64) < proto.ring_len[slen(s)])
+            || skind(s) == K_MAN
+            || (proto.flags[proto.ring[s] as usize] & 0b11) == 0
+    };
+
+// L2 (C5): conservation, per client (review M3/audit G3 — the old aggregate sum allowed a
+// drop+duplicate pair to net to CLIENTS): every client occupies exactly one live ring slot
+// iff it is CS_RING, and never two slots; off-list it holds exactly one cstate by enum
+// (ring of recon 2; drain assert :868)
+invariant conservation:
+    forall c in 0..CLIENTS {
+        (0..112).filter(|s| proto.ring[*s] == c as i64 && ((*s % 4) as u64) < proto.ring_len[slen(*s)]).count() <= 1
+            && (!(proto.cstate[c] == CS_RING)
+                || (0..112).filter(|s| proto.ring[*s] == c as i64 && ((*s % 4) as u64) < proto.ring_len[slen(*s)]).count() == 1)
+            && (!((0..112).filter(|s| proto.ring[*s] == c as i64 && ((*s % 4) as u64) < proto.ring_len[slen(*s)]).count() == 1)
+                || proto.cstate[c] == CS_RING)
+    };
+
+// L3 (C4): ownership — a client on any handoff list up to and including
+// mainThreadPendingClients carries its io thread's running_tid; it becomes MAIN only when
+// main pops it into mainThreadProcessingClients (:665 — enqueuePendingClientsToMainThread
+// :116-145 does NOT touch running_tid; the :661 flag assert, not running_tid, guards the
+// transit window). CLAIM CORRECTION vs the design's L3: the design had "client in main
+// lists => run_tid == 0", which the C falsifies for main_pend (the 32M-state smoke trace
+// reached exactly that legal state). CLAIM CORRECTION 2 (review H1/audit G4): the join
+// :630-632 moves clients into mainThreadProcessingClients BEFORE the pop sets
+// running_tid = MAIN (:665), so a main_proc client legally carries its io tid until
+// popped — a tiny-block exhaust falsified the stricter wording at 79,746 states.
+// run_tid stores remain only :190/:665/:725 (+ iothread.c:278, networking.c:145-146),
+// owner-only.
+invariant ownership:
+    (forall s in 0..112 {
+        !(proto.ring[s] >= 0 && ((s % 4) as u64) < proto.ring_len[slen(s)])
+            || (skind(s) <= K_MPEND && proto.run_tid[proto.ring[s] as usize] == sthr(s))
+            || (skind(s) == K_MPROC && (proto.run_tid[proto.ring[s] as usize] == 0
+                || proto.run_tid[proto.ring[s] as usize] == sthr(s)))
+    })
+        && (forall c in 0..CLIENTS {
+            !(proto.cstate[c] == CS_MAIN_HELD || proto.cstate[c] == CS_MAIN_KEPT)
+                || proto.run_tid[c] == 0
+        });
+
+// L4 (C1/C2): the pause handshake's state discipline — PAUSING/RESUMING only under main's
+// control, and the nesting counter gates both signals (:434-436/:466-467). The count bound
+// 2 is the MODEL's nesting parameter (np in {1,2}, main's pause scope), not a C bound:
+// PausedIOThreads[] (:422) is an unbounded plain counter (:434); deeper nesting is out of
+// model scope (review L10).
+invariant pause_graph:
+    forall t in 1..(IOT + 1) {
+        pcount(paused_w[t]) <= 2
+            && (!(pcount(paused_w[t]) > 0)
+                || pstate(paused_w[t]) == P_PAUSING || pstate(paused_w[t]) == P_PAUSED)
+            && (!(pcount(paused_w[t]) == 0)
+                || pstate(paused_w[t]) == P_UNPAUSED || pstate(paused_w[t]) == P_RESUMING)
+    };
+
+// C1: while an io thread is PAUSED it sits inside handlePauseAndResume (:486-500) — no
+// client-list work is possible (main's barrier at :452-454 is what makes the CS safe)
+invariant paused_window:
+    forall t in 1..(IOT + 1) { !(pstate(paused_w[t]) == P_PAUSED) || io_hs[t] };
+
+// C3 safety half: main enters its pause critical section only with the target PAUSED
+invariant pause_cs_safe:
+    !main.at(pause_cs) || pstate(paused_w[main.pause_target as usize]) == P_PAUSED;
+
+// C1: the pause state only ever cycles UNPAUSED -> PAUSING -> PAUSED -> RESUMING -> UNPAUSED
+transition pause_transitions:
+    forall t in 1..(IOT + 1) {
+        pstate(paused_w[t]) == pstate(old.paused_w[t])
+            || (pstate(old.paused_w[t]) == P_UNPAUSED && pstate(paused_w[t]) == P_PAUSING)
+            || (pstate(old.paused_w[t]) == P_PAUSING && pstate(paused_w[t]) == P_PAUSED)
+            || (pstate(old.paused_w[t]) == P_PAUSED && pstate(paused_w[t]) == P_RESUMING)
+            || (pstate(old.paused_w[t]) == P_RESUMING && pstate(paused_w[t]) == P_UNPAUSED)
+    };
+
+// C1: while PausedIOThreads[t] > 0 the io thread performs no client-list transition (the
+// exemption is main's own pause CS moving one client, marked by cs_move_t). Compares the
+// full contents of the four io-side lists, not just lengths (review L9: a same-length
+// replacement escaped); kinds 1..4 are exactly PEND/PROC/MAN/P2M.
+transition io_quiet_while_paused:
+    forall t in 1..(IOT + 1) {
+        pcount(old.paused_w[t]) == 0 || cs_move_t == t as u64
+            || (forall u in 0..16usize {
+                proto.ring[ri(1 + u / 4, t, (u % 4) as u64)]
+                    == old.proto.ring[ri(1 + u / 4, t, (u % 4) as u64)]
+            })
+    };
+
+// L5 (C6): no lost wakeup in either direction — a client never sits in a transfer list with
+// the receiver asleep and no pending notification (trigger conditions :615/:47-50 vs
+// re-drains :894-897, server.c:2135-2140). The flush_t/fm exemptions cover exactly the
+// join->trigger window of a flush in flight (the C's own window between the mutex-protected
+// join :605-608/:36-40 and the elided trigger :615/:47-50).
+invariant no_lost_wakeup:
+    (forall u in 0..IOT {
+        !(proto.ring_len[rlen_i(K_PEND, u + 1)] > 0 && io[u].at(io_asleep))
+            || notif_io[u + 1]
+            || main.flush_t == (u + 1) as u64
+    })
+        && (forall u in 0..IOT {
+            !(proto.ring_len[rlen_i(K_MPEND, u + 1)] > 0 && main.at(main_asleep))
+                || notif_main[u + 1]
+                || io[u].fm
+        });
+
+// L6 (C7): ThreadsManager run integrity — the done counter never exceeds the run's tids, a
+// dead run leaves no count behind (:148-156), and no tid's callback fires twice in one run.
+// tm_cleaning scopes out the C's own cleanup transient (len 0 at :150 while done still
+// counts the finished run until :151 — review M4); a straggler increment that SURVIVES
+// cleanup still violates the claim (done>0 with no run in progress).
+invariant tm_barrier:
+    (tm_cleaning || tm_done <= tm_len)
+        && (tm_inprog || tm_done == 0)
+        && (forall t in 1..(IOT + 1) { tm_fired[t] <= 1 });
+
+// L7 (C5+C6, THE CRUX): at quiescence after ROUNDS every client is back in a managed set or
+// an off-list terminal — no client is stranded in a transfer list
+invariant round_closure:
+    !main.done()
+        || ((0..112).filter(|s| proto.ring[*s] >= 0 && ((*s % 4) as u64) < proto.ring_len[slen(*s)]
+                && skind(*s) != K_MAN).count() == 0
+            && (0..CLIENTS).filter(|c| proto.cstate[*c] == CS_NEW).count() == 0);
+
+// C3 liveness: main's pause barrier always completes (the io thread reaches
+// handlePauseAndResume every IOThreadBeforeSleep, :902, and :446 wakes a polling thread)
+property pause_completes for t in 1..(IOT + 1):
+    (main.at(pause_wait) && main.pause_target == t as u64) leads_to main.at(pause_done);
+
+// C6 liveness: a pending command is eventually consumed (the handoff ring never strands
+// it). Consumption includes main's own processing before a keep (:687-695 precedes :711),
+// so a kept client's bit clears by consumption, not erasure (review M5/audit G7).
+property cmd_eventually_processed for c in 0..CLIENTS:
+    (proto.flags[c] & 0b100) != 0 leads_to (proto.flags[c] & 0b100) == 0;
+
+// C8 liveness: a read event stashed while the client sat in main is eventually retried in
+// the io thread (networking.c:4073-4078, replication.c:186-190) — no read is lost
+property repl_read_not_lost for c in 0..CLIENTS:
+    pend_read[c] leads_to !pend_read[c];
+
+// ---- expectations (design "Variants") -----------------------------------------------------------
+
+expect [] => pass;
+expect [no_redrain_io] => violates no_lost_wakeup;
+expect [no_redrain_main] => violates no_lost_wakeup;
+expect [skip_flag_clear] => violates flag_safety;
+expect [notify_always] => pass;        // spurious wakeups are safe: robustness check
+expect [resume_early] => violates pause_graph;
+expect [tm_late_signal] => violates tm_barrier;   // documented hazard (:70-76), not a
+                                                  // production-path claim (timeout is 2s)

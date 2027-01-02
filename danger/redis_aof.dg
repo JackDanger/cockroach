@@ -1,0 +1,2061 @@
+// Redis AOF: state machine, rewrite switching, multi-part manifest, fsync
+// policies, WAITAOF — modeled in Danger.
+//
+// Sources: valkey/src @ pinned cd9f4b3eaea82038df1914373461ef10e7d15afd
+//   (src/aof.c, src/server.h, src/server.c, src/bio.c, src/replication.c,
+//    src/blocked.c, src/childinfo.c — every transition cites path:line)
+// Provenance: modeled from redis/src @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+//   (redis @ 2c5cf6d). Every path:line citation in this file is a
+//   (redis@2c5cf6d line) — none of the cited paths was renamed in valkey
+//   (iothread.c->io_threads.c and dict.c->hashtable.c are not cited here);
+//   the valkey line mapping and behavior deltas live in
+//   docs/recon/aof-valkey-drift.md (VALKEY-DRIFT-COMPLETE).
+// Design: docs/design/aof.md (DESIGN-COMPLETE) · Recon: docs/recon/aof.md (RECON-COMPLETE)
+//
+// Modeled: AOF_OFF/ON/WAIT_REWRITE state machine (startAppendOnly aof.c:1313-1355,
+// stopAppendOnly aof.c:1279-1308), command feeding (feedAppendOnlyFile
+// aof.c:1755-1760), the flush/fsync policy machine (flushAppendOnlyFile
+// aof.c:1455-1667 + BIO worker bio.c:242-396), the background-rewrite
+// handshake (rewriteAppendOnlyFileBackground aof.c:3338-3434, child
+// aof.c:3396-3412, backgroundRewriteDoneHandler aof.c:4011-4198), the
+// multi-part manifest (dup-modify-persist-swap aof.c:410-619) with explicit
+// crash points, and WAITAOF local+replica ack accounting (replication.c:4998-5114).
+//
+// Named abstractions (deviations from source, each with its reason):
+//  D1 One `aof` machine for the whole event loop (design §0.1). Redis is
+//     single-threaded; command execution, beforeSleep flush and serverCron
+//     are handlers of one machine. Interleaving = the checker's choice of
+//     enabled handler (server.c:2105-2106, 1730-1816).
+//  D2 Design-fix (L1): the design's `fd != CLOSED <=> aof_state != OFF` is
+//     falsified by the real code: when the fork in startAppendOnly's rewrite
+//     fails, the function returns with aof_state = AOF_OFF (aof.c:1331-1335)
+//     while aof_fd is still bound to the temp INCR opened at aof.c:1082-1090
+//     (the old fd is only closed on the next openNewIncrAofForAppend,
+//     aof.c:1119-1123). L1 below is the corrected form: OFF => buf empty and
+//     any bound fd is an UNLISTED (temp/orphan) file.
+//  D3 bioDrainWorker blocking fold (aof.c:3389): the rewrite start's drain is
+//     modeled as a gate (RewFork waits while q_fsync + q_close > 0) instead of
+//     a blocking call. The real drain waits for the whole worker queue
+//     (bio.c:398-406: while (listLength(bio_jobs[worker]) > 0)), and
+//     bio_job_to_worker maps both BIO_AOF_FSYNC and BIO_CLOSE_AOF to worker 1
+//     (bio.c:60-63), so it covers close jobs too (repair H1). Equivalent: the
+//     event loop cannot act until the drain finishes either way, and only
+//     main submits jobs. V-drain removes it.
+//  D4 Temp INCR = an unlisted incr seq slot. The C temp file
+//     (getTempIncrAofName aof.c:493-495) becomes a manifest-referenced INCR
+//     only at the done-handler rename (aof.c:4059-4090). The model allocates
+//     the file's seq slot at open (aof.c:1082-1090) and treats "listed in the
+//     manifest" as the rename. This keeps BIO fsync jobs pointed at one file
+//     identity across the rename — no stale-job aliasing — while seq values
+//     stay fresh and increasing (getNewIncrAofName aof.c:474-490).
+//  D5 Child = one daemon proc, generation-tagged. Fork stores
+//     child_outcome = gen*4 then child_gen = gen; the child CASes its exit
+//     code into gen*4+{1=OK,2=FAIL} (aof.c:3396-3412 exitFromChild(0|1)).
+//     killAppendOnlyChild's SIGUSR1 + blocking waitpid (aof.c:1262-1277,
+//     called from stopAppendOnly aof.c:1304) CASes gen*4 -> gen*4+3 and reaps
+//     synchronously, so the done handler never runs for a killed child
+//     (server.c:1491-1505 dispatch is modelled by the reap branch). The CAS
+//     race is the real kill-vs-exit race; DONE_KILLED is never observable in
+//     the outcome word because the kill path resets it in the same step.
+//  D6 Replicas = monotone FACK oracles folded into the event loop (design
+//     §0.8 + transition T12): FACK arrival is a main-thread event in Redis
+//     (replication.c runs on the event loop), so replica_ack is `aof` state
+//     advanced by a main handler; repl_aof_off bumps only on increase
+//     (replication.c:1569-1573) and FACK is emitted only while fsynced != -1
+//     (replication.c:4682-4690). The replication stream itself is recon §9.13.
+//  D7 Writes are offset tokens (design §0.2): a fed command is offset k,
+//     master_off increments once per feed (propagateNow server.c:3887, woff
+//     snapshot server.c:4543-4545). Payload/SELECT/RESP framing is recon §9.2.
+//  D8 Files are (start, len, synced) triples; BASE files are (fork_off)
+//     coverage, fsynced by the child before exit (rewriteAppendOnlyFile
+//     aof.c:3258-3334). Manifest = {base?, incr list, history masks, seq
+//     counters} + a persisted copy for the crash transition (aof.c:410-437,
+//     curr_*_file_seq persisted in the manifest file aof.c:458-484).
+//  D9 Clocks are 3-valued (design §0.7): {LT1S, GE1S} for the 1000 ms everysec
+//     gate (aof.c:1482,1661) and {NONE, WAITING(<2s), FORCED(>=2s)} for the
+//     2000 ms postpone budget (aof.c:1499-1521). A `tick` branch advances
+//     each nondeterministically (wall clock is environment).
+// D10 aof_no_fsync_on_rewrite is fixed to the default "no" (fsync allowed
+//     during rewrite, aof.c:1639-1640) — config-fixed per design §3.
+// D11 end_offset bookkeeping (updateCurIncrAofEndOffset aof.c:1141-1155) and
+//     the backoff limiter (aofRewriteLimited aof.c:1205-1240) are dropped
+//     (recon §9.9; design T6). master_repl_offset may therefore regress at a
+//     crash where the real end_offset keeps it monotone (recon §6) — named.
+// D12 Crash = explicit transition (design §0.6) at any loop turn or between
+//     the phase steps of the rewrite-start / done-handler sequences (the
+//     design's named crash points: aof.c:1103-1134 openNewIncr, aof.c:4032-4108
+//     switch sequence, aof.c:566-607 manifest write). Rename atomicity is
+//     assumed (POSIX), so a torn manifest is impossible in the base model;
+//     V-rename removes the atomicity (CrashConsistency then fails in the
+//     torn window, as the loader would, aof.c:271-408). The loader's
+//     fatal-on-truncated-nonlast-file path is folded: T9 keeps the
+//     contiguous durable prefix of referenced files and drops references
+//     beyond it (recon §9.6 names truncated-tail recovery out of scope).
+//     That fold IS reachable with REWRITES=1 (repair M2): between the
+//     ON-rotation persist (aof.c:1103-1108) and the done-handler persist
+//     (aof.c:4096-4108) the disk manifest lists two INCRs, and a crash
+//     before the old fd's fsync-close job completes (aof.c:1119-1121 ->
+//     bio.c:317-343) leaves the non-last INCR with an unsynced tail — the
+//     real loader dies (aof.c:2229-2233, 2262-2266: "the truncated file is
+//     not the last file" -> AOF_FAILED) where T9 boots. The aux witness
+//     boot_would_fail records exactly this, so CrashConsistency and the
+//     crash-adjacent claims read as "the manifest is well-formed", not
+//     "the server would boot".
+// D13 Fork/rename/persist failure injection is budgeted at 1 each
+//     (inj_* vars). These are environmental failures (fork aof.c:3414-3420,
+//     rename aof.c:4042-4083, persist aof.c:1103-1108/4096-4108); the budget
+//     bounds the state space. FAILWRITE mirrors the DEBUG AOF-FLUSH-FORCE
+//     write-error knob (aof.c:1418-1424); FAILBIO mirrors a real device
+//     fsync error in the worker (bio.c:318-329) — no DEBUG knob exists for
+//     it (aof.c:1409-1433 injects main-thread write/stall failures only).
+//     When REWRITES is exhausted, further start attempts take the pre-open
+//     failure exit (dirCreateIfMissing, aof.c:3346-3351) — a real early-exit
+//     path that stands in for "no more forks", keeping seq numbers bounded.
+// D16 Design-fix (L8): the design's second StopDurability clause ("all fed
+//     writes <= master_off are in synced of some disk_mf file at OFF") is
+//     stronger than the durability contract at the pin and falsified by a
+//     real trace: after an ON-rotation, the previous INCR's tail is fsynced
+//     only by the outstanding BIO_CLOSE_AOF job (aof.c:1121-1123 ->
+//     bio.c:317-344), and stopAppendOnly fsyncs only the CURRENT fd
+//     (aof.c:1284-1293) — so at OFF the rotation tail can be durable nowhere
+//     yet. It was also never fsync-ACKNOWLEDGED (everysec publishes an
+//     offset only when its fsync completes, bio.c:332-333; the fast path
+//     waits for close jobs, aof.c:1472-1475), so the contract
+//     "no acknowledged write is lost at turn-off" still holds. L8 is stated
+//     as that contract: per-fd fsync-before-close + acknowledged-survives.
+// D15 Blocked WAITAOF slots carry no payload: the (woff, numlocal,
+//     numreplicas) requirement is chosen at reply time (fast/wake/timeout)
+//     instead of at block time. Every reply still explores every requirement
+//     combination and both gate outcomes, and the reply-site aux asserts are
+//     checked against the same fsynced/acks; what is dropped is the
+//     correlation between a blocked requirement and how long the client stays
+//     blocked — pure liveness, which no claim states. Measured on identical
+//     logic with block-time payloads: WRITES=2 went from >64M explored
+//     (incomplete) to 1.9M settled, WRITES=3 to 5.5M settled (port/logs
+//     aof-prove-summary.md), with the same claims tested.
+// D17 BGREWRITEAOF scope reductions (repair M1/L3), both safe-direction:
+//     (i) with an AOF child active the command replies an error and does NOT
+//     schedule (aof.c:3441-3443); the real scheduling branch
+//     (aof.c:3444-3449) is hasActiveChildProcess() (non-AOF child) or
+//     in_exec — neither exists in this model (no RDB children, no MULTI,
+//     recon), and its outcome (rewrite_scheduled=1) is already reachable
+//     (NoStrand's rewrite_scheduled disjunct), so no trace is lost. (ii)
+//     BGREWRITEAOF with AOF OFF is out of scope: at the pin it starts a
+//     rewrite whose openNewIncrAofForAppend early-returns (aof.c:1079-1080)
+//     while the child still rewrites and the done handler swaps the manifest
+//     (aof.c:3436 + 3450-3452) — a manifest mutation with AOF off that no
+//     claim covers; the BACKUP-driven scheduled case is already folded by
+//     name (recon §9.4).
+// D14 WAITAOF waiters are 2 fixed slots (clients_waiting_acks
+//     blocked.c:690-696). Reply truthfulness is by construction of the reply
+//     paths (fast replication.c:5019-5027, wake replication.c:5094-5110,
+//     timeout blocked.c:256-260); aux asserts at each reply site re-check it,
+//     and the real weight sits on the fsynced/justified chain (L2/L9/L9b/L10).
+//
+// B-series findings (real counterexamples kept, each verified against the
+// pin's sources — none is silently weakened away):
+//  B1 fsynced_reploff_pending regresses when a stale BIO_CLOSE_AOF job
+//     completes after a synchronous ALWAYS flush published a newer offset —
+//     the ON-rotation variant (re-derived in repair H1; the previously
+//     recorded drain-routed traces are NOT realizable at the pin, see below).
+//     Chain, all at the pin: (1) an ON-state rewrite rotates the INCR and
+//     queues aof_background_fsync_and_close for the old fd (aof.c:1119-1121
+//     -> bio.c:242-250); ON-state rewrites run NO drain (bioDrainWorker is
+//     AOF_WAIT_REWRITE-only, aof.c:3382-3394), so the close job lives into
+//     the new epoch; (2) a feed + appendfsync=always flush sets pending =
+//     master_repl_offset synchronously (aof.c:1659) with no
+//     bioHasPendingAofFsyncJobs gate (the empty-buffer fast path does gate
+//     on it, aof.c:1472-1475); (3) the close job completes and publishes the
+//     older offset — an unconditional atomicSet (bio.c:332-333) — so pending
+//     regresses (and the beforeSleep apply gate server.c:2115-2118 can then
+//     leave fsynced_reploff above it). Impact: no data loss (the offset IS
+//     durable under ALWAYS), but the WAITAOF local-ack watermark regresses —
+//     a client can see acklocal go 1 then 0 and FACK values sent to replicas
+//     can dip (replication.c:4682-4690); it self-heals on the next flush.
+//     Exhibited by the `always2` model (FSYNC=always, REWRITES=2: the second
+//     rewrite start is the ON rotation).
+//     Retired traces: the 39-step `always` trace (failed start -> restart)
+//     and the 98-step `crash` trace (rotation -> stop -> start) routed the
+//     stale close job THROUGH the WAIT_REWRITE drain. At the pin that drain
+//     waits for the WHOLE worker queue (bio.c:398-406: while
+//     (listLength(bio_jobs[worker]) > 0)) and bio_job_to_worker maps both
+//     BIO_AOF_FSYNC and BIO_CLOSE_AOF to worker 1 (bio.c:60-63), so the
+//     close job cannot publish after the drain's pending reset (aof.c:3393).
+//     With the drain corrected (note D3) `always` and `crash` pass
+//     PendingBound/PendingMonotone. PendingMonotone is kept strong (design
+//     L2: "decreases only at OFF entry or WAIT_REWRITE rewrite start").
+//  B2 The empty-buffer fast path treats a FAILED fsync as a completed one
+//     (failbio-model trace, 42 steps). Chain, all at the pin: an everysec
+//     fsync job is submitted and last_incr_fsync_offset is set AT SUBMIT
+//     (aof.c:1663-1664); the job fails in the worker, which sets only
+//     aof_bio_fsync_status and does not publish an offset (bio.c:318-327);
+//     once the queue is empty the fast path sees
+//     last_incr_fsync_offset == last_incr_size and, checking only
+//     bioHasPendingAofFsyncJobs — never aof_bio_fsync_status — lifts
+//     fsynced_reploff_pending to master_repl_offset (aof.c:1464-1475), so
+//     the beforeSleep apply gate (server.c:2115-2118) advances
+//     fsynced_reploff past data whose fsync actually failed, and WAITAOF
+//     will report acklocal = 1 for it (replication.c:5021). No retry of the
+//     failed range happens without new writes: the everysec submit branch
+//     requires last_incr_fsync_offset < last_incr_size and the write-error
+//     retry (server.c:1808-1816) is about aof_last_write_status, not fsync.
+//     Detected by JustifiedDurable (the voucher chain bottoms out in
+//     physical durability); the design's failbio expectation ("safety: no
+//     false acks") is falsified at the pin.
+//  O3 Writes fed during the initial WAIT_REWRITE live only in the temp INCR;
+//     when the rewrite then fails, the done handler drops the buffer AND
+//     deletes the temp INCR (aof.c:4166-4172) — those writes leave the AOF
+//     entirely and survive only in the dataset, re-covered by the next
+//     successful rewrite's BASE (fork snapshot, aof.c:3395-3412). C-SM3's
+//     "every command fed while ON" wording already excludes them (they were
+//     fed in WAIT_REWRITE). The model records this window in cov_broken
+//     (set whenever the cleanup discards a non-empty buffer or a
+//     content-bearing temp/renamed INCR) and L5/L8/L9b are stated outside it.
+//  O2 stopAppendOnly frees aof_buf even when the final forced flush failed
+//     to write it (aof.c:1284-1306: flush error only sets
+//     aof_last_write_status; the fsync failure is logged, aof.c:1288-1291)
+//     — acknowledged writes in the buffer are lost at turn-off under disk
+//     error. C-SM3 holds only outside this window; the model records it in
+//     cov_broken and L5/L8 are stated outside the window (never silently:
+//     the guard is this note).
+//
+// Claims (design §4 ladder, lowest lemma first — declaration order is
+// load-bearing for `danger prove`):
+//   FdStateAgree L1 (corrected, note D2) · PendingBound/PendingMonotone L2 ·
+//   ManifestShape L3 · SingleWriter L4 · BufCoverage L5 · SwitchAtomicity L6 ·
+//   NoStrand L7 · StopDurability L8 · NoFalseLocalAck L9 · JustifiedDurable L9b ·
+//   NoFalseReplicaAck L10 · CrashConsistency L11 · AofSafety (top)
+// Expected-fail controls (design §5): v_buf => BufCoverage, v_skiplast =>
+// SwitchAtomicity, v_rename => CrashConsistency, v_drain => PendingMonotone.
+//
+// Verify (smoke exhaust):
+//   bash port/run-model.sh aof -- --max-states 250000
+//   cd ~/danger && nice -n 10 DANGER_CHECK_THREADS=4 ./target/release/danger check \
+//     danger/redis_aof.dg --model crash -- --max-states 400000
+// Prove tier (prove4 projection, design §6):
+//   cd ~/danger && nice -n 10 DANGER_PROVE_WORK=1000000000 \
+//     ./target/release/danger prove danger/redis_aof.dg
+//
+// Verdict rows (this box): see port/logs/aof-prove-summary.md
+
+param WRITES: usize = 3;    // fed write tokens w1..wK (bounded feeds)
+param REWRITES: usize = 1;  // max rewrite rounds (start attempts that fork)
+param REPLICAS: usize = 2;  // FACK oracles for WAITAOF
+param WAITERS: usize = 2;   // blocked WAITAOF clients
+param FSYNC: usize = 1;     // 0=NO 1=ALWAYS 2=EVERYSEC (server.h:700-702)
+param CRASH: usize = 1;     // crash transitions allowed (0 in smoke)
+param FAILBIO: usize = 0;   // injected bio fsync failures: a real device error in the
+                            // worker (bio.c:318-329); no DEBUG knob exists — aof.c:1409-1433
+                            // injects main-thread write/stall failures only (repair L1)
+param FAILWRITE: usize = 0; // injected main-thread write errors (aof_flush_force_error
+                            // knob, aof.c:1418-1424)
+
+model { WRITES = 3; REWRITES = 1; REPLICAS = 2; WAITERS = 2; FSYNC = 2; CRASH = 0;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+model always { WRITES = 3; REWRITES = 1; REPLICAS = 2; WAITERS = 2; FSYNC = 1; CRASH = 0;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+model crash { WRITES = 3; REWRITES = 1; REPLICAS = 2; WAITERS = 2; FSYNC = 2; CRASH = 1;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+model failbio { WRITES = 3; REWRITES = 1; REPLICAS = 2; WAITERS = 2; FSYNC = 2; CRASH = 0; FAILBIO = 1;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+model failwrite { WRITES = 3; REWRITES = 1; REPLICAS = 2; WAITERS = 2; FSYNC = 2; CRASH = 0; FAILWRITE = 1;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+model vbuf2 { WRITES = 3; REWRITES = 2; REPLICAS = 2; WAITERS = 2; FSYNC = 2; CRASH = 0; FAILWRITE = 1;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+model vdrain2 { WRITES = 3; REWRITES = 2; REPLICAS = 2; WAITERS = 2; FSYNC = 2; CRASH = 0;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+model always2 { WRITES = 3; REWRITES = 2; REPLICAS = 2; WAITERS = 2; FSYNC = 1; CRASH = 0;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+model prove4 { WRITES = 4; REWRITES = 2; REPLICAS = 2; WAITERS = 2; FSYNC = 2; CRASH = 1;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+
+// Expected-fail controls (design §5): each removes one mechanism the claims
+// rely on; a counterexample validates the claim is non-vacuous.
+variant v_buf;       // delete the rewrite-start buf!=0 refusal (aof.c:3361-3375)
+variant v_rename;    // manifest persist without temp+rename atomicity (aof.c:566-607)
+variant v_skiplast;  // mark the fd-bound INCR as HISTORY too (removes aof.c:530-534 skip)
+variant v_drain;     // remove the WAIT_REWRITE bioDrainWorker (aof.c:3389)
+
+const OFF: u64 = 0;      // AOF_OFF (server.h:387)
+const ON: u64 = 1;       // AOF_ON (server.h:388)
+const WAIT_RW: u64 = 2;  // AOF_WAIT_REWRITE (server.h:389)
+const LT1S: u64 = 0;     // mstime - aof_last_fsync < 1000 (aof.c:1482,1661)
+const GE1S: u64 = 1;     // ... >= 1000
+
+#[derive(Clone, Copy)]
+enum Job {
+    Fsync      { off: u64, gen: u64, file: u64, len: u64, fg: u64 },  // bioCreateFsyncJob (bio.c:252-259)
+    FsyncClose { off: u64, gen: u64, file: u64, len: u64, fg: u64 },  // bioCreateCloseAofJob (bio.c:242-250)
+}
+
+// ---- shared state (the C atomics + channels between procs) --------------------
+shared pending: u64 = 0;        // fsynced_reploff_pending (server.h:2586-2589; bio-written bio.c:333),
+                                // packed crash_gen*64 + offset so a job whose process died at a
+                                // crash cannot publish into the new one (the worker thread dies
+                                // with it; a plain load-check would be TOCTOU)
+shared fsynced: i64 = -1;       // fsynced_reploff, -1 sentinel (server.h:2590; aof.c:1302; server.c:3103)
+shared bio_status: u64 = 0;     // aof_bio_fsync_status (server.h:2501; bio.c:321-332)
+shared q_fsync: u64 = 0;        // pending BIO_AOF_FSYNC jobs (bioPendingJobsOfType bio.c:376-386, aofFsyncInProgress aof.c:1243-1248)
+shared q_close: u64 = 0;        // pending BIO_CLOSE_AOF jobs (counted by bioHasPendingAofFsyncJobs bio.c:388-396)
+shared child_gen: u64 = 0;      // fork generation (note D5)
+shared child_outcome: u64 = 0;  // gen*4 + {0 running, 1 OK, 2 FAIL, 3 KILLED} (exit code, server.c:1471-1487)
+shared temp_base_ok: u64 = 0;   // child finished its temp BASE, fsynced (aof.c:3258-3334, 3396-3412)
+shared file_synced: [u64; 8] = [0; 8];  // durable prefix length of incr seq slot, packed
+                                        // crash_gen*512 + open_gen*64 + len (bio/main fsync
+                                        // sites): a slot whose seq is reused after a crash
+                                        // (O_TRUNC, aof.c:783-799) must not inherit a stale
+                                        // job's fsync, and a job in flight at the crash is
+                                        // lost with the dead worker thread
+shared file_gen: [u64; 8] = [0; 8];     // per-slot open generation
+shared crash_gen: u64 = 0;      // process generation; kills in-flight jobs/advances at a crash
+shared next_base_seq: u64 = 1;  // curr_base_file_seq (aof.c:458-459)
+shared next_incr_seq: u64 = 1;  // curr_incr_file_seq (aof.c:478-484)
+
+// ---- aux state (model-only) ---------------------------------------------------
+aux justified: u64 = 0;        // highest offset any fsync completion has vouched for
+aux epoch: u64 = 0;            // bumped at the legitimate pending/fsynced resets (design L2 note)
+aux forked_with_buf: u64 = 0;  // v_buf witness: a fork happened with a non-empty aof_buf
+aux last_reap_ok: u64 = 0;     // set by a successful done handler, cleared at the next reap/crash
+aux cov_broken: u64 = 0;       // buffered writes were dropped unwritten (note O2 / aof.c:4170-4171)
+aux boot_would_fail: u64 = 0;  // repair M2 witness: a crash restart truncated/dropped a
+                               // NON-LAST manifest-referenced INCR, where the real loader
+                               // dies (aof.c:2229-2233, 2262-2266). Diagnostic only; the
+                               // loader's fatal path is folded by note D12, so this fires
+                               // in the `crash` model by design.
+
+// Is seq s listed in a manifest's incr array? (aofManifestReferencesFile, aof.c:903-922)
+fn listed(incr: [u64; 4], n: usize, s: u64) -> u64 {
+    let mut found: u64 = 0;
+    for i in 0..4 {
+        if i < n && incr[i] == s {
+            found = 1;
+        }
+    }
+    found
+}
+
+// Manifest well-formedness (aof.c:349-367 duplicate/monotone rejection,
+// getNewBaseFileNameAndMarkPreAsHistory aof.c:446-470, getNewIncrAofName aof.c:474-490):
+// <= 1 base (single slot), strictly increasing incr seqs, history disjoint
+// from base+incr, seq counters dominate every referenced seq.
+fn shape_ok(incr: [u64; 4], n: usize, base: u64, hist_incr: u64, hist_base: u64,
+            next_b: u64, next_i: u64) -> bool {
+    let mut ok: bool = base < next_b;
+    for i in 0..4 {
+        if i < n {
+            if incr[i] >= next_i || incr[i] == 0 {
+                ok = false;
+            }
+            if i > 0 && incr[i] <= incr[i - 1] {
+                ok = false;
+            }
+            if hist_incr & (1u64 << incr[i]) != 0 {
+                ok = false;
+            }
+        }
+    }
+    if base != 0 && hist_base & (1u64 << base) != 0 {
+        ok = false;
+    }
+    ok
+}
+
+// Contiguous durable prefix over the physical files: BASE seq b covers
+// (0, base_fork[b]] (child snapshot, fsynced aof.c:3258-3334); incr seq s
+// covers (start, start+synced]. Orphan (unlisted/history-not-yet-gc'd) files
+// still hold their fsynced bytes on disk, so they count.
+fn durable_prefix(exists: [u64; 8], start: [u64; 8], synced: [u64; 8],
+                  exists_b: [u64; 4], bfork: [u64; 4]) -> u64 {
+    let mut cov: u64 = 0;
+    for b in 1..4 {
+        if exists_b[b] == 1 && bfork[b] > cov {
+            cov = bfork[b];
+        }
+    }
+    for _p in 0..5 {
+        for s in 1..8 {
+            if exists[s] == 1 && start[s] <= cov && start[s] + synced[s] % 64 > cov {
+                cov = start[s] + synced[s] % 64;
+            }
+        }
+    }
+    cov
+}
+
+// Two manifests identical (the post-persist, post-swap state, aof.c:4097-4113)
+fn manifests_equal(b1: u64, bf1: u64, i1: [u64; 4], n1: usize, hi1: u64, hb1: u64,
+                   b2: u64, bf2: u64, i2: [u64; 4], n2: usize, hi2: u64, hb2: u64) -> bool {
+    b1 == b2 && bf1 == bf2 && n1 == n2 && i1 == i2 && hi1 == hi2 && hb1 == hb2
+}
+
+// Code-side contiguous durable prefix (loads the shared synced lengths)
+fn current_durable_prefix(exists: [u64; 8], start: [u64; 8],
+                          exists_b: [u64; 4], bfork: [u64; 4]) -> u64 {
+    let mut cov: u64 = 0;
+    for b in 1usize..4 {
+        if exists_b[b] == 1 && bfork[b] > cov {
+            cov = bfork[b];
+        }
+    }
+    for _jp in 0usize..5 {
+        for s2 in 1usize..8 {
+            if exists[s2] == 1 && start[s2] <= cov {
+                let sy: u64 = (load file_synced[s2]) % 64;
+                if start[s2] + sy > cov {
+                    cov = start[s2] + sy;
+                }
+            }
+        }
+    }
+    cov
+}
+
+// Monotone-bump a file's durable prefix (fsync of a fd makes its written
+// prefix durable; concurrent main/bio completions race, so CAS-max), but only
+// if the slot's open generation and the process generation are both still the
+// caller's — a stale job must not fsync-credit a reused slot or a dead epoch.
+fn bump_synced(file: u64, len: u64, fg: u64, cg: u64) {
+    loop {
+        let cur: u64 = load file_synced[file as usize];
+        if cur / 512 != cg || (cur % 512) / 64 != fg || len <= cur % 64 {
+            break;
+        }
+        let r = cas file_synced[file as usize]: cur => cg * 512 + fg * 64 + len;
+        if r.is_ok() {
+            break;
+        }
+    }
+}
+
+// ---- the event loop (design §0.1) ----------------------------------------------
+// mailbox<Job>: the machine form needs a mailbox type; nothing ever sends to
+// the event loop, so every state's `else` timeout arm is the only enabled arm.
+machine aof daemon mailbox<Job> {
+    var aof_state: u64 = 0;      // OFF (server.h:2466,387-389)
+    var fd_seq: u64 = 0;         // the incr seq slot aof_fd binds, 0 = closed (server.h:2483; swap aof.c:1119-1124)
+    var buf_len: u64 = 0;        // sdslen(server.aof_buf) in write tokens (server.h:2482; aof.c:1755-1760)
+    var write_err: u64 = 0;      // aof_last_write_status (server.h:2495; aof.c:1596,1607-1611)
+    var postponed: u64 = 0;      // 0=NONE 1=WAITING(<2s) 2=FORCED (aof_flush_postponed_start aof.c:1514-1530)
+    var fsync_clock: u64 = 0;    // mstime - aof_last_fsync vs 1000ms (server.h:2486)
+    var cur_fsync_off: u64 = 0;  // aof_last_incr_fsync_offset (server.h:2477; set at submit aof.c:1661-1662)
+    var rewrite_scheduled: u64 = 0;  // aof_rewrite_scheduled (server.h:2481)
+    var master_off: u64 = 0;     // master_repl_offset (server.h:2584)
+    // manifest, in-memory + persisted copy (aofManifest server.h:2122-2145; dup/persist/swap aof.c:410-619)
+    var mem_base: u64 = 0;       // base seq, 0 = none
+    var mem_base_fork: u64 = 0;  // offsets the base covers: (0, fork]
+    var mem_incr: [u64; 4] = [0; 4];
+    var mem_incr_n: usize = 0;
+    var mem_hist_incr: u64 = 0;  // bitmask by seq
+    var mem_hist_base: u64 = 0;
+    var disk_base: u64 = 0;
+    var disk_base_fork: u64 = 0;
+    var disk_incr: [u64; 4] = [0; 4];
+    var disk_incr_n: usize = 0;
+    var disk_hist_incr: u64 = 0;
+    var disk_hist_base: u64 = 0;
+    var disk_next_base: u64 = 1; // persisted seq counters (aof.c:458-484)
+    var disk_next_incr: u64 = 1;
+    var disk_torn: u64 = 0;      // 1 only inside a v_rename torn-persist window
+    // physical files: seq slot -> (exists, start_offset, written len); synced is shared (bio-written)
+    var exists_incr: [u64; 8] = [0; 8];
+    var incr_start: [u64; 8] = [0; 8];
+    var file_len: [u64; 8] = [0; 8];
+    var exists_base: [u64; 4] = [0; 4];
+    var base_fork: [u64; 4] = [0; 4];
+    // working copy for dup-modify-persist-swap (aofManifestDup aof.c:410-437)
+    var wk_base: u64 = 0;
+    var wk_base_fork: u64 = 0;
+    var wk_incr: [u64; 4] = [0; 4];
+    var wk_incr_n: usize = 0;
+    var wk_hist_incr: u64 = 0;
+    var wk_hist_base: u64 = 0;
+    var reap_new_base: u64 = 0;
+    var reap_new_incr: u64 = 0;
+    // child bookkeeping (server.h:2231-2232 child_type/child_pid)
+    var child_active: u64 = 0;
+    var child_fork_off: u64 = 0;
+    // budgets and failure-injection counters (params; note D13)
+    var feeds_left: usize = WRITES;
+    var rewrites_left: usize = REWRITES;
+    var crashes_left: usize = CRASH;
+    var inj_fork_fail: u64 = 0;
+    var inj_rename_fail: u64 = 0;
+    var inj_persist_fail: u64 = 0;
+    var t5_from_start: u64 = 0;  // rewrite trigger came from startAppendOnly (aof.c:1331-1335 vs cron)
+    var booting: u64 = 0;        // inside a crash+restart body (the process is down)
+    // per-replica AOF fsync acknowledgements (repl_aof_off server.h:1679;
+    // bumped on FACK arrival, replication.c:1569-1573 — a main-thread event,
+    // so the oracle advances in a main handler, note D6)
+    var replica_ack: [u64; 2] = [0; 2];
+    // WAITAOF blocked clients (clients_waiting_acks server.h:2663; bstate server.h:1388-1390)
+    var w_active: [u64; 2] = [0; 2];  // blocked slots carry no payload (note D15)
+
+    start state Loop {
+        else => {
+            choose {
+                // T1 feed(w) — propagateNow -> feedAppendOnlyFile, only while
+                // AOF_ON, or AOF_WAIT_REWRITE with the AOFRW child active
+                // (aof.c:1755-1760); clients are rejected on a latched write
+                // error or a bio fsync error (writeCommandsDeniedByDiskError
+                // server.c:5561-5582)
+                feed => {
+                    if feeds_left > 0
+                        && (aof_state == ON || (aof_state == WAIT_RW && child_active == 1))
+                        && write_err == 0 && load bio_status == 0
+                    {
+                        buf_len += 1;
+                        master_off += 1;
+                        feeds_left -= 1;
+                    }
+                }
+                // T2 flush — beforeSleep flushAppendOnlyFile(0) (server.c:2105-2106),
+                // which also carries the cron postponed/error retries
+                // (server.c:1800-1816: same call, subsumed by every-turn beforeSleep)
+                flush => {
+                    let cur_len: u64 = if fd_seq == 0 { 0 } else { file_len[fd_seq as usize] };
+                    let pd0: u64 = (load pending) % 64;
+                    let has_work: bool = buf_len > 0
+                        || (aof_state == ON && load fsynced != -1 && pd0 > load fsynced as u64)
+                        || (fd_seq != 0 && cur_fsync_off == cur_len
+                            && load q_fsync + load q_close == 0 && pd0 < master_off)
+                        || (fd_seq != 0 && cur_fsync_off < cur_len
+                            && (FSYNC == 1 || (FSYNC == 2 && fsync_clock == GE1S)));
+                    if aof_state != OFF && has_work {
+                        if buf_len == 0 {
+                            if cur_fsync_off == cur_len {
+                                // all written data is fsync'd: lift pending
+                                // (aof.c:1464-1475; waits for BIO_CLOSE_AOF too,
+                                // bioHasPendingAofFsyncJobs bio.c:388-396)
+                                if load q_fsync + load q_close == 0 {
+                                    let cg1: u64 = load crash_gen;
+                                    store pending = cg1 * 64 + master_off;
+                                    aux {
+                                        if master_off > justified {
+                                            justified = master_off;
+                                        }
+                                    }
+                                }
+                            } else if (FSYNC == 2 && fsync_clock == GE1S && load q_fsync == 0)
+                                || FSYNC == 1
+                            {
+                                // un-fsynced file data with an empty buffer
+                                // (aof.c:1477-1498): goto try_fsync
+                                if FSYNC == 1 {
+                                    let fg4: u64 = load file_gen[fd_seq as usize];
+                                    let fgc4: u64 = load crash_gen;
+                                    bump_synced(fd_seq, cur_len, fg4, fgc4);
+                                    cur_fsync_off = cur_len;
+                                    fsync_clock = LT1S;
+                                    let cg2: u64 = load crash_gen;
+                                    store pending = cg2 * 64 + master_off;
+                                    aux {
+                                        if master_off > justified {
+                                            justified = master_off;
+                                        }
+                                    }
+                                } else if FSYNC == 2 && fsync_clock == GE1S {
+                                    if load q_fsync == 0 {
+                                        fetch q_fsync += 1;
+                                        let cg: u64 = load crash_gen;
+                                        let fg: u64 = load file_gen[fd_seq as usize];
+                                        send to bio: Job::Fsync {
+                                            off: master_off, gen: cg,
+                                            file: fd_seq, len: cur_len, fg,
+                                        };
+                                        cur_fsync_off = cur_len;
+                                    }
+                                    fsync_clock = LT1S;
+                                }
+                            }
+                        } else {
+                            let mut proceed: bool = true;
+                            if FSYNC == 2 && load q_fsync > 0 {
+                                // EVERYSEC postpone window (aof.c:1499-1521)
+                                if postponed == 0 {
+                                    postponed = 1;
+                                    proceed = false;
+                                } else if postponed == 1 {
+                                    proceed = false;
+                                } else {
+                                    // >= 2s: write anyway; aof_delayed_fsync++
+                                    // is observability (recon §9.10)
+                                }
+                            }
+                            if proceed {
+                                let fail: u64 = if FAILWRITE == 1 { choose(0..2) } else { 0 };
+                                if fail == 1 {
+                                    // write error: ftruncate-back / partial-keep
+                                    // folded to full failure; buffer kept, writes
+                                    // latch (aof.c:1558-1604)
+                                    write_err = 1;
+                                    if FSYNC == 1 {
+                                        // exit(1) under ALWAYS (aof.c:1599)
+                                        goto Dead;
+                                    }
+                                } else {
+                                    file_len[fd_seq as usize] += buf_len;
+                                    buf_len = 0;
+                                    write_err = 0;  // recovery (aof.c:1607-1611)
+                                    postponed = 0;  // aof.c:1548
+                                    let cur_len2: u64 = file_len[fd_seq as usize];
+                                    if FSYNC == 1 {
+                                        // synchronous fsync (aof.c:1641-1659)
+                                        let fg5: u64 = load file_gen[fd_seq as usize];
+                                        let fgc5: u64 = load crash_gen;
+                                        bump_synced(fd_seq, cur_len2, fg5, fgc5);
+                                        cur_fsync_off = cur_len2;
+                                        fsync_clock = LT1S;
+                                        let cg3: u64 = load crash_gen;
+                                        store pending = cg3 * 64 + master_off;
+                                        aux {
+                                            if master_off > justified {
+                                                justified = master_off;
+                                            }
+                                        }
+                                    } else if FSYNC == 2 && fsync_clock == GE1S {
+                                        if load q_fsync == 0 {
+                                            // aof_background_fsync (aof.c:1663
+                                            // -> 1252-1254 -> bio.c:252-259)
+                                            fetch q_fsync += 1;
+                                            let cg: u64 = load crash_gen;
+                                            let fg: u64 = load file_gen[fd_seq as usize];
+                                            send to bio: Job::Fsync {
+                                                off: master_off, gen: cg,
+                                                file: fd_seq, len: cur_len2, fg,
+                                            };
+                                            cur_fsync_off = cur_len2;
+                                        }
+                                        fsync_clock = LT1S;  // aof.c:1666
+                                    }
+                                }
+                            }
+                        }
+                        // beforeSleep apply gate (server.c:2115-2118)
+                        if aof_state == ON && load fsynced != -1 {
+                            let pw3: u64 = load pending;
+                            store fsynced = (pw3 % 64) as i64;
+                        }
+                    }
+                }
+                // clocks advance (note D9): the only comparisons in the source
+                // are >= 1000 ms (aof.c:1482,1661) and < 2000 ms (aof.c:1509)
+                tick => {
+                    choose {
+                        fsync_tock => {
+                            if fsync_clock == LT1S {
+                                fsync_clock = GE1S;
+                            }
+                        }
+                        postpone_tock => {
+                            if postponed == 1 {
+                                postponed = 2;
+                            }
+                        }
+                    }
+                }
+                // T3a cron: scheduled rewrite pickup (server.c:1738-1746);
+                // aofRewriteLimited backoff folded (note D11)
+                cron_pickup => {
+                    if child_active == 0 && rewrite_scheduled == 1 {
+                        t5_from_start = 0;
+                        goto RewStart;
+                    }
+                }
+                // T3b cron: growth-triggered auto rewrite (server.c:1784-1792);
+                // gated on the fork budget so budget exhaustion cannot spin
+                // new INCR files (note D13)
+                cron_auto => {
+                    if aof_state == ON && child_active == 0 && rewrites_left > 0 {
+                        t5_from_start = 0;
+                        goto RewStart;
+                    }
+                }
+                // BGREWRITEAOF (aof.c:3436-3455)
+                bgrewrite => {
+                    if aof_state != OFF {
+                        if child_active == 1 {
+                            // repair M1: "already in progress" error reply,
+                            // NO scheduling (aof.c:3441-3443); the scheduling
+                            // branch (aof.c:3444-3449) needs a non-AOF child
+                            // or in_exec — out of scope (note D17)
+                        } else {
+                            t5_from_start = 0;
+                            goto RewStart;
+                        }
+                    }
+                }
+                // T8 reap: checkChildrenDone waitpid dispatch (server.c:1491-1505)
+                // -> backgroundRewriteDoneHandler (aof.c:4011-4198)
+                reap => {
+                    let w: u64 = load child_outcome;
+                    if child_active == 1 && w % 4 != 0 {
+                        if w % 4 == 2 {
+                            // child failed (aof.c:4143-4161); DONE_KILLED never
+                            // reaches here — the kill path reaps synchronously
+                            // (aof.c:1262-1277,1304; note D5)
+                            store temp_base_ok = 0;  // aofRemoveTempFile (aof.c:4167)
+                            if aof_state == WAIT_RW {
+                                if buf_len > 0 {
+                                    aux { cov_broken = 1; }  // note O2 window
+                                }
+                                buf_len = 0;  // aof.c:4170-4171
+                                if fd_seq != 0 && listed(mem_incr, mem_incr_n, fd_seq) == 0 {
+                                    if file_len[fd_seq as usize] > 0 {
+                                        aux { cov_broken = 1; }  // note O3: flushed content
+                                        // discarded with the temp INCR
+                                    }
+                                    exists_incr[fd_seq as usize] = 0;  // aofDelTempIncrAofFile (aof.c:4172)
+                                }
+                                rewrite_scheduled = 1;  // re-arm (aof.c:4187)
+                            }
+                            child_active = 0;  // resetChildState (server.c:1504,838)
+                            store child_outcome = 0;
+                        } else {
+                            // success path (aof.c:4015-4141): dup the manifest
+                            // (aofManifestDup, aof.c:4031-4032)
+                            aux { last_reap_ok = 0; }
+                            wk_base = mem_base;
+                            wk_base_fork = mem_base_fork;
+                            wk_incr = mem_incr;
+                            wk_incr_n = mem_incr_n;
+                            wk_hist_incr = mem_hist_incr;
+                            wk_hist_base = mem_hist_base;
+                            goto ReapBase;
+                        }
+                    }
+                }
+                // T4 start_aof — CONFIG SET appendonly yes -> startAppendOnly
+                // (applyAppendOnlyConfig aof.c:1370-1377; aof.c:1313-1355).
+                // The scheduled-for-later sub-cases (hasActiveChildProcess /
+                // in_exec, aof.c:1317-1323) are out of scope (repair L2): an
+                // RDB child CAN be active while OFF at the pin —
+                // killAppendOnlyChild returns immediately unless child_type
+                // == CHILD_TYPE_AOF (aof.c:1264-1265) — but RDB children and
+                // MULTI are not modeled (recon), and the scheduled outcome
+                // (rewrite_scheduled=1) is already representable (NoStrand's
+                // rewrite_scheduled disjunct), so no trace is lost.
+                start_aof => {
+                    if aof_state == OFF {
+                        t5_from_start = 1;      // set first: marks the atomic
+                        // startAppendOnly handler window for NoStrand (aof.c:1311-1356
+                        // is one event-loop call; the state is judged mid-call at
+                        // the shared stores below)
+                        aof_state = WAIT_RW;  // aof.c:1316
+                        store bio_status = 0;   // stale bio error ignored (aof.c:1340-1346)
+                        write_err = 0;          // stale write error ignored (aof.c:1348-1353)
+                        fsync_clock = LT1S;     // aof_last_fsync = mstime (aof.c:1338)
+                        goto RewStart;
+                    }
+                }
+                // T6 stop_aof — CONFIG SET appendonly no -> stopAppendOnly
+                // (aof.c:1279-1308)
+                stop_aof => {
+                    if aof_state != OFF {
+                        if fd_seq != 0 {
+                            // flushAppendOnlyFile(1) + redis_fsync + close
+                            // (aof.c:1284-1293; fsync failure only logged,
+                            // aof.c:1288-1291)
+                            if buf_len > 0 {
+                                let fail: u64 = if FAILWRITE == 1 { choose(0..2) } else { 0 };
+                                if fail == 1 {
+                                    write_err = 1;  // buffer kept; freed below (note O2)
+                                } else {
+                                    file_len[fd_seq as usize] += buf_len;
+                                    buf_len = 0;
+                                    write_err = 0;
+                                    postponed = 0;
+                                }
+                            }
+                            let fg7: u64 = load file_gen[fd_seq as usize];
+                            let fgc7: u64 = load crash_gen;
+                            bump_synced(fd_seq, file_len[fd_seq as usize], fg7, fgc7);
+                            let j2: u64 = current_durable_prefix(exists_incr, incr_start,
+                                exists_base, base_fork);
+                            aux {
+                                if j2 > justified {
+                                    justified = j2;
+                                }
+                            }
+                            if buf_len > 0 {
+                                aux { cov_broken = 1; }  // unwritten tail freed (aof.c:1305-1306)
+                            }
+                            if listed(mem_incr, mem_incr_n, fd_seq) == 0
+                                && file_len[fd_seq as usize] > 0
+                            {
+                                // turn-off mid-WAIT_REWRITE: the tail stays in
+                                // the unlisted temp INCR (fsynced, aof.c:1284-1293)
+                                // and the dataset; the next successful rewrite's
+                                // BASE re-anchors the chain (note O3)
+                                aux { cov_broken = 1; }
+                            }
+                            fd_seq = 0;
+                            aux { last_reap_ok = 0; }  // the post-reap configuration ends here
+                        }
+                        // updateCurIncrAofEndOffset dropped (aof.c:1141-1155; note D11)
+                        aof_state = OFF;           // aof.c:1296
+                        // sdsfree (aof.c:1305-1306), moved ahead of the first
+                        // judged point: both writes are unobservable handler
+                        // locals, so the order cannot be told apart
+                        buf_len = 0;
+                        rewrite_scheduled = 0;     // aof.c:1299
+                        cur_fsync_off = 0;         // aof.c:1301
+                        fsync_clock = LT1S;        // aof.c:1288; faithful even on the
+                        // FAILWRITE arm: stopAppendOnly fsyncs regardless of the write
+                        // outcome and stamps aof_last_fsync on fsync SUCCESS
+                        // (aof.c:1285-1289), and the model injects no stop-path fsync
+                        // failure — repair L4 accepted with this reason
+                        store fsynced = -1;        // aof.c:1302
+                        aux { epoch += 1; }        // legitimate reset (design L2)
+                        let cg6: u64 = load crash_gen;
+                        store pending = cg6 * 64;  // aof.c:1303
+                        aux { epoch += 1; }
+                        if child_active == 1 {
+                            // killAppendOnlyChild: SIGUSR1 + blocking waitpid +
+                            // temp cleanup (aof.c:1262-1277, called at aof.c:1304)
+                            let w: u64 = load child_outcome;
+                            if w % 4 == 0 {
+                                let _ = cas child_outcome: w => w + 3;
+                            }
+                            store temp_base_ok = 0;  // aofRemoveTempFile (aof.c:1272)
+                            child_active = 0;
+                            store child_outcome = 0;
+                        }
+                    }
+                }
+                // T10 WAITAOF (replication.c:4998-5035; blockForAofFsync
+                // blocked.c:690-696). woff ranges over all client write
+                // snapshots (server.c:4543-4545).
+                waitaof => {
+                    let mut slot: usize = WAITERS;
+                    for i in 0..WAITERS {
+                        if w_active[i] == 0 && slot == WAITERS {
+                            slot = i;
+                        }
+                    }
+                    if slot < WAITERS {
+                        // woff: 0 or the current tail; every mid offset k is
+                        // reached by issuing when master_off == k (client woff
+                        // = offset after its last write, server.c:4543-4545)
+                        let woff: u64 = choose(0..2) * master_off;
+                        let needl: u64 = choose(0..2);
+                        let needr: u64 = choose(0..(REPLICAS as u64 + 1));
+                        if needl == 1 && aof_state == OFF {
+                            // addReplyError, numlocal with appendonly off
+                            // (replication.c:5013-5016)
+                        } else {
+                            let fs: i64 = load fsynced;
+                            let ackl: u64 = if fs >= woff as i64 { 1 } else { 0 };
+                            let mut ackr: u64 = 0;
+                            for r in 0..REPLICAS {
+                                if replica_ack[r] >= woff {
+                                    ackr += 1;
+                                }
+                            }
+                            if ackl >= needl && ackr >= needr {
+                                // fast-path reply (replication.c:5019-5027)
+                                aux {
+                                    assert!(ackl == 0 || fs >= woff as i64,
+                                        "WAITAOF fast reply claims local ack past fsynced_reploff");
+                                }
+                            } else {
+                                // blockForAofFsync (blocked.c:690-696). The
+                                // requirement is re-chosen at reply time
+                                // (note D15): blocked slots carry no payload.
+                                w_active[slot] = 1;
+                                // replicationRequestAckFromSlaves (replication.c:5033-5035)
+                            }
+                        }
+                    }
+                }
+                // T11 wake scan (processClientsWaitingReplicas
+                // replication.c:5051-5114) + timeout replies (blocked.c:256-260);
+                // the memoized counting (replication.c:5073-5092) is
+                // observation-equivalent and folded.
+                wake => {
+                    // gate evaluation over the whole list in one scan
+                    // (replication.c:5051-5114); timeouts are a separate branch.
+                    // Each blocked waiter's (woff, numlocal, numreplicas) is
+                    // chosen here, at reply time (note D15).
+                    for i in 0..WAITERS {
+                        if w_active[i] == 1 {
+                            let woff: u64 = choose(0..2) * master_off;
+                            let needl: u64 = choose(0..2);
+                            let needr: u64 = choose(0..(REPLICAS as u64 + 1));
+                            if aof_state == OFF && needl == 1 {
+                                w_active[i] = 0;  // errored: appendonly turned off (replication.c:5066-5070)
+                            } else {
+                                let fs: i64 = load fsynced;
+                                let ackl: u64 = if fs >= woff as i64 { 1 } else { 0 };
+                                let mut ackr: u64 = 0;
+                                for r in 0..REPLICAS {
+                                    if replica_ack[r] >= woff {
+                                        ackr += 1;
+                                    }
+                                }
+                                if ackr >= needr && ackl >= needl {
+                                    // both gates pass in the same scan
+                                    // (replication.c:5094-5110)
+                                    w_active[i] = 0;
+                                    aux {
+                                        assert!(ackl == 0 || fs >= woff as i64,
+                                            "WAITAOF wake success claims local ack past fsynced_reploff");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // timeout: replies the current truth (blocked.c:256-260)
+                wake_timeout => {
+                    let fs: i64 = load fsynced;
+                    for i in 0..WAITERS {
+                        if w_active[i] == 1 {
+                            let woff: u64 = choose(0..2) * master_off;
+                            let ackl: u64 = if fs >= woff as i64 { 1 } else { 0 };
+                            w_active[i] = 0;
+                            aux {
+                                assert!(ackl == 0 || fs >= woff as i64,
+                                    "WAITAOF timeout reply claims local ack past fsynced_reploff");
+                            }
+                        }
+                    }
+                }
+                // T12 fack_advance — a replica's FACK arrives on the event
+                // loop: repl_aof_off bumps only on increase
+                // (replication.c:1569-1573), sourced from a FACK the replica
+                // sent only while fsynced != -1 (replication.c:4682-4690);
+                // the replica's own progress is abstracted to any value up to
+                // the master's fsynced (design §0.8)
+                fack_advance => {
+                    let fs: i64 = load fsynced;
+                    if fs >= 0 {
+                        for r in 0..REPLICAS {
+                            // jump to the current fsynced: fsynced itself
+                            // climbs stepwise, so every (ack <= fs) config is
+                            // still reachable — the intermediate values the
+                            // monotone bump (replication.c:1569-1573) visits
+                            // add no configurations
+                            if replica_ack[r] < fs as u64 {
+                                replica_ack[r] = fs as u64;
+                            }
+                        }
+                    }
+                }
+                // T9 crash + restart (note D12; design §0.6)
+                crash => {
+                    if crashes_left > 0 {
+                        crashes_left -= 1;
+                        booting = 1;
+                        // process death kills in-flight jobs/advances first:
+                        // the pending word's generation invalidates at once
+                        fetch crash_gen += 1;
+                        let cg7: u64 = load crash_gen;
+                        store pending = cg7 * 64;
+                        aux { epoch += 1; }
+                        // re-embed every slot's synced word into the new
+                        // generation: jobs in flight at the crash die here
+                        for rs in 1usize..8 {
+                            let fg9: u64 = load file_gen[rs];
+                            let sv9: u64 = (load file_synced[rs]) % 64;
+                            store file_synced[rs] = cg7 * 512 + fg9 * 64 + sv9;
+                        }
+                        // loaded offset: contiguous durable prefix over files the
+                        // PERSISTED manifest references (aof.c:2183-2292
+                        // loadAppendOnlyFiles; recon §6)
+                        let mut cov: u64 = 0;
+                        if disk_base != 0 && exists_base[disk_base as usize] == 1 {
+                            cov = base_fork[disk_base as usize];
+                        }
+                        for ci in 0u64..4 {
+                            if ci < disk_incr_n as u64 {
+                                let s: usize = disk_incr[ci as usize] as usize;
+                                let synced_s: u64 = (load file_synced[s]) % 64;
+                                if incr_start[s] <= cov && incr_start[s] + synced_s > cov {
+                                    cov = incr_start[s] + synced_s;
+                                }
+                            }
+                        }
+                        // torn-tail tolerance only for the last file
+                        // (aof.c:2224-2237,2259-2272); references beyond the
+                        // contiguous prefix are dropped (note D12)
+                        let mut keep: usize = 0;
+                        let mut kept: [u64; 4] = [0; 4];
+                        for ci in 0u64..4 {
+                            if ci < disk_incr_n as u64 && incr_start[disk_incr[ci as usize] as usize] <= cov {
+                                let s: usize = disk_incr[ci as usize] as usize;
+                                kept[keep] = disk_incr[ci as usize];
+                                keep += 1;
+                                let synced_s: u64 = (load file_synced[s]) % 64;
+                                if file_len[s] > synced_s {
+                                    file_len[s] = synced_s;  // truncated tail lost
+                                }
+                                if incr_start[s] + file_len[s] > cov {
+                                    file_len[s] = cov - incr_start[s];
+                                }
+                            }
+                        }
+                        // repair M2 witness: a dropped reference means an
+                        // earlier referenced file's durable prefix stopped
+                        // short of it (truncated non-last file) — the real
+                        // loader dies here (aof.c:2229-2233, 2262-2266)
+                        aux { if keep < disk_incr_n { boot_would_fail = 1; } }
+                        // volatile reset: buffer, fd, in-memory manifest, child
+                        mem_base = disk_base;
+                        mem_base_fork = disk_base_fork;
+                        mem_incr = disk_incr;
+                        mem_incr_n = disk_incr_n;
+                        mem_hist_incr = disk_hist_incr;
+                        mem_hist_base = disk_hist_base;
+                        mem_incr = kept;
+                        mem_incr_n = keep;
+                        store next_base_seq = disk_next_base;
+                        aux { epoch += 1; }  // seq counters may regress to the persisted copy
+                        store next_incr_seq = disk_next_incr;
+                        aux { epoch += 1; }
+                        buf_len = 0;
+                        master_off = cov;
+                        write_err = 0;
+                        postponed = 0;
+                        fsync_clock = LT1S;
+                        cur_fsync_off = 0;
+                        rewrite_scheduled = 0;
+                        child_active = 0;
+                        store child_outcome = 0;
+                        store temp_base_ok = 0;
+                        store bio_status = 0;
+                        aux { last_reap_ok = 0; }
+                        for i in 0..WAITERS {
+                            w_active[i] = 0;
+                        }
+                        for r in 0..REPLICAS {
+                            replica_ack[r] = 0;  // replicas reconnect empty after a restart
+                        }
+                        aux {
+                            justified = cov;
+                            if cov_broken == 1 {
+                                cov_broken = 0;
+                            }
+                        }
+                        aux { epoch += 1; }
+                        t5_from_start = 0;
+                        if aof_state == OFF {
+                            store fsynced = -1;  // appendonly no at boot (server.c:3103)
+                            aux { epoch += 1; }
+                            fd_seq = 0;
+                        } else {
+                            // boot comes up AOF_ON, never AOF_WAIT_REWRITE
+                            // (server.c:3101-3102)
+                            aof_state = ON;
+                            store fsynced = 0;  // aof_enabled at boot (server.c:3103)
+                            aux { epoch += 1; }
+                            // startup open (aof.c:742-807)
+                            if mem_incr_n > 0 {
+                                fd_seq = mem_incr[mem_incr_n - 1];
+                            } else {
+                                // fresh INCR: O_TRUNC + fsync BEFORE the manifest
+                                // naming it is persisted (aof.c:783-799; C-MF4)
+                                let ns: u64 = load next_incr_seq;
+                                store next_incr_seq = ns + 1;
+                                exists_incr[ns as usize] = 1;
+                                incr_start[ns as usize] = cov;
+                                file_len[ns as usize] = 0;
+                                let fg3: u64 = load file_gen[ns as usize] + 1;
+                                store file_gen[ns as usize] = fg3;
+                                let fgc3: u64 = load crash_gen;
+                                store file_synced[ns as usize] = fgc3 * 512 + fg3 * 64;
+                                mem_incr[0] = ns;
+                                mem_incr_n = 1;
+                                fd_seq = ns;
+                                // persist after the fsync (ordering aof.c:783-799)
+                                disk_base = mem_base;
+                                disk_base_fork = mem_base_fork;
+                                disk_incr = mem_incr;
+                                disk_incr_n = mem_incr_n;
+                                disk_hist_incr = mem_hist_incr;
+                                disk_hist_base = mem_hist_base;
+                                disk_next_base = load next_base_seq;
+                                disk_next_incr = load next_incr_seq;
+                            }
+                        }
+                        booting = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    // T5 rewrite_start — rewriteAppendOnlyFileBackground (aof.c:3338-3434)
+    state RewStart {
+        else => {
+            choose {
+                crash => {
+                    if crashes_left > 0 {
+                        crashes_left -= 1;
+                        goto CrashHere;
+                    }
+                }
+                cont => {
+                    if rewrites_left == 0 {
+                        // fork budget exhausted: take the pre-open failure exit
+                        // (dirCreateIfMissing, aof.c:3346-3351; note D13)
+                        if t5_from_start == 1 {
+                            aof_state = OFF;  // aof.c:1331-1335
+                        }
+                        t5_from_start = 0;
+                        goto Loop;
+                    } else {
+                    // guards: no active child (aof.c:3339) by branch gates;
+                    // backup states folded (aof.c:3340-3344; recon §9.4);
+                    // aof_selected_db refresh folded (aof.c:3355-3356; recon §1)
+                    // force flush (flushAppendOnlyFile(1), aof.c:3358)
+                    if buf_len > 0 {
+                        let fail: u64 = if FAILWRITE == 1 { choose(0..2) } else { 0 };
+                        if fail == 1 {
+                            write_err = 1;  // buffer kept (aof.c:1576-1604)
+                        } else {
+                            file_len[fd_seq as usize] += buf_len;
+                            buf_len = 0;
+                            write_err = 0;
+                            postponed = 0;
+                            let cur_len2: u64 = file_len[fd_seq as usize];
+                            if FSYNC == 1 {
+                                let fg6: u64 = load file_gen[fd_seq as usize];
+                                let fgc6: u64 = load crash_gen;
+                                bump_synced(fd_seq, cur_len2, fg6, fgc6);
+                                cur_fsync_off = cur_len2;
+                                fsync_clock = LT1S;
+                                let cg4: u64 = load crash_gen;
+                                store pending = cg4 * 64 + master_off;
+                                aux {
+                                    if master_off > justified {
+                                        justified = master_off;
+                                    }
+                                }
+                            } else if FSYNC == 2 && fsync_clock == GE1S {
+                                if load q_fsync == 0 {
+                                    fetch q_fsync += 1;
+                                    let cg: u64 = load crash_gen;
+                                    let fg: u64 = load file_gen[fd_seq as usize];
+                                    send to bio: Job::Fsync {
+                                        off: master_off, gen: cg,
+                                        file: fd_seq, len: cur_len2, fg,
+                                    };
+                                    cur_fsync_off = cur_len2;
+                                }
+                                fsync_clock = LT1S;
+                            }
+                        }
+                    }
+                    if buf_len > 0 && !v_buf {
+                        // buffered commands are in the child's snapshot already:
+                        // rotating now would replay them twice or split one
+                        // across files — refuse (aof.c:3361-3375). V-buf deletes this.
+                        if t5_from_start == 1 {
+                            aof_state = OFF;  // aof.c:1331-1335
+                        }
+                        t5_from_start = 0;
+                        goto Loop;
+                    } else {
+                    // openNewIncrAofForAppend (aof.c:3377 -> 1073-1139)
+                    if aof_state == WAIT_RW {
+                        // temp INCR branch (aof.c:1082-1090; note D4); fsync+close
+                        // the old fd first if one is bound (aof.c:1119-1123 — this
+                        // is what cleans up the failed-start window, note D2)
+                        if fd_seq != 0 {
+                            fetch q_close += 1;
+                            let cg: u64 = load crash_gen;
+                            let fg: u64 = load file_gen[fd_seq as usize];
+                            send to bio: Job::FsyncClose {
+                                off: master_off, gen: cg,
+                                file: fd_seq, len: file_len[fd_seq as usize], fg,
+                            };
+                            fsync_clock = LT1S;  // aof.c:1120
+                        }
+                        let ns: u64 = load next_incr_seq;
+                        store next_incr_seq = ns + 1;
+                        exists_incr[ns as usize] = 1;
+                        incr_start[ns as usize] = master_off;  // tempIncAofStartReplOffset (aof.c:1085)
+                        file_len[ns as usize] = 0;
+                        let fg1: u64 = load file_gen[ns as usize] + 1;
+                        store file_gen[ns as usize] = fg1;
+                        let fgc1: u64 = load crash_gen;
+                        store file_synced[ns as usize] = fgc1 * 512 + fg1 * 64;
+                        fd_seq = ns;
+                        aux { last_reap_ok = 0; }
+                        cur_fsync_off = 0;  // aof.c:1126-1130
+                        goto RewFork;
+                    } else {
+                        // ON rotation: dup manifest, append a fresh INCR
+                        // (aof.c:1092-1098 + getNewIncrAofName aof.c:474-490),
+                        // create the file O_TRUNC (aof.c:1100-1101)
+                        wk_base = mem_base;
+                        wk_base_fork = mem_base_fork;
+                        wk_incr = mem_incr;
+                        wk_incr_n = mem_incr_n;
+                        wk_hist_incr = mem_hist_incr;
+                        wk_hist_base = mem_hist_base;
+                        let ns: u64 = load next_incr_seq;
+                        store next_incr_seq = ns + 1;
+                        exists_incr[ns as usize] = 1;
+                        incr_start[ns as usize] = master_off;
+                        file_len[ns as usize] = 0;
+                        let fg2: u64 = load file_gen[ns as usize] + 1;
+                        store file_gen[ns as usize] = fg2;
+                        let fgc2: u64 = load crash_gen;
+                        store file_synced[ns as usize] = fgc2 * 512 + fg2 * 64;
+                        wk_incr[wk_incr_n] = ns;
+                        wk_incr_n += 1;
+                        reap_new_incr = ns;
+                        goto RewOpenPersist;
+                    }
+                    }
+                    }
+                }
+            }
+        }
+    }
+
+    // rotation manifest persist (aof.c:1103-1108); *crash point* (design §3 T5)
+    state RewOpenPersist {
+        else => {
+            choose {
+                crash => {
+                    if crashes_left > 0 {
+                        crashes_left -= 1;
+                        goto CrashHere;
+                    }
+                }
+                ok => {
+                    // persistAofManifest: temp write + fsync + rename + dir fsync,
+                    // atomic (aof.c:548-619)
+                    aux { last_reap_ok = 0; }  // the previous post-reap configuration
+                    // ends here: the persisted manifest now diverges from the live one
+                    // until the swap (aof.c:1103-1108 vs 1131-1134 — the named crash
+                    // window). Clearing it later (RewOpenSwap) let a second rewrite's
+                    // rotation persist break SwitchAtomicity's window (repair, found
+                    // by the always2 run)
+                    disk_base = wk_base;
+                    disk_base_fork = wk_base_fork;
+                    disk_incr = wk_incr;
+                    disk_incr_n = wk_incr_n;
+                    disk_hist_incr = wk_hist_incr;
+                    disk_hist_base = wk_hist_base;
+                    disk_next_base = load next_base_seq;
+                    disk_next_incr = load next_incr_seq;
+                    goto RewOpenSwap;
+                }
+                fail => {
+                    if inj_persist_fail == 0 {
+                        inj_persist_fail = 1;
+                        // cleanup: close(newfd), manifest untouched, the orphan
+                        // file stays on disk (aof.c:1136-1139); caller keeps its
+                        // state (aof.c:3378-3381)
+                        t5_from_start = 0;
+                        goto Loop;
+                    }
+                }
+            }
+        }
+    }
+
+    // fd close-swap (aof.c:1119-1124) + in-memory manifest update (aof.c:1131-1134);
+    // *crash point*
+    state RewOpenSwap {
+        else => {
+            choose {
+                crash => {
+                    if crashes_left > 0 {
+                        crashes_left -= 1;
+                        goto CrashHere;
+                    }
+                }
+                cont => {
+                    if fd_seq != 0 {
+                        // aof_background_fsync_and_close (aof.c:1121-1123 -> 1257-1259)
+                        fetch q_close += 1;
+                        let cg: u64 = load crash_gen;
+                        let fg: u64 = load file_gen[fd_seq as usize];
+                        send to bio: Job::FsyncClose {
+                            off: master_off, gen: cg,
+                            file: fd_seq, len: file_len[fd_seq as usize], fg,
+                        };
+                        fsync_clock = LT1S;  // aof.c:1120
+                    }
+                    fd_seq = reap_new_incr;
+                    cur_fsync_off = 0;  // aof.c:1126-1130
+                    mem_base = wk_base;  // aofManifestFreeAndUpdate (aof.c:1131-1134)
+                    mem_base_fork = wk_base_fork;
+                    mem_incr = wk_incr;
+                    mem_incr_n = wk_incr_n;
+                    mem_hist_incr = wk_hist_incr;
+                    mem_hist_base = wk_hist_base;
+                    goto RewFork;
+                }
+            }
+        }
+    }
+
+    // drain (WAIT_REWRITE only, aof.c:3378-3394) + fork (aof.c:3396-3430)
+    state RewFork {
+        else => {
+            choose {
+                crash => {
+                    if crashes_left > 0 {
+                        crashes_left -= 1;
+                        goto CrashHere;
+                    }
+                }
+                cont => {
+                    if aof_state == WAIT_RW && !v_drain && load q_fsync + load q_close > 0 {
+                        // bioDrainWorker(BIO_AOF_FSYNC) still waiting (aof.c:3389;
+                        // note D3). The real drain waits for the whole worker
+                        // queue (bio.c:398-406) and both job types map to
+                        // worker 1 (bio.c:60-63), so it covers close jobs too
+                        // (repair H1). V-drain removes this wait: a stale
+                        // fsync job from the old fd then publishes its offset
+                        // after the reset below (the race aof.c:3378-3388
+                        // documents).
+                    } else {
+                        if aof_state == WAIT_RW {
+                            let cg5: u64 = load crash_gen;
+                            store pending = cg5 * 64 + master_off;  // aof.c:3393
+                            store fsynced = 0;                      // aof.c:3394
+                            aux { epoch += 1; }  // re-initialization marker (design L2)
+                        }
+                        let fork_fail: bool = rewrites_left > 0 && inj_fork_fail == 0 && choose(0..2) == 1;
+                        if rewrites_left == 0 || fork_fail {
+                            // fork() failed (aof.c:3414-3420): C_ERR to the caller
+                            if fork_fail {
+                                inj_fork_fail = 1;
+                            }
+                            if t5_from_start == 1 {
+                                // startAppendOnly failure: OFF with the fd still
+                                // bound to the temp INCR (aof.c:1331-1335; note D2)
+                                aof_state = OFF;
+                            }
+                            t5_from_start = 0;
+                            goto Loop;
+                        } else {
+                        rewrites_left -= 1;
+                        child_active = 1;
+                        child_fork_off = master_off;
+                        let g: u64 = load child_gen + 1;
+                        store child_outcome = g * 4;
+                        store temp_base_ok = 0;
+                        store child_gen = g;
+                        rewrite_scheduled = 0;  // aof.c:3423
+                        t5_from_start = 0;
+                        aux {
+                            if buf_len > 0 {
+                                forked_with_buf = 1;  // v_buf witness (L5)
+                            }
+                        }
+                        goto Loop;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // done handler, success: new BASE name + old base to history, rename the
+    // temp BASE (aof.c:4034-4053; getNewBaseFileNameAndMarkPreAsHistory
+    // aof.c:446-470); *crash point*
+    state ReapBase {
+        else => {
+            choose {
+                crash => {
+                    if crashes_left > 0 {
+                        crashes_left -= 1;
+                        goto CrashHere;
+                    }
+                }
+                cont => {
+                    // the name (and its seq) is consumed before the rename
+                    // attempt (aof.c:458-459)
+                    let nb: u64 = load next_base_seq;
+                    store next_base_seq = nb + 1;
+                    let base_ren_fail: bool = inj_rename_fail == 0 && choose(0..2) == 1;
+                    if base_ren_fail {
+                        inj_rename_fail = 1;
+                        // rename failed (aof.c:4042-4053): manifest dup freed,
+                        // failure counted; shared cleanup below
+                        store temp_base_ok = 0;
+                        if aof_state == WAIT_RW {
+                            if buf_len > 0 {
+                                aux { cov_broken = 1; }
+                            }
+                            buf_len = 0;
+                            if fd_seq != 0 && listed(mem_incr, mem_incr_n, fd_seq) == 0 {
+                                if file_len[fd_seq as usize] > 0 {
+                                    aux { cov_broken = 1; }  // note O3
+                                }
+                                exists_incr[fd_seq as usize] = 0;
+                            }
+                            rewrite_scheduled = 1;  // aof.c:4187
+                        }
+                        child_active = 0;
+                        store child_outcome = 0;
+                        goto Loop;
+                    } else {
+                    if wk_base != 0 {
+                        wk_hist_base = wk_hist_base | (1u64 << wk_base);  // aof.c:448-451
+                    }
+                    wk_base = nb;
+                    wk_base_fork = child_fork_off;
+                    reap_new_base = nb;
+                    exists_base[nb as usize] = 1;  // rename landed (aof.c:4042)
+                    base_fork[nb as usize] = child_fork_off;
+                    store temp_base_ok = 0;
+                    goto ReapIncr;
+                    }
+                }
+            }
+        }
+    }
+
+    // rename the temp INCR to a fresh seq (WAIT_REWRITE, aof.c:4059-4090;
+    // note D4: the model listed-at-open slot makes this manifest surgery),
+    // then mark rewritten INCRs as history (aof.c:4094 -> 514-546);
+    // *crash point*
+    state ReapIncr {
+        else => {
+            choose {
+                crash => {
+                    if crashes_left > 0 {
+                        crashes_left -= 1;
+                        goto CrashHere;
+                    }
+                }
+                cont => {
+                    let mut incr_failed: bool = false;
+                    if aof_state == WAIT_RW {
+                        let incr_ren_fail: bool = inj_rename_fail == 0 && choose(0..2) == 1;
+                        if incr_ren_fail {
+                            inj_rename_fail = 1;
+                            // temp-INCR rename failed: unlink the new base and
+                            // abort (aof.c:4068-4083)
+                            exists_base[reap_new_base as usize] = 0;
+                            store temp_base_ok = 0;
+                            if buf_len > 0 {
+                                aux { cov_broken = 1; }
+                            }
+                            buf_len = 0;
+                            if fd_seq != 0 && listed(mem_incr, mem_incr_n, fd_seq) == 0 {
+                                if file_len[fd_seq as usize] > 0 {
+                                    aux { cov_broken = 1; }  // note O3
+                                }
+                                exists_incr[fd_seq as usize] = 0;
+                            }
+                            rewrite_scheduled = 1;
+                            child_active = 0;
+                            store child_outcome = 0;
+                            incr_failed = true;
+                        } else {
+                            // the rename itself (aof.c:4059-4090, call at 4068): the fd-bound slot
+                            // joins the working manifest
+                            wk_incr[wk_incr_n] = fd_seq;
+                            wk_incr_n += 1;
+                        }
+                    }
+                    if incr_failed {
+                        goto Loop;
+                    } else {
+                    // markRewrittenIncrAofAsHistory (aof.c:514-546): every INCR
+                    // but the last — the one aof_fd is writing (aof.c:530-534).
+                    // V-skiplast marks the last one too.
+                    if wk_incr_n > 0 {
+                        let keep_from: usize = if v_skiplast { wk_incr_n } else { wk_incr_n - 1 };
+                        let mut survivors: [u64; 4] = [0; 4];
+                        let mut m: usize = 0;
+                        for i in 0..4 {
+                            if i < wk_incr_n {
+                                if i < keep_from {
+                                    wk_hist_incr = wk_hist_incr | (1u64 << wk_incr[i]);
+                                } else {
+                                    survivors[m] = wk_incr[i];
+                                    m += 1;
+                                }
+                            }
+                        }
+                        wk_incr = survivors;
+                        wk_incr_n = m;
+                    }
+                    goto ReapPersist;
+                    }
+                }
+            }
+        }
+    }
+
+    // persist the switched manifest (aof.c:4096-4108); *crash point*
+    state ReapPersist {
+        else => {
+            choose {
+                crash => {
+                    if crashes_left > 0 {
+                        crashes_left -= 1;
+                        goto CrashHere;
+                    }
+                }
+                cont => {
+                    let per_fail: bool = inj_persist_fail == 0 && choose(0..2) == 1;
+                    if per_fail {
+                        inj_persist_fail = 1;
+                        // persist failed: unlink the new artifacts, keep the old
+                        // manifest (aof.c:4097-4108)
+                        exists_base[reap_new_base as usize] = 0;
+                        if aof_state == WAIT_RW {
+                            if file_len[fd_seq as usize] > 0 {
+                                aux { cov_broken = 1; }  // note O3
+                            }
+                            exists_incr[fd_seq as usize] = 0;  // bg_unlink of the renamed temp
+                        }
+                        store temp_base_ok = 0;
+                        if aof_state == WAIT_RW {
+                            if buf_len > 0 {
+                                aux { cov_broken = 1; }
+                            }
+                            buf_len = 0;
+                            rewrite_scheduled = 1;  // aof.c:4187
+                        }
+                        child_active = 0;
+                        store child_outcome = 0;
+                        goto Loop;
+                    } else {
+                    if v_rename {
+                        // bug injection: persist without temp+rename atomicity —
+                        // a crash in this window leaves a torn manifest on disk
+                        // (aof.c:566-607 does the temp write + fsync + rename that
+                        // makes it atomic)
+                        disk_torn = 1;
+                        goto ReapPersist2;
+                    }
+                    disk_base = wk_base;
+                    disk_base_fork = wk_base_fork;
+                    disk_incr = wk_incr;
+                    disk_incr_n = wk_incr_n;
+                    disk_hist_incr = wk_hist_incr;
+                    disk_hist_base = wk_hist_base;
+                    disk_next_base = load next_base_seq;
+                    disk_next_incr = load next_incr_seq;
+                    goto ReapFinal;
+                    }
+                }
+            }
+        }
+    }
+
+    // second half of a v_rename torn persist
+    state ReapPersist2 {
+        else => {
+            choose {
+                crash => {
+                    if crashes_left > 0 {
+                        crashes_left -= 1;
+                        goto CrashHere;
+                    }
+                }
+                cont => {
+                    disk_base = wk_base;
+                    disk_base_fork = wk_base_fork;
+                    disk_incr = wk_incr;
+                    disk_incr_n = wk_incr_n;
+                    disk_hist_incr = wk_hist_incr;
+                    disk_hist_base = wk_hist_base;
+                    disk_next_base = load next_base_seq;
+                    disk_next_incr = load next_incr_seq;
+                    disk_torn = 0;
+                    goto ReapFinal;
+                }
+            }
+        }
+    }
+
+    // pointer swap + history GC + WAIT_REWRITE -> ON (aof.c:4112-4138);
+    // *crash point* (between persist and swap)
+    state ReapFinal {
+        else => {
+            choose {
+                crash => {
+                    if crashes_left > 0 {
+                        crashes_left -= 1;
+                        goto CrashHere;
+                    }
+                }
+                cont => {
+                    mem_base = wk_base;  // aofManifestFreeAndUpdate (aof.c:4113)
+                    mem_base_fork = wk_base_fork;
+                    mem_incr = wk_incr;
+                    mem_incr_n = wk_incr_n;
+                    mem_hist_incr = wk_hist_incr;
+                    mem_hist_base = wk_hist_base;
+                    // aofDelHistoryFiles (aof.c:4123 -> 697); deletion
+                    // failure benign, folded to always-succeed
+                    for b in 1..4 {
+                        if mem_hist_base & (1u64 << b as u64) != 0 {
+                            exists_base[b] = 0;
+                        }
+                    }
+                    for s in 1..8 {
+                        if mem_hist_incr & (1u64 << s as u64) != 0 {
+                            exists_incr[s] = 0;
+                        }
+                    }
+                    if aof_state == WAIT_RW {
+                        aof_state = ON;  // aof.c:4131
+                        let pw4: u64 = load pending;
+                        store fsynced = (pw4 % 64) as i64;  // aof.c:4137-4138
+                    }
+                    aux {
+                        // the new BASE is durable (child fsynced it,
+                        // aof.c:3258-3334) and covers (0, fork]
+                        if wk_base_fork > justified {
+                            justified = wk_base_fork;
+                        }
+                        last_reap_ok = 1;
+                        cov_broken = 0;
+                    }
+                    child_active = 0;
+                    store child_outcome = 0;
+                    goto Loop;
+                }
+            }
+        }
+    }
+
+    // shared crash body for the phase states (note D12)
+    state CrashHere {
+        else => {
+            booting = 1;
+            fetch crash_gen += 1;
+            let cg7: u64 = load crash_gen;
+            store pending = cg7 * 64;
+            aux { epoch += 1; }
+            for rs in 1usize..8 {
+                let fg9: u64 = load file_gen[rs];
+                let sv9: u64 = (load file_synced[rs]) % 64;
+                store file_synced[rs] = cg7 * 512 + fg9 * 64 + sv9;
+            }
+            aux { epoch += 1; }
+            let mut cov: u64 = 0;
+            if disk_base != 0 && exists_base[disk_base as usize] == 1 {
+                cov = base_fork[disk_base as usize];
+            }
+            for ci in 0u64..4 {
+                if ci < disk_incr_n as u64 {
+                    let s: usize = disk_incr[ci as usize] as usize;
+                    let synced_s: u64 = (load file_synced[s]) % 64;
+                    if incr_start[s] <= cov && incr_start[s] + synced_s > cov {
+                        cov = incr_start[s] + synced_s;
+                    }
+                }
+            }
+            let mut keep: usize = 0;
+            let mut kept: [u64; 4] = [0; 4];
+            for ci in 0u64..4 {
+                if ci < disk_incr_n as u64 {
+                    let s: usize = disk_incr[ci as usize] as usize;
+                    if incr_start[s] <= cov {
+                        kept[keep] = disk_incr[ci as usize];
+                        keep += 1;
+                        let synced_s: u64 = (load file_synced[s]) % 64;
+                        if file_len[s] > synced_s {
+                            file_len[s] = synced_s;
+                        }
+                        if incr_start[s] + file_len[s] > cov {
+                            file_len[s] = cov - incr_start[s];
+                        }
+                    }
+                }
+            }
+            // repair M2 witness (see the T9 crash body)
+            aux { if keep < disk_incr_n { boot_would_fail = 1; } }
+            mem_base = disk_base;
+            mem_base_fork = disk_base_fork;
+            mem_incr = kept;
+            mem_incr_n = keep;
+            mem_hist_incr = disk_hist_incr;
+            mem_hist_base = disk_hist_base;
+            store next_base_seq = disk_next_base;
+            aux { epoch += 1; }
+            store next_incr_seq = disk_next_incr;
+            aux { epoch += 1; }
+            buf_len = 0;
+            master_off = cov;
+            write_err = 0;
+            postponed = 0;
+            fsync_clock = LT1S;
+            cur_fsync_off = 0;
+            rewrite_scheduled = 0;
+            child_active = 0;
+            store child_outcome = 0;
+            store temp_base_ok = 0;
+            store bio_status = 0;
+            aux { last_reap_ok = 0; }
+            for i in 0..WAITERS {
+                w_active[i] = 0;
+            }
+            for r in 0..REPLICAS {
+                replica_ack[r] = 0;
+            }
+            aux {
+                justified = cov;
+                cov_broken = 0;
+            }
+            aux { epoch += 1; }
+            t5_from_start = 0;
+            if aof_state == OFF {
+                store fsynced = -1;
+                aux { epoch += 1; }
+                fd_seq = 0;
+            } else {
+                aof_state = ON;  // server.c:3101-3102
+                store fsynced = 0;
+                aux { epoch += 1; }
+                if mem_incr_n > 0 {
+                    fd_seq = mem_incr[mem_incr_n - 1];
+                } else {
+                    let ns: u64 = load next_incr_seq;
+                    store next_incr_seq = ns + 1;
+                    exists_incr[ns as usize] = 1;
+                    incr_start[ns as usize] = cov;
+                    file_len[ns as usize] = 0;
+                    let fg3: u64 = load file_gen[ns as usize] + 1;
+                    store file_gen[ns as usize] = fg3;
+                    let fgc3: u64 = load crash_gen;
+                    store file_synced[ns as usize] = fgc3 * 512 + fg3 * 64;
+                    mem_incr[0] = ns;
+                    mem_incr_n = 1;
+                    fd_seq = ns;
+                    disk_base = mem_base;
+                    disk_base_fork = mem_base_fork;
+                    disk_incr = mem_incr;
+                    disk_incr_n = mem_incr_n;
+                    disk_hist_incr = mem_hist_incr;
+                    disk_hist_base = mem_hist_base;
+                    disk_next_base = load next_base_seq;
+                    disk_next_incr = load next_incr_seq;
+                }
+            }
+            booting = 0;
+            goto Loop;
+        }
+    }
+
+    // exit(1) under ALWAYS with an unrecoverable write/fsync error
+    // (aof.c:1599 write error, aof.c:1653 fsync error): the process is gone
+    state Dead { }
+}
+
+// ---- BIO fsync worker: one FIFO mailbox proc (design §0.4; bio.c:242-396) ------
+machine bio daemon mailbox<Job> {
+    start state Run {
+        on Job::Fsync { off, gen, file, len, fg } => {
+            if gen == load crash_gen {
+                if FAILBIO == 1 && choose(0..2) == 1 {
+                    store bio_status = 1;  // fsync failed: no offset published (bio.c:318-327)
+                } else {
+                    store bio_status = 0;   // bio.c:332
+                    bump_synced(file, len, fg, gen);
+                    // publish only if this job's process is still alive (bio.c:333)
+                    loop {
+                        let pw: u64 = load pending;
+                        if pw / 64 != gen {
+                            break;
+                        }
+                        let pub_r = cas pending: pw => gen * 64 + off;
+                        if pub_r.is_ok() {
+                            aux {
+                                if off > justified {
+                                    justified = off;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            // the pending-job counter drops only after the job's work
+            // (bio.c:358-363), so bioHasPendingAofFsyncJobs/aofFsyncInProgress
+            // still count it while it is being processed
+            fetch q_fsync -= 1;
+        }
+        on Job::FsyncClose { off, gen, file, len, fg } => {
+            if gen == load crash_gen {
+                if FAILBIO == 1 && choose(0..2) == 1 {
+                    store bio_status = 1;
+                } else {
+                    store bio_status = 0;
+                    bump_synced(file, len, fg, gen);
+                    // CLOSE_AOF publishes too (bio.c:317-333); same liveness guard
+                    loop {
+                        let pw: u64 = load pending;
+                        if pw / 64 != gen {
+                            break;
+                        }
+                        let pub_r = cas pending: pw => gen * 64 + off;
+                        if pub_r.is_ok() {
+                            aux {
+                                if off > justified {
+                                    justified = off;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    // close(fd) itself is not modeled (the fd table is D8)
+                }
+            }
+            fetch q_close -= 1;
+        }
+    }
+}
+
+// ---- the AOFRW child: one-shot per fork generation (note D5) ---------------------
+proc child daemon {
+    let mut seen: u64 = 0;
+    loop {
+        let g: u64 = load child_gen until |v| v > seen;
+        seen = g;
+        // child writes temp BASE and exitFromChild(0|1) (aof.c:3396-3412)
+        let outcome: u64 = choose(1..3);  // 1 = OK, 2 = FAIL
+        if outcome == 1 {
+            store temp_base_ok = 1;  // temp BASE fsynced (aof.c:3258-3334)
+        }
+        // races the kill path's CAS (aof.c:1262-1277): exactly one lands
+        let _ = cas child_outcome: g * 4 => g * 4 + outcome;
+    }
+}
+
+
+// ---- lemma ladder (design §4; declaration order is consumption order) -------------
+
+// L1 fd/state agreement, corrected form (note D2): OFF => empty buf and no
+// MANIFEST-LISTED fd; a listed fd means AOF is on.
+invariant FdStateAgree:
+    aof.booting == 1
+        || (aof.aof_state != OFF
+        || (aof.buf_len == 0
+            && (aof.fd_seq == 0 || listed(aof.mem_incr, aof.mem_incr_n, aof.fd_seq) == 0)))
+    && (aof.fd_seq == 0
+        || listed(aof.mem_incr, aof.mem_incr_n, aof.fd_seq) == 0
+        || aof.aof_state != OFF);
+
+// L2 pending/fsynced bounded (bio.c:333; submit aof.c:1252-1254;
+// apply server.c:2115-2118)
+invariant PendingBound:
+    aof.booting == 1
+        || ((fsynced == -1 || fsynced as u64 <= pending % 64) && pending % 64 <= aof.master_off);
+
+// L2t pending/fsynced never decrease within an epoch (epoch = OFF entry,
+// WAIT_REWRITE rewrite start, crash — the re-initializations of design L2);
+// the persisted seq counters never regress within an epoch either
+transition PendingMonotone:
+    old.epoch != epoch
+        || (pending % 64 >= old.pending % 64
+            && fsynced >= old.fsynced
+            && next_base_seq >= old.next_base_seq
+            && next_incr_seq >= old.next_incr_seq);
+
+// L3 manifest shape (aof.c:349-367,446-490)
+invariant ManifestShape:
+    shape_ok(aof.mem_incr, aof.mem_incr_n, aof.mem_base, aof.mem_hist_incr, aof.mem_hist_base,
+        next_base_seq, next_incr_seq)
+        && shape_ok(aof.disk_incr, aof.disk_incr_n, aof.disk_base, aof.disk_hist_incr,
+            aof.disk_hist_base, next_base_seq, next_incr_seq);
+
+// L4 single writer: the fd-bound file, if manifest-listed, is the last INCR
+// (aof.c:1119-1134 swap); every listed INCR exists on disk
+invariant SingleWriter:
+    aof.booting == 1
+        || ((aof.fd_seq == 0
+        || listed(aof.mem_incr, aof.mem_incr_n, aof.fd_seq) == 0
+        || (aof.mem_incr_n > 0 && aof.mem_incr[aof.mem_incr_n - 1] == aof.fd_seq))
+        && (forall i in 0..4 {
+            !(i < aof.mem_incr_n) || aof.exists_incr[aof.mem_incr[i] as usize] == 1
+        }));
+
+// L5 buffer coverage / no double replay (aof.c:3361-3375 refusal; temp INCR
+// accumulates during WAIT_REWRITE aof.c:1755-1760 and is renamed, not dropped,
+// aof.c:4059-4090): the offset chain from the last base through the listed
+// INCRs, the fd-bound file and the buffer covers every fed write exactly once
+invariant BufCoverage:
+    aof.booting == 1
+        || forked_with_buf == 0
+        && (forall i in 1..4 {
+            !(i < aof.mem_incr_n)
+                || aof.incr_start[aof.mem_incr[i - 1] as usize]
+                    + aof.file_len[aof.mem_incr[i - 1] as usize]
+                    == aof.incr_start[aof.mem_incr[i] as usize]
+        })
+        && !(aof.mem_incr_n > 0)
+            || aof.incr_start[aof.mem_incr[0] as usize]
+                == (if aof.mem_base > 0 { aof.mem_base_fork } else { 0 })
+        && (cov_broken != 0 || aof.fd_seq == 0 || aof.exists_incr[aof.fd_seq as usize] == 0
+            || (aof.incr_start[aof.fd_seq as usize] + aof.file_len[aof.fd_seq as usize] + aof.buf_len
+                    == aof.master_off
+                && (listed(aof.mem_incr, aof.mem_incr_n, aof.fd_seq) == 1
+                    || aof.mem_incr_n == 0
+                    || aof.incr_start[aof.mem_incr[aof.mem_incr_n - 1] as usize]
+                        + aof.file_len[aof.mem_incr[aof.mem_incr_n - 1] as usize]
+                        == aof.incr_start[aof.fd_seq as usize])))
+        && (aof.aof_state != OFF || aof.fd_seq != 0 || cov_broken != 0 || aof.mem_incr_n == 0
+            || aof.incr_start[aof.mem_incr[aof.mem_incr_n - 1] as usize]
+                + aof.file_len[aof.mem_incr[aof.mem_incr_n - 1] as usize]
+                == aof.master_off);
+
+// L6 switch atomicity (aof.c:4029-4096,530-534): after a successful done
+// handler the persisted manifest equals the live one, references exactly
+// {new base, fd-bound incr}, every referenced file exists (renames precede
+// persist), and history files are gone
+invariant SwitchAtomicity:
+    last_reap_ok == 0
+        || (aof.mem_incr_n == 1
+            && aof.fd_seq == aof.mem_incr[0]
+            && manifests_equal(aof.mem_base, aof.mem_base_fork, aof.mem_incr, aof.mem_incr_n,
+                aof.mem_hist_incr, aof.mem_hist_base,
+                aof.disk_base, aof.disk_base_fork, aof.disk_incr, aof.disk_incr_n,
+                aof.disk_hist_incr, aof.disk_hist_base)
+            && aof.exists_incr[aof.mem_incr[0] as usize] == 1
+            && (aof.mem_base == 0 || aof.exists_base[aof.mem_base as usize] == 1)
+            && (forall s in 1..8 {
+                aof.mem_hist_incr & (1u64 << s as u64) == 0 || aof.exists_incr[s] == 0
+            })
+            && (forall b in 1..4 {
+                aof.mem_hist_base & (1u64 << b as u64) == 0 || aof.exists_base[b] == 0
+            }));
+
+// L7 no stranded WAIT_REWRITE (aof.c:4187 re-arm vs success aof.c:4131;
+// pickup server.c:1738-1746)
+invariant NoStrand:
+    aof.booting == 1
+        || aof.aof_state != WAIT_RW
+        || aof.child_active == 1
+        || child_outcome % 4 != 0
+        || aof.rewrite_scheduled == 1
+        || aof.t5_from_start == 1;
+
+// L8 stop durability, C-SM3's actual contract (note D16): (i) every file is
+// fsynced before its own fd closes — the current fd at stop
+// (aof.c:1284-1293), a rotated fd by its BIO_CLOSE_AOF job (bio.c:317-344),
+// so once no close job is in flight every non-current file is fully synced;
+// (ii) no fsync-ACKNOWLEDGED write is lost at turn-off
+invariant StopDurability:
+    aof.booting == 1
+        || (q_close != 0
+            || (forall s in 1..8 {
+                (listed(aof.mem_incr, aof.mem_incr_n, s as u64) == 0
+                    && listed(aof.disk_incr, aof.disk_incr_n, s as u64) == 0)
+                    || s as u64 == aof.fd_seq
+                    || file_synced[s] % 64 == aof.file_len[s]
+            }))
+        && (aof.aof_state != OFF || cov_broken != 0
+            || justified <= durable_prefix(aof.exists_incr, aof.incr_start, file_synced,
+                aof.exists_base, aof.base_fork));
+
+// L9 no false local ack (replication.c:5021,5106; blocked.c:258): fsynced
+// only reaches offsets some fsync completion vouched for (bio.c:332-333;
+// aof.c:1641-1659,1464-1475; server.c:2115-2118)
+invariant NoFalseLocalAck:
+    aof.booting == 1 || fsynced == -1 || fsynced as u64 <= justified;
+
+// L9b the voucher chain bottoms out in physical durability; the cov_broken
+// window (notes O2/O3) is exempt — the next successful rewrite's BASE
+// re-covers every justified offset (fork_off = master_off >= all of them)
+invariant JustifiedDurable:
+    aof.booting == 1 || cov_broken != 0
+        || justified <= durable_prefix(aof.exists_incr, aof.incr_start, file_synced,
+            aof.exists_base, aof.base_fork);
+
+// L10 no false replica ack (replication.c:1569-1573,4682-4690,4947-4961)
+invariant NoFalseReplicaAck:
+    forall r in 0..REPLICAS { aof.replica_ack[r] <= justified };
+
+// L11 crash consistency (aof.c:548-619 temp+rename atomicity; loader
+// rejection aof.c:271-408; ordering aof.c:783-799,4032-4108): the persisted
+// manifest is never torn and references only files that exist on disk
+invariant CrashConsistency:
+    aof.disk_torn == 0
+        && (aof.disk_base == 0 || aof.exists_base[aof.disk_base as usize] == 1)
+        && (forall i in 0..4 {
+            !(i < aof.disk_incr_n) || aof.exists_incr[aof.disk_incr[i] as usize] == 1
+        });
+
+// Top (design §4): acknowledged writes survive, no write replays twice at a
+// switch, every WAIT_REWRITE epoch ends
+invariant AofSafety:
+    aof.booting == 1
+        || (fsynced == -1 || fsynced as u64 <= justified)
+        && (cov_broken != 0
+            || justified <= durable_prefix(aof.exists_incr, aof.incr_start, file_synced,
+                aof.exists_base, aof.base_fork))
+        && forked_with_buf == 0
+        && aof.disk_torn == 0
+        && (aof.aof_state != WAIT_RW || aof.child_active == 1 || child_outcome % 4 != 0
+            || aof.rewrite_scheduled == 1 || aof.t5_from_start == 1);
+
+expect [] => pass;
+// `always2` violates PendingBound+PendingMonotone on purpose: the B1 race
+// (header) is real behavior at the pin — the ON-rotation close-job publish
+// (bio.c:332-333, unconditional) lands after the un-gated synchronous ALWAYS
+// publish (aof.c:1659) and can also leave fsynced above pending once the
+// apply gate (server.c:2115-2118) has run. `always` and `crash` passed the
+// same claims once the drain was corrected to the pin's semantics (repair
+// H1: bio.c:398-406 + bio.c:60-63).
+expect [] model always2 => violates PendingBound, PendingMonotone;
+// `failbio` violates JustifiedDurable (and AofSafety with it) on purpose:
+// the B2 race (header) is real behavior at the pin
+expect [] model failbio => violates JustifiedDurable, AofSafety;
+expect [] model failwrite => pass;
+// v_buf and v_drain need REWRITES=2: the refusal and the drain are only
+// reached by a second rewrite start after an ON epoch (v_buf needs a
+// buffered write at rewrite start, v_drain a stale fsync job at the drain)
+expect [v_buf] model vbuf2 => violates BufCoverage;
+expect [v_skiplast] => violates SwitchAtomicity;
+expect [v_rename] model crash => violates CrashConsistency;
+expect [v_drain] model vdrain2 => violates PendingMonotone;
+#[slow]
+expect [] model prove4 => pass;
+
+// ---- author-lane report ----------------------------------------------------------
+// Full write-up: port/logs/aof-prove-summary.md (+ repair addendum there and
+// port/logs/aof-repair-summary.md). Verdict rows AFTER the review-repair pass
+// (this box, check tier; state spaces shrank vs the pre-repair rows because
+// the corrected drain gate — repair H1 — admits fewer interleavings):
+//   default (W=3 R=1 REP=2 WT=2 everysec, CRASH=0): PASS, 3,420,674 states, 18/18
+//   always:   PASS, 247,493 states, 18/18 — the B1 drain-routed traces are
+//             unrealizable at the pin (bio.c:398-406 + 60-63) and are gone
+//   always2 (FSYNC=always, REWRITES=2): PendingBound+PendingMonotone BROKEN
+//             (1,558,846 states) — the surviving B1 variant: ON-rotation
+//             close-job publish after the un-gated ALWAYS publish
+//             (aof.c:1119-1121, 1659; bio.c:332-333)
+//   crash:    PendingBound+PendingMonotone now OPEN — 48,000,000 states,
+//             no violation (the 98-step B1 trace routed through the drain and
+//             is unrealizable at the pin); the other 12 claims stay OPEN
+//             (unchanged; see aof-prove-summary.md)
+//   failbio:  JustifiedDurable+AofSafety BROKEN (finding B2, real), 349,334
+//             states; the other 12 claims PASS in an --only run
+//             (4,857,666 states, 16/16)
+//   failwrite: PASS, 5,738,841 states, 18/18
+//   controls: v_buf => BufCoverage broken (vbuf2, 2,078,986);
+//             v_skiplast => SwitchAtomicity broken (default, 102,048);
+//             v_drain => PendingMonotone broken (vdrain2, 3,694,100);
+//             v_rename => CrashConsistency broken (crash, 38,800)
+//   prove:    DANGER_PROVE_WORK=1000000000 danger prove declines at the
+//             event-loop choose (line ~464): "a step with too many paths" —
+//             prove4 needs a prove-oriented model shape; follow-up lane.
+// Pre-repair rows (danger @ 1e867632d807, superseded): default PASS
+// 7,041,151 18/18; always PendingBound+PendingMonotone BROKEN (B1 as then
+// recorded); crash same + 12 OPEN; failbio B2-broken; failwrite PASS
+// 11,357,237; controls v_buf 3,919,978 / v_skiplast 117,584 / v_drain
+// 3,782,752 / v_rename 61,076.

@@ -1,0 +1,1312 @@
+// Redis Cluster bus: gossip epochs, PFAIL→FAIL weak quorum, slot-ownership epoch
+// safety — modeled in Danger. Target pin: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd
+// (`valkey/` checkout). Provenance: recon'd against redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+// (`redis/` checkout) — recon: docs/recon/cluster_bus.md (RECON-COMPLETE); drift audit:
+// docs/recon/cluster_bus-valkey-drift.md (VALKEY-DRIFT-COMPLETE).
+// design: docs/design/cluster_bus.md (DESIGN-COMPLETE). Authored from the design.
+//
+// There are no locks: every node runs the bus on its single-threaded event loop
+// (recon §1), so each receive arm / cron branch below is one atomic node step.
+// The interleaving surface is asynchronous message passing between nodes; the
+// mailbox is (unordered, lossy, duplicating) — lossy subsumes link drop/reconnect
+// (cluster_legacy.c:7204-7227), duplicating subsumes retransmit-after-reconnect,
+// unordered subsumes cross-pair reorder.
+//
+// Transitions and their citations (recon §11 verified each against the redis
+// tree; the valkey drift audit renumbered them against valkey@cd9f4b3 — cites are
+// valkey src/cluster_legacy.c unless marked (redis@2c5cf6d line)):
+//   epoch ratchet      cluster_legacy.c:4418-4419 (any packet: cur_epoch = max)
+//   cfg adopt          cluster_legacy.c:4421-4423 (sender configEpoch if greater,
+//                      primaries only — sender_claims_to_be_primary gate; review H1);
+//                      election-reset side effect :4425-4447
+//
+// Body-arm cites below are valkey src/cluster_legacy.c @cd9f4b3 unless marked
+// "(redis@2c5cf6d line ...)" (review L6 citation hygiene; this table maps the arms).
+//   pong bookkeeping   cluster_legacy.c:4663-4679 (ping_sent/pong_received,
+//                      PFAIL clear; FAIL clear via clearNodeFailureIfNeeded
+//                      :2914-2956: replicas/slotless primaries immediately
+//                      :2920-2933, slot-owning primaries only past the undo
+//                      window :2936-2954)
+//   replica->primary   cluster_legacy.c:3297-3317 (clusterSetNodeAsPrimary;
+//                      was clusterSetNodeAsMaster)
+//   primary->replica   cluster_legacy.c:4699-4830: stale drop :4707-4722,
+//                      clusterMoveNodeSlots + unguarded epoch stamp :4724-4737,
+//                      replicaof update :4797-4820
+//   slot rebind        cluster_legacy.c:3352-3668 (clusterUpdateSlotsConfigWith):
+//                      owner already bound :3395-3398; importing skip REMOVED in
+//                      valkey (redis@2c5cf6d line :2486-2489; drift doc §2.D2);
+//                      rebind guard (unclaimed OR owner epoch < claimant epoch OR
+//                      migration failover granted :3413) :3411-3450 +
+//                      isSlotUnclaimed :247-248; owner-not-claiming bit
+//                      :3497-3511; self/primary demote on last-slot loss
+//                      :3624-3650 → clusterSetPrimary :7792 (was clusterSetMaster)
+//   UPDATE repair      cluster_legacy.c:4906-4930 (send; first stale slot, break
+//                      :4925-4928); clusterSendUpdate masks owner_not_claiming_slot
+//                      :5810-5830
+//   UPDATE receive     cluster_legacy.c:5017-5046: stale drop :5025, promote
+//                      :5034, epoch adopt :5037, rebind :5045
+//   epoch collision    cluster_legacy.c:4933-4936 → clusterHandleConfigEpochCollision
+//                      :2744-2757 (smaller-ID node bumps: :2749 memcmp guard,
+//                      currentEpoch++/configEpoch= :2751-2752)
+//   gossip reports     cluster_legacy.c:3127-3140 (voting-primary senders only
+//                      :3128-3129; add :2292-2332; del :3134-3139; TTL expiry
+//                      :2345-2368)
+//   PFAIL              cluster_legacy.c:7251-7271 (cron, ping/data silence)
+//   FAIL quorum        cluster_legacy.c:2880-2903 (markNodeAsFailingIfNeeded:
+//                      fresh reports + self-if-voting-primary :2887-2890 vs
+//                      size/2+1 :2882; set FAIL + clusterSendFail broadcast
+//                      :2894-2902, :5796-5808)
+//   FAIL message       cluster_legacy.c:4945-4958 (set unconditionally for known
+//                      non-self nodes); valkey adds a NOADDR identity-mismatch
+//                      FAIL origin without quorum :4612-4638 (drift doc §2.D6)
+//   election start     cluster_legacy.c:6731-6750 (cur_epoch++ :6738,
+//                      auth_epoch = cur_epoch :6741, broadcast
+//                      FAILOVER_AUTH_REQUEST :5990-6016)
+//   vote grant         cluster_legacy.c:6078-6184 (clusterSendFailoverAuthIfNeeded):
+//                      voter primary-with-slots :6091; safe_to_join gate
+//                      :6093-6098 (valkey-new); req epoch :6105-6110; vote-once
+//                      :6112-6118; candidate's primary FAIL or FORCEACK
+//                      :6124-6145; per-master cooldown REMOVED in valkey
+//                      (redis@2c5cf6d line :4363-4371; drift doc §2.D4); slot-epoch
+//                      guard :6147-6180; grant records :6180-6182; ack :6018-6046;
+//                      valkey adds FAILOVER_AUTH_NACK fast-fail :6049-6076,
+//                      :6240-6295 (drift doc §2.D3)
+//   ack count/win      cluster_legacy.c:4966-4972 + per-voter dedup :6203-6224
+//                      (count), :6752-6768 (win: configEpoch = failover_auth_epoch
+//                      :6758-6765), clusterFailoverReplaceYourPrimary :6476 (claim
+//                      primary's slots; pong broadcast)
+//   unilateral bump    cluster_legacy.c:2667-2695 (clusterBumpConfigEpochWithoutConsensus;
+//                      max over views incl. currentEpoch :2618-2665); callers
+//                      SETSLOT-close/BUMPEPOCH/TAKEOVER (recon §3.7)
+//   ping scheduling    cluster_legacy.c:7229-7237 (per-node interval), :7145-7160
+//                      (random ping, folded in), :5536 (send);
+//                      reconnect after half-timeout silence :7204-7227,
+//                      ping-on-reconnect (redis@2c5cf6d line :5009-5012)
+//
+// Named abstractions (design §0; each a deviation from source, with reason):
+//  A1 Fixed population, fixed shard map (recon §9.5): nodes 0..MASTERS-1 are
+//     masters, node MASTERS is a replica of master 0. Slot s starts owned by
+//     master s. clusterState.size is the constant SIZE = MASTERS (design §0.1),
+//     so QUORUM = MASTERS/2+1 (cluster_legacy.c:2882,6532). C's cluster->size
+//     is the count of primaries serving >=1 slot and moves with the slot map;
+//     the model's constant SIZE >= C's size, so the modeled quorum is >= C's —
+//     FAIL formation is under-admitted (safe direction for L6), and the M3
+//     voting gates are the faithful half of the size semantics (review M3).
+//  A2 Gossip folded into Ping flags (design §0.2): pfail_of/fail_of bitmaps are
+//     the only gossip content the claims read (cluster_legacy.c:3127-3140). The
+//     sender includes its full fail view (minus self and receiver,
+//     cluster_legacy.c:5632-5636) — the limiting case of the C's random subset,
+//     so an absent bit means "sender views the node as up" and deletes the
+//     receiver's report (:3134-3139).
+//     ACCEPT (review M1): C gossips a RANDOM subset (:5627-5636), so a report
+//     survives fresh up-pings until the subset next includes the subject or
+//     the TTL fires (:2345-2368); the full-view fold deletes reports more
+//     eagerly than C — an under-approximation of report persistence
+//     (PFAIL->FAIL formation is thinner, safe direction for L6). A
+//     nondeterministic per-send subset would multiply the mailbox content
+//     space; the model is already breadth-incomplete at 60M states (audit
+//     baseline), so the cheaper direction is kept, stated honestly here.
+//  A3 Time as booleans + timeout transitions (design §0.3): ping_sent/
+//     pong_received/data_received → ping_outstanding (the design's second
+//     freshness bit is subsumed by A17's digest throttle); cron timeout
+//     checks → nondeterministic timeout(m); report TTL → report_expire;
+//     FAIL undo window → fail_undo_ready. The event-loop scheduler subsumes
+//     wall-clock (recon §9.2). The election reset on an epoch claim clears
+//     failover_auth_time and defers re-arbitration to cron (:4425-4447); the
+//     model clears auth_sent in the same step — subsumed by this collapse and
+//     by the ack gate requiring an outstanding request (:6210-6216)
+//     (review L5). safe_to_join (:6093-6098) is constant-true: it only clears
+//     during the post-reboot writable delay (:7593-7600), outside A8's
+//     no-crash scope (review L4; named like A15).
+//  A4 Reports as per-(subject, reporter) bits (design §0.4): fail_reports list →
+//     reported_by[subject*4+reporter]; add is idempotent per reporter
+//     (cluster_legacy.c:2292-2332 — rax-keyed in valkey, still idempotent per
+//     reporter, drift doc §2.D7), quorum counts distinct master reporters.
+//  A5 Owner epoch is derived, not stored: server.cluster->slots[j]->configEpoch
+//     IS the owner node object's configEpoch, so the model reads
+//     cfg_epoch[owner[s]] wherever the C reads slots[j]->configEpoch (design
+//     §2.2 note, recon §2.2). Mirrors make it visible to transition claims.
+//  A6 PONG = Ping with is_pong set (design §0.6): identical wire format and
+//     processing except liveness bookkeeping (cluster_legacy.c:4663-4679).
+//  A7 Sender id as payload (design §0.7): `from` is refused on unordered
+//     mailboxes (~/danger/docs/syntax.md "Claims about messages"); every
+//     message carries from_id, AuthAck also to_id (directed send :6018-6046).
+//  A8 No crash/restart in v1 (design §0.8, recon §9.10): persisted epoch set
+//     named for a `crash` variant (cluster_legacy.c:1007-1010,1105-1110,1119-1124).
+//  A9 UPDATE repair sends for the first stale slot found and breaks
+//     (cluster_legacy.c:4925-4928) — C-faithful; design §0.9 allows any subset.
+// A10 clusterBeforeSleep batching folded (design §0.10): deferred save/broadcast
+//     flags are ordering details inside one atomic node step; broadcasts happen
+//     in the same transition as the state change.
+// A11 importing_slots_from[j] is a constant-false environment bit (design §0.5,
+//     recon §9.1): the rebind-blocking guard (redis@2c5cf6d line :2486-2489 —
+//     REMOVED in valkey, replaced by the migration failover-grant override
+//     cluster_legacy.c:3413 + cluster_migrateslots.c:1362-1376, drift doc §2.D2)
+//     is kept, but resharding — the only writer — is the failover brief's scope,
+//     so in this model the bit is never set. It reads in valkey as "no active
+//     slot-migration job", under which valkey's rebind guard is the recon'd
+//     strict >.
+// A12 Epoch ratchet/adopt and role/slot header processing is modeled on Ping
+//     (and ratchet/adopt on AuthReq/AuthAck) only. In C the common header
+//     processing runs for every packet type; every such behavior is also
+//     generatable via a Ping with the same header, so the reachable state set
+//     is unchanged — only the path count shrinks (safety-sound).
+// A13 AuthAck counting is a per-granter set (design §3.5): the C increments
+//     failover_auth_count per message (cluster_legacy.c:4966-4972 + :6203-6224 —
+//     valkey dedups per voter via voter_election_state, matching this set
+//     semantics, drift doc §2.D3), but TCP
+//     never duplicates; the model's duplicating mailbox would otherwise count
+//     one vote twice. Set semantics is the intended one-vote-per-master.
+// A14 The different-shard demote path (clusterDelNodeSlots,
+//     cluster_legacy.c:4763-4775) is folded into the same-shard arm (design
+//     §3.1.4 models clusterMoveNodeSlots only): with one slot per master the
+//     moved-to-master outcome approximates freed-then-reclaimed. The
+//     sub-replica safeguard (redis@2c5cf6d line :2590-2604, :3366-3385; valkey
+//     reworked it into the shard-aware demote-self tail :3624-3650, drift doc
+//     §2.D9) is modeled away: it only re-points replicas onto epoch-gated
+//     demotion results.
+// A15 FORCEACK is kept as a vote-guard boolean that is always false: manual
+//     failover (mf_end) is out of scope (recon §9.3).
+// A17 Ping digest throttle (raft A8 / sentinel A4 / failover A8 idiom; the
+//     design's "keep mailboxes shallow" note, recon §10): a node re-sends a
+//     Ping to a peer only when the advertised content (epochs, role, slaveof,
+//     claims, gossip bits) changed since its last send. Identical re-sends add
+//     no new content the duplicating discipline doesn't already explore, and
+//     loss is subsumed by lossy. reconnect resets the digest, standing for the
+//     ping sent on link reconnect (redis@2c5cf6d line :5009-5012; valkey
+//     restructured reconnection into clusterNodeCronHandleReconnect, not
+//     renumbered). Without this,
+//     repeated identical sends accumulate in mailbox multisets and the
+//     reachable set is unbounded (recon §12 named this an expected hand-off).
+//     ACCEPT (audit G7): the throttle also suppresses re-pings to a peer
+//     whose advertised content never changes, so pure-silence detection
+//     (PFAIL on ping/data silence, :7251-7271) only fires mid-ping — C4's
+//     witness set is correspondingly thinner; safety claims are unaffected
+//     (fewer PFAILs = fewer behaviors).
+// A18 Failure views converge (failover A21 idiom): at most FLIP_CAP fail-set
+//     transitions per (viewer, subject). FAIL set/clear cycles otherwise
+//     rebroadcast content-identical Fail messages unboundedly (A17's argument
+//     applies to their multiplicity).
+// A19 Mailbox discipline is unordered+lossy; the design's `duplicating` is
+//     dropped (sentinel lane's A4 argument): every handler here is idempotent
+//     in an identical payload — ratchet/adopt are max-guarded, rebind is
+//     epoch-guarded, report add/del and granters are set operations, the FAIL
+//     arm is guarded by !fail, the vote grant by last_vote_epoch — so a
+//     duplicate delivery reaches no state the first delivery didn't, and
+//     retransmit-after-reconnect is already modeled by A17's digest reset.
+//     Duplicating only doubled mailbox multisets, which priced the exhaust
+//     out of budget (16M states without completion).
+//     Differential (audit G5, repair lane 2027-01-01): a one-off smoke exhaust
+//     of a /tmp copy with `duplicating` reinstated, 250k cap — INCOMPLETE,
+//     0 of 14 claims settled, ZERO broken, claim-by-claim identical to the
+//     lossy run at the same cap: within the feasible budget, duplicate
+//     delivery reaches no violation reliable delivery didn't. Capped-run
+//     evidence, not a settled argument; the arm-by-arm idempotence case
+//     above stands as the proof sketch.
+//  A20 Node identities are fixed for the model's lifetime (no CLUSTER RESET,
+//     no node-ID reincarnation; extends A1's fixed population and A8's
+//     no-crash scope). Valkey's NOADDR identity-mismatch path (:4612-4638)
+//     marks FAIL and broadcasts with NO quorum observation — it is
+//     unreachable under this abstraction, and L6/fail_needs_quorum scopes to
+//     quorum-observed and quorum-propagated FAIL only (review H2). A future
+//     crash/restart variant must keep reincarnation excluded or extend the
+//     ever_fail_quorum certificate with a NOADDR disjunct (audit G9b).
+//
+// A16 Replica re-pointing on replica headers (cluster_legacy.c:4797-4820) is
+//     modeled; it is NOT epoch-gated in C, but it changes no slot service by
+//     itself — recon C6 (epoch-gated reconfig) is realized through L3: every
+//     role flip that changes slot service (demote-self :3624-3650, demotion
+//     arm :4724-4737, election win :6752-6768) rides on the epoch guards.
+//     ACCEPT (audit G3): two role writes are ungated in C itself — the
+//     replica->primary promotion on a claims_master header (:4687-4698) and
+//     the replica re-point (:4814-4820) — so a standalone "no ungated role
+//     flip" claim would contradict the source. C6 is realized as "role flips
+//     never change SLOT SERVICE without an epoch gate": every owner[] write
+//     sits behind the rebind guard, the stale drop, or the election
+//     machinery and is watched by the slot_regress probes; the two ungated
+//     arms write no owner[]. Shard-id adoption (updateShardId :1507) is
+//     unmodeled (single fixed shard map, A1) — named here.
+//
+// Claims (ladder, design §4; declaration order = lemma consumption order):
+//   cfg_le_cur            helper: configEpoch views never exceed currentEpoch
+//   epoch_recv_mono       L1/C1: currentEpoch never regresses (transition)
+//   cfg_epoch_mono        L2/C1: configEpoch views never regress (transition)
+//   slot_epoch_mono       L3 = C2+C5: slot ownership moves only to a strictly
+//                         greater epoch, or out of an unclaimed slot
+//   vote_once_per_epoch   L4: at most one granted vote per (master, epoch)
+//   last_vote_mono        L4 aux: lastVoteEpoch never regresses (transition)
+//   election_epoch_fresh  L5: a win at epoch e rests on a master quorum whose
+//                         slot guard passed with advertised epoch < e
+//   fail_needs_quorum     L6/C3: FAIL only after a master-quorum observation
+//   fail_undo_stable      L6 stability: FAIL of a slot-owning master is not
+//                         cleared before the undo window (variant-probed)
+//   no_dual_claim         L7 = C7: equal epoch for one slot ⇒ same owner
+//   gossip_liveness       C4: ping_outstanding leads to pong-fresh or PFAIL/FAIL
+//
+// B-series notes (suspect behaviors to watch in the counterexamples; filled in
+// by the prove lane — none confirmed at authoring time):
+//   B-cand-1: the demotion arm stamps the new primary's configEpoch =
+//     senderConfigEpoch UNGUARDED (cluster_legacy.c:4733); the stale drop
+//     (:4707-4722) only protects against stale *sender* epochs. A stale demotion packet can
+//     regress the receiver's view of the *new* master's epoch below what it
+//     already adopted — reachable only if the new master's epoch advanced past
+//     the stamp value elsewhere first (needs EPOCH_CAP ≥ 3 chains; watch
+//     cfg_epoch_mono at the quorum3 tier).
+//   B-cand-2: clusterBumpConfigEpochWithoutConsensus (:2667-2695) racing a
+//     failover election can land the partitioned old master's configEpoch on
+//     exactly the election epoch while it still owns the slot in its own view —
+//     a transient equal-epoch dual claim that collision resolution only heals
+//     AFTER the fact (:2744-2757). Design L7 expects collision resolution to
+//     make this unreachable; watch no_dual_claim at the quorum3 tier.
+//   B-cand-3: the not_claiming escape is staleness-unbounded (audit G4): a
+//     stale ping from the owner lacking the claim bit sets
+//     owner_not_claiming_slot with no epoch check (:3497-3511), after which
+//     isSlotUnclaimed (:246-248) lets a LOWER-epoch claimant rebind
+//     (:3411-3413) — ownership moves backward in epoch with both probes
+//     silent (slot_regress excludes the escape; no_dual_claim sees different
+//     epochs). C-faithful; a candidate protocol finding in the B2 style if
+//     the prove tier flags it, not a model fix.
+//
+// Cap-fence note (audit G6): the collision resolver arm is fenced by
+//     cur_epoch < EPOCH_CAP like bump/election (design §1 names the fence for
+//     the latter two only). At the cap the resolver stops, so no_dual_claim's
+//     exhaust evidence covers resolver-active executions only; B-cand-1/2
+//     need >=3-deep epoch chains at a tier that has never completed —
+//     prove-tier closure of cfg_epoch_mono and no_dual_claim is the only
+//     fence-lifting path.
+//
+// Verify (smoke exhaust, NODES=3 MASTERS=2 SLOTS=1 EPOCH_CAP=2):
+//   bash port/run-model.sh cluster_bus -- --max-states 250000
+// Growth (real 2-of-3 FAIL quorum + election interplay):
+//   bash port/run-model.sh cluster_bus -- --model quorum3 -- --max-states 250000
+// Prove tier (epoch-cap-free L7; per-claim: --only CLAIM):
+//   cd ~/danger && nice -n 10 DANGER_PROVE_WORK=1000000000 \
+//     ./target/release/danger prove danger/redis_cluster_bus.dg
+//
+// Verdict rows (this box; filled in by the author lane — see also
+// port/logs/cluster_bus-prove-summary.md):
+//   (appended after the runs)
+
+param NODES: usize = 3;      // total nodes; MASTERS masters + 1 replica of master 0 (A1)
+param MASTERS: usize = 2;    // masters with slots; QUORUM = MASTERS/2+1 (cluster_legacy.c:1945)
+param SLOTS: usize = 1;      // slot s starts owned by master s (SLOTS <= MASTERS)
+param EPOCH_CAP: u64 = 2;    // bound on currentEpoch/configEpoch (liveness fence, design §1)
+
+model { NODES = 3; MASTERS = 2; SLOTS = 1; EPOCH_CAP = 2;
+    constraint NODES == MASTERS + 1; constraint MASTERS >= 2; constraint NODES <= 4;
+    constraint SLOTS <= 2; constraint EPOCH_CAP <= 4; }
+model quorum3 { NODES = 4; MASTERS = 3; SLOTS = 2; EPOCH_CAP = 3;
+    constraint NODES == MASTERS + 1; constraint MASTERS >= 2; constraint NODES <= 4;
+    constraint SLOTS <= 2; constraint EPOCH_CAP <= 4; }
+model audit { NODES = 3; MASTERS = 2; SLOTS = 1; EPOCH_CAP = 2;
+    constraint NODES == MASTERS + 1; constraint MASTERS >= 2; constraint NODES <= 4;
+    constraint SLOTS <= 2; constraint EPOCH_CAP <= 4; }
+
+// ---- variants (design §5) ----------------------------------------------------------------------
+// v_reliable (design §5, sanity PASS) is not expressible: the mailbox discipline
+// is a process modifier, not variant-gatable in current Danger. Noted, not silent.
+
+variant v_rebind_ge;           // rebind guard <= instead of < (:3411-3450; redis@2c5cf6d line :2492)
+variant v_update_no_guard;     // drop the stale-UPDATE drop (:5025; redis :3555)
+variant v_no_stale_drop;       // demotion arm without the stale drop (:4707-4722; redis :3303-3317)
+variant v_reuse_epoch;         // election win keeps the old cfg epoch (:6758-6765; redis :4771-4777)
+variant v_vote_no_slot_guard;  // skip the slot-epoch vote guard (:6147-6180; redis :4373-4385)
+variant v_vote_twice;          // drop the vote-once guard (:6112-6118; redis :4338-4344)
+variant v_fail_no_quorum;      // FAIL on PFAIL alone (:2880-2903; redis :1953-1956)
+variant v_fail_undo_early;     // clear FAIL of a slot-owning primary pre-window (:2936-2954; redis :1993-2007)
+variant legacy_demote;         // provenance: redis@2c5cf6d unguarded demotion stamp (:4733)
+                               // (B-cand-1); default is the valkey @ cd9f4b3e behavior
+variant v_collision_off;       // disable collision resolution (:2744-2757; redis :1825-1846)
+
+const NONE: u64 = 4;         // "no node" sentinel; > any node index (NODES <= 4)
+const DIGEST_NONE: u64 = 1048575;  // > any ping digest (A17; digests pack < 2^20)
+const FLIP_CAP: u64 = 2;     // fail-set transitions per (viewer, subject) (A18)
+
+#[derive(Clone, Copy)]
+enum Msg {
+    // cluster_legacy.h:203-228 header + gossip bitmaps (A2); PONG = Ping+is_pong (A6)
+    Ping    { from_id: u64, is_pong: bool, cur_epoch: u64, cfg_epoch: u64,
+              claims_master: bool, master_id: u64,      // hdr slaveof==NULL ? self : slaveof (:3079,:3884-3889)
+              claim0: bool, claim1: bool,               // hdr myslots (SLOTS <= 2; scalars:
+                                                          // the prover refuses array fields)
+              down_of: u64 },                           // gossip PFAIL|FAIL bitmap (:3908-3927;
+                                                          // the receiver only tests the union
+                                                          // (:2241), so the flags merge)
+    Fail    { from_id: u64, about_id: u64 },            // :4140-4153
+    Update  { from_id: u64, about_id: u64, cfg_epoch: u64,
+              claim0: bool, claim1: bool },             // :4155-4176, pre-masked :4169-4172
+    AuthReq { from_id: u64, cur_epoch: u64, cfg_epoch: u64,
+              claim0: bool, claim1: bool, force_ack: bool }, // :4262-4273 (A15: force_ack false)
+    AuthAck { from_id: u64, to_id: u64, cur_epoch: u64 }, // :4275-4284
+}
+
+// ---- aux / ghost (mirrors make machine-local epoch state visible to transition
+// claims, which read only shared/aux state — syntax.md "What a predicate sees") --
+
+// Monotonicity claims are eager per-write checks (failover A21 idiom): each
+// epoch/owner write site sets the matching flag when the assigned value would
+// regress the quantity the claim guards, and the claim is `!flag`. This is the
+// transition claim evaluated at the only moments it can change — writes — and
+// it is pure aux, which the prover settles (fail_undo_stable proved this way);
+// mirror+transition encoding priced the prover out (start-step inductiveness).
+aux cur_regress: bool = false;       // L1 probe: a cur_epoch write decreased it
+aux cfg_regress: bool = false;       // L2 probe: a cfg_epoch view write decreased it
+aux cfg_regress_cand: bool = false; // L2v (valkey): regression candidate annotation (see cfg_epoch_mono)
+aux slot_regress: bool = false;      // L3 probe: an owner change without strict epoch increase
+aux last_vote_regress: bool = false; // L4 probe: a last_vote_epoch write decreased it
+aux votes_cast: [u64; 20] = [0; 20];             // voter*5 + epoch: granted votes (:6181)
+aux grant_cand: [u64; 20] = [NONE; 20];          // voter*5 + epoch: who the vote went to
+aux grant_ce: [u64; 20] = [0; 20];               // voter*5 + epoch: candidate's advertised epoch
+aux grant_maxslot: [u64; 20] = [0; 20];          // voter*5 + epoch: max owner epoch over claimed slots
+aux ever_fail_quorum: [bool; 4] = [false; 4];    // C3 certificate: some node saw a master quorum (:1953-1966)
+aux fail_undo_violation: bool = false;           // L6-stability probe flag (see fail_undo_stable)
+aux won_epoch: [u64; 4] = [0; 4];                // election bookkeeping for L5 (0 = never won)
+
+machine node[n in 0..NODES] daemon mailbox<Msg>(lossy) {
+    // ---- epoch state (durable in source; no crash in v1, A8) --------------------------
+    var cur_epoch: u64 = 0;                      // clusterState.currentEpoch (cluster_legacy.h:306)
+    var last_vote_epoch: u64 = 0;                // lastVoteEpoch (cluster_legacy.h:351)
+    var cfg_epoch: [u64; 5] = [0; 5];            // view of each node's configEpoch (:271); slot 4 = NONE dummy
+
+    // ---- topology & slot view ----------------------------------------------------------
+    var is_master: [bool; 4] = [false; 4];       // flags MASTER/SLAVE (:67-68); set in entry (A1)
+    var slaveof: [u64; 4] = [NONE; 4];           // slaveof (:278-281); set in entry
+    var owner: [u64; 2] = [NONE, NONE];          // slots[j] (:318); set in entry
+    var not_claiming: [bool; 2] = [false; 2];    // owner_not_claiming_slot (:356-360)
+    var importing: [bool; 2] = [false; 2];       // importing_slots_from guard bit — constant false (A11)
+
+    // ---- failure detection -------------------------------------------------------------
+    var pfail: [bool; 4] = [false; 4];           // CLUSTER_NODE_PFAIL view (:69)
+    var fail: [bool; 4] = [false; 4];            // CLUSTER_NODE_FAIL view (:70)
+    var reported_by: [bool; 16] = [false; 16];   // fail_reports, subject*4+reporter (A4)
+    var ping_outstanding: [bool; 4] = [false; 4]; // ping_sent nonzero (:283)
+    var ping_digest: [u64; 4] = [DIGEST_NONE; 4]; // last ping content per peer (A17)
+    var fail_sets: [u64; 4] = [0; 4];            // fail-set count per subject (A18)
+    var fail_undo_ready: [bool; 4] = [false; 4]; // FAIL undo window elapsed (:1993-2007)
+
+    // ---- election state ------------------------------------------------------------------
+    var auth_epoch: u64 = 0;                     // failover_auth_epoch (:343)
+    var auth_sent: bool = false;                 // failover_auth_sent (:347)
+    var granters: [bool; 4] = [false; 4];        // failover_auth_count as a set (A13)
+
+    start state Run {
+        entry {
+            // fixed shard map (A1): masters 0..MASTERS-1, node MASTERS replicates
+            // master 0; slot s owned by master s (cluster_legacy.c:5395-5425)
+            for x in 0..NODES {
+                is_master[x] = x < MASTERS;
+                if x < MASTERS { slaveof[x] = NONE; } else { slaveof[x] = 0; }
+            }
+            owner[0] = 0;
+            if SLOTS > 1 { owner[1] = 1; } else { owner[1] = NONE; }
+        }
+
+        on Msg::Ping { from_id, is_pong, cur_epoch: msg_cur, cfg_epoch: msg_ce,
+                       claims_master, master_id, claim0, claim1, down_of } => {
+            if (from_id as usize) < NODES && from_id != n as u64 {
+                let f: usize = from_id as usize;
+                let claims: [bool; 2] = [claim0, claim1];
+                // (1) currentEpoch ratchet (cluster_legacy.c:4418-4419)
+                if msg_cur > cur_epoch {
+                    aux { if msg_cur < cur_epoch { cur_regress = true; } }
+                    cur_epoch = msg_cur;
+                }
+                // (2) adopt the sender's configEpoch if greater — valkey gates the
+                // adopt on sender_claims_to_be_primary (:4421-4423): replicas
+                // advertise their primary's epoch (:5498), which must not inflate
+                // the sender's own (review H1; redis@2c5cf6d line :3086-3088 was
+                // unguarded)
+                if claims_master && msg_ce > cfg_epoch[f] {
+                    aux { if msg_ce < cfg_epoch[f] { cfg_regress = true; } }
+                    cfg_epoch[f] = msg_ce;
+                    // a master claimed our election epoch: reset the election —
+                    // C clears failover_auth_time and defers to cron (:4425-4447);
+                    // the immediate auth_sent clear is subsumed by A3 + the ack
+                    // gate (:6210-6216) (review L5)
+                    if auth_sent && msg_ce >= auth_epoch {
+                        auth_sent = false;
+                    }
+                }
+                // (3) PONG liveness bookkeeping (:4664-4681)
+                if is_pong {
+                    ping_outstanding[f] = false;
+                    if pfail[f] {
+                        pfail[f] = false;                 // PFAIL reversed by contact (:4668-4675)
+                    } else if fail[f] {
+                        // clearNodeFailureIfNeeded (:2914-2956)
+                        let mut serves: bool = false;
+                        for s in 0..SLOTS {
+                            if owner[s] == from_id { serves = true; }
+                        }
+                        if !is_master[f] || !serves {
+                            fail[f] = false;              // replica or slotless primary (:2920-2933)
+                            fail_undo_ready[f] = false;
+                        } else if fail_undo_ready[f] || v_fail_undo_early {
+                            // slot-owning master: only past the undo window (:2936-2954)
+                            aux { if !fail_undo_ready[f] { fail_undo_violation = true; } }
+                            fail[f] = false;
+                            fail_undo_ready[f] = false;
+                        }
+                    }
+                }
+                // (4) PONG reply (:4547-4549): sent BEFORE role/slot processing —
+                // even a stale-dropped PING gets its PONG (review L1). Content is
+                // pre-role-arm state, matching the C send point; the gossip bitmap
+                // excludes self and receiver (A2), so the (3) clears don't alter it
+                if !is_pong {
+                    let hm: bool = is_master[n];
+                    let hmid: u64 = if hm { n as u64 } else { slaveof[n] };
+                    let hce: u64 = if hm { cfg_epoch[n] }
+                        else if hmid != NONE { cfg_epoch[hmid as usize] } else { 0 };
+                    let mut hdown: u64 = 0;
+                    for g in 0..NODES {
+                        if g != n && g != f && (pfail[g] || fail[g]) {
+                            hdown |= 1 << (g as u64);
+                        }
+                    }
+                    send to node[f]: Msg::Ping {
+                        from_id: n as u64, is_pong: true,
+                        cur_epoch, cfg_epoch: hce,
+                        claims_master: hm, master_id: hmid,
+                        claim0: owner[0] == hmid, claim1: owner[1] == hmid,
+                        down_of: hdown,
+                    };
+                }
+                // (5) role arms
+                let mut drop_rest: bool = false;
+                if claims_master {
+                    if !is_master[f] {
+                        is_master[f] = true;              // replica->primary (:4687-4698)
+                        slaveof[f] = NONE;
+                    }
+                } else {
+                    if is_master[f] && (master_id as usize) < NODES && master_id != from_id {
+                        // primary turned replica (:4699-4830), same-shard arm (A14)
+                        let mid: usize = master_id as usize;
+                        let mut f_owns: bool = false;
+                        for s in 0..SLOTS {
+                            if owner[s] == from_id { f_owns = true; }
+                        }
+                        // nodeEpoch(mid): a replica's epoch is its primary's (:1583-1585)
+                        let mideff: u64 = if is_master[mid] { cfg_epoch[mid] }
+                            else if slaveof[mid] != NONE { cfg_epoch[slaveof[mid] as usize] }
+                            else { 0 };
+                        // stale drop (:4707-4722): the sender's own epoch shows
+                        // staleness ONLY while it owns slots (:4707-4710 comment);
+                        // the claimed primary's epoch is always consulted (review H3)
+                        if ((f_owns && cfg_epoch[f] > msg_ce) || mideff > msg_ce)
+                            && !v_no_stale_drop
+                        {
+                            drop_rest = true;
+                        } else {
+                            if !is_master[mid] {
+                                // the claimed primary is still a replica in our view
+                                // (:4723-4724 gate, review H3): clusterMoveNodeSlots
+                                // (:4727-4729) + UNGUARDED stamp (:4733) — B-cand-1
+                                for s in 0..SLOTS {
+                                    if owner[s] == from_id {
+                                        // the stale drop admits EQUALITY, so this move
+                                        // can regress the slot's served epoch — the
+                                        // L3 probe watches it
+                                        aux { if !(msg_ce > cfg_epoch[f]) { slot_regress = true; } }
+                                        owner[s] = master_id;
+                                        not_claiming[s] = false;
+                                    }
+                                }
+                                aux { if msg_ce < cfg_epoch[mid] { cfg_regress = true; } }
+                                cfg_epoch[mid] = msg_ce;
+                                is_master[mid] = true;    // clusterSetNodeAsPrimary (:4731)
+                                slaveof[mid] = NONE;
+                            }
+                            // the sender demotes regardless of the slot move (:4773-4775)
+                            is_master[f] = false;
+                            slaveof[f] = master_id;
+                        }
+                    } else if !is_master[f] && (master_id as usize) < NODES
+                        && slaveof[f] != master_id
+                    {
+                        slaveof[f] = master_id;           // replica re-point (:4814-4820; A16)
+                    }
+                }
+                if !drop_rest {
+                    // (6) slot update (clusterUpdateSlotsConfigWith :3352-3668)
+                    let claimer: u64 = if claims_master { from_id } else { master_id };
+                    if (claimer as usize) < NODES && is_master[claimer as usize] {
+                        let cl: usize = claimer as usize;
+                        let curmaster: u64 = if is_master[n] { n as u64 } else { slaveof[n] };
+                        let mut moved_ours: bool = false;
+                        for s in 0..SLOTS {
+                            if claims[s] {
+                                if owner[s] == claimer {
+                                    not_claiming[s] = false;      // already bound (:3395-3398)
+                                } else if importing[s] {
+                                    // resharding in progress: skip (redis@2c5cf6d line
+                                    // :2486-2489, removed in valkey; A11)
+                                } else if owner[s] == NONE || not_claiming[s]
+                                    || cfg_epoch[owner[s] as usize] < msg_ce
+                                    || (v_rebind_ge && cfg_epoch[owner[s] as usize] == msg_ce)
+                                {
+                                    // rebind guard: unclaimed, or strictly greater epoch
+                                    // (:3411-3450 + isSlotUnclaimed :246-248)
+                                    // L3 probe: the guard above admits unclaimed
+                                    // escapes; an owned-and-claiming slot must move
+                                    // only to a strictly greater epoch (:2491-2492)
+                                    aux { if owner[s] != NONE && !not_claiming[s]
+                                        && !(cfg_epoch[cl] > cfg_epoch[owner[s] as usize])
+                                    {
+                                        slot_regress = true;
+                                    } }
+                                    if owner[s] == curmaster { moved_ours = true; }
+                                    owner[s] = claimer;           // clusterDelSlot+clusterAddSlot
+                                    not_claiming[s] = false;      // (:2512-2517)
+                                }
+                            } else if owner[s] == claimer {
+                                not_claiming[s] = true;           // owner stopped claiming (:3497-3511)
+                            }
+                        }
+                        // demote self / re-point onto the claimer when our master
+                        // lost its last slot (:3624-3650 → clusterSetPrimary :7792);
+                        // reached only via the epoch-guarded rebind above (A16)
+                        if moved_ours && curmaster != NONE {
+                            let mut still: bool = false;
+                            for s in 0..SLOTS {
+                                if owner[s] == curmaster { still = true; }
+                            }
+                            if !still {
+                                if curmaster == n as u64 { is_master[n] = false; }
+                                slaveof[n] = claimer;
+                            }
+                        }
+                        // (7) UPDATE repair (:4906-4930): the sender claims a slot our
+                        // config serves under a greater epoch — inform it (first stale
+                        // slot, :4925-4928; A9). The pick loop has no interleaving point;
+                        // the send is a single step after it (the prover declines a
+                        // loop whose turn can skip the interleaving point).
+                        let mut repair: u64 = NONE;
+                        for s in 0..SLOTS {
+                            if repair == NONE && claims[s] && owner[s] != NONE
+                                && owner[s] != claimer && !not_claiming[s]
+                                && cfg_epoch[owner[s] as usize] > msg_ce
+                            {
+                                repair = owner[s];
+                            }
+                        }
+                        if repair != NONE {
+                            let about: usize = repair as usize;
+                            send to node[f]: Msg::Update {
+                                from_id: n as u64,
+                                about_id: repair,
+                                cfg_epoch: cfg_epoch[about],
+                                // claims masked by owner_not_claiming (:5810-5830)
+                                claim0: owner[0] == repair && !not_claiming[0],
+                                claim1: owner[1] == repair && !not_claiming[1],
+                            };
+                        }
+                    }
+                    // (8) configEpoch collision (:4933-4936 → :2744-2757): both
+                    // primaries, equal epochs — the smaller-ID node moves forward
+                    // (:2749 memcmp guard)
+                    if claims_master && is_master[n] && msg_ce == cfg_epoch[n]
+                        && from_id > n as u64 && !v_collision_off && cur_epoch < EPOCH_CAP
+                    {
+                        aux { if cur_epoch + 1 < cfg_epoch[n] { cfg_regress = true; } }
+                        cur_epoch += 1;                           // :2751
+                        cfg_epoch[n] = cur_epoch;                 // :2752
+                        // broadcast the new epoch (CLUSTER_TODO_BROADCAST_PONG :2754)
+                        // one send per peer, unrolled for the prover
+                        // (the prover declines a loop whose turn can skip the
+                        // interleaving point; each send was already its own step)
+                        if 0 != n && 0 < NODES {
+                            send to node[0]: Msg::Ping {
+                                from_id: n as u64, is_pong: true,
+                                cur_epoch, cfg_epoch: cfg_epoch[n],
+                                claims_master: true, master_id: n as u64,
+                                claim0: owner[0] == n as u64,
+                                claim1: owner[1] == n as u64,
+                                down_of: 0,
+                            };
+                        }
+                        if 1 != n && 1 < NODES {
+                            send to node[1]: Msg::Ping {
+                                from_id: n as u64, is_pong: true,
+                                cur_epoch, cfg_epoch: cfg_epoch[n],
+                                claims_master: true, master_id: n as u64,
+                                claim0: owner[0] == n as u64,
+                                claim1: owner[1] == n as u64,
+                                down_of: 0,
+                            };
+                        }
+                        if 2 != n && 2 < NODES {
+                            send to node[2]: Msg::Ping {
+                                from_id: n as u64, is_pong: true,
+                                cur_epoch, cfg_epoch: cfg_epoch[n],
+                                claims_master: true, master_id: n as u64,
+                                claim0: owner[0] == n as u64,
+                                claim1: owner[1] == n as u64,
+                                down_of: 0,
+                            };
+                        }
+                        if 3 != n && 3 < NODES {
+                            send to node[3]: Msg::Ping {
+                                from_id: n as u64, is_pong: true,
+                                cur_epoch, cfg_epoch: cfg_epoch[n],
+                                claims_master: true, master_id: n as u64,
+                                claim0: owner[0] == n as u64,
+                                claim1: owner[1] == n as u64,
+                                down_of: 0,
+                            };
+                        }
+                    }
+                    // (9) gossip failure reports (:3127-3140): adds only from
+                    // VOTING primaries (:3128-3129 + clusterNodeIsVotingPrimary;
+                    // review M3); deletion is not restricted (:3134-3139); an
+                    // absent bit = sender views the node up (A2)
+                    let mut f_voting: bool = is_master[f];
+                    if f_voting {
+                        let mut f_any: bool = false;
+                        for s in 0..SLOTS {
+                            if owner[s] == from_id { f_any = true; }
+                        }
+                        f_voting = f_any;
+                    }
+                    for g in 0..NODES {
+                        if g != n && g != f {
+                            let bit: u64 = 1 << (g as u64);
+                            if (down_of & bit) != 0 {
+                                if f_voting {
+                                    reported_by[g * 4 + f] = true;   // add (:3128-3133)
+                                }
+                            } else {
+                                reported_by[g * 4 + f] = false;      // delete (:3134-3139)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        on Msg::Fail { from_id, about_id } => {
+            // FAIL message arm (:4945-4958): set unconditionally for known non-self
+            // nodes — sound because under A20 the only FAIL origins are the
+            // quorum branch (:2880-2903) and its broadcast; the quorum-less NOADDR
+            // origin (:4612-4638) is excluded by A20 (review H2). The certificate
+            // is checked by fail_needs_quorum (L6), which judges the state right
+            // after this step.
+            if (from_id as usize) < NODES && (about_id as usize) < NODES
+                && about_id != n as u64 && !fail[about_id as usize]
+            {
+                let a: usize = about_id as usize;
+                fail[a] = true;
+                pfail[a] = false;
+                fail_undo_ready[a] = false;
+            }
+        }
+
+        on Msg::Update { from_id, about_id, cfg_epoch: msg_ce, claim0, claim1 } => {
+            if (from_id as usize) < NODES && (about_id as usize) < NODES {
+                let a: usize = about_id as usize;
+                let claims: [bool; 2] = [claim0, claim1];
+                // drop stale (:5025) — nothing new about this node
+                if v_update_no_guard || cfg_epoch[a] < msg_ce {
+                    if !is_master[a] {
+                        is_master[a] = true;              // promote (:5034)
+                        slaveof[a] = NONE;
+                    }
+                    aux { if msg_ce < cfg_epoch[a] { cfg_regress = true; } }
+                    cfg_epoch[a] = msg_ce;                // adopt (:5037)
+                    if a != n {
+                        // "Discarding UPDATE message about myself" (:3381-3384);
+                        // otherwise clusterUpdateSlotsConfigWith (:5045)
+                        let curmaster: u64 = if is_master[n] { n as u64 } else { slaveof[n] };
+                        let mut moved_ours: bool = false;
+                        for s in 0..SLOTS {
+                            if claims[s] {
+                                if owner[s] == about_id {
+                                    not_claiming[s] = false;
+                                } else if importing[s] {
+                                    // skip (redis@2c5cf6d line :2486-2489, removed
+                                    // in valkey; A11)
+                                } else if owner[s] == NONE || not_claiming[s]
+                                    || cfg_epoch[owner[s] as usize] < msg_ce
+                                    || (v_rebind_ge && cfg_epoch[owner[s] as usize] == msg_ce)
+                                {
+                                    aux { if owner[s] != NONE && !not_claiming[s]
+                                        && !(cfg_epoch[a] > cfg_epoch[owner[s] as usize])
+                                    {
+                                        slot_regress = true;
+                                    } }
+                                    if owner[s] == curmaster { moved_ours = true; }
+                                    owner[s] = about_id;
+                                    not_claiming[s] = false;
+                                }
+                            } else if owner[s] == about_id {
+                                not_claiming[s] = true;
+                            }
+                        }
+                        if moved_ours && curmaster != NONE {
+                            let mut still: bool = false;
+                            for s in 0..SLOTS {
+                                if owner[s] == curmaster { still = true; }
+                            }
+                            if !still {
+                                if curmaster == n as u64 { is_master[n] = false; }
+                                slaveof[n] = about_id;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        on Msg::AuthReq { from_id, cur_epoch: msg_cur, cfg_epoch: msg_ce,
+                          claim0, claim1, force_ack } => {
+            if (from_id as usize) < NODES && from_id != n as u64 {
+                let f: usize = from_id as usize;
+                let claims: [bool; 2] = [claim0, claim1];
+                if msg_cur > cur_epoch {                  // ratchet (:4418-4419)
+                    aux { if msg_cur < cur_epoch { cur_regress = true; } }
+                    cur_epoch = msg_cur;
+                }
+                // no cfgEpoch adopt here: the sender of an AUTH_REQUEST is a
+                // replica candidate, so sender_claims_to_be_primary is false and
+                // the :4421-4423 adopt never fires for this packet type (review H1)
+                // clusterSendFailoverAuthIfNeeded (:6078-6184)
+                let mut my_slots: bool = false;
+                for s in 0..SLOTS {
+                    if owner[s] == n as u64 { my_slots = true; }
+                }
+                if is_master[n] && my_slots {             // voter: voting primary (:6091)
+                    let mst: u64 = slaveof[f];
+                    let mut slot_ok: bool = true;
+                    for s in 0..SLOTS {
+                        if claims[s] && owner[s] != NONE && !not_claiming[s]
+                            && cfg_epoch[owner[s] as usize] > msg_ce
+                            && !v_vote_no_slot_guard
+                        {
+                            slot_ok = false;              // slot-epoch guard (:6147-6180)
+                        }
+                    }
+                    if msg_cur >= cur_epoch               // request epoch (:6105-6110)
+                        && (last_vote_epoch < cur_epoch || v_vote_twice)  // vote-once (:6112-6118)
+                        && !is_master[f] && mst != NONE
+                        && (fail[mst as usize] || force_ack)   // candidate's primary FAIL (:6124-6145)
+                        && slot_ok
+                    {
+                        aux { if cur_epoch < last_vote_epoch { last_vote_regress = true; } }
+                        last_vote_epoch = cur_epoch;      // :6181
+                        let mut maxslot: u64 = 0;
+                        for s in 0..SLOTS {
+                            if claims[s] && owner[s] != NONE
+                                && cfg_epoch[owner[s] as usize] > maxslot
+                            {
+                                maxslot = cfg_epoch[owner[s] as usize];
+                            }
+                        }
+                        aux {                             // grant records (:6180-6182)
+                            votes_cast[n * 5 + (cur_epoch as usize)] += 1;
+                            grant_cand[n * 5 + (cur_epoch as usize)] = from_id;
+                            grant_ce[n * 5 + (cur_epoch as usize)] = msg_ce;
+                            grant_maxslot[n * 5 + (cur_epoch as usize)] = maxslot;
+                        }
+                        send to node[f]: Msg::AuthAck {
+                            from_id: n as u64, to_id: from_id, cur_epoch,
+                        };
+                    }
+                }
+            }
+        }
+
+        on Msg::AuthAck { from_id, to_id, cur_epoch: msg_cur } => {
+            if (from_id as usize) < NODES && from_id != n as u64 && to_id == n as u64 {
+                let f: usize = from_id as usize;
+                if msg_cur > cur_epoch {                  // ratchet (:4418-4419)
+                    aux { if msg_cur < cur_epoch { cur_regress = true; } }
+                    cur_epoch = msg_cur;
+                }
+                // ack counting (:4966-4972 + per-voter dedup :6210-6216) as a set (A13)
+                let mut granter_has_slots: bool = false;
+                for s in 0..SLOTS {
+                    if owner[s] == from_id { granter_has_slots = true; }
+                }
+                if auth_sent && is_master[f] && granter_has_slots && msg_cur >= auth_epoch {
+                    granters[f] = true;
+                    let mut count: usize = 0;
+                    for g in 0..NODES {
+                        if granters[g] { count += 1; }
+                    }
+                    if count >= MASTERS / 2 + 1 {
+                        // election won (:6752-6768 → clusterFailoverReplaceYourPrimary
+                        // :6476+)
+                        auth_sent = false;
+                        aux { if auth_epoch < cfg_epoch[n] && !v_reuse_epoch {
+                            cfg_regress = true;
+                        } }
+                        if cfg_epoch[n] < auth_epoch && !v_reuse_epoch {
+                            cfg_epoch[n] = auth_epoch;    // configEpoch = auth epoch (:6758-6765)
+                        }
+                        aux { won_epoch[n] = auth_epoch; }
+                        let oldmaster: u64 = slaveof[n];
+                        is_master[n] = true;              // clusterSetNodeAsPrimary
+                        slaveof[n] = NONE;
+                        for s in 0..SLOTS {
+                            if owner[s] == oldmaster {    // claim the primary's slots (:6476+)
+                                // L3 probe: the win must claim under a strictly
+                                // greater epoch than the old owner's (:6758-6765)
+                                aux { if !(auth_epoch > cfg_epoch[oldmaster as usize])
+                                    && !v_reuse_epoch
+                                {
+                                    slot_regress = true;
+                                } }
+                                owner[s] = n as u64;
+                                not_claiming[s] = false;
+                            }
+                        }
+                        // pong broadcast so the cluster updates (:4573-4575)
+                        // one send per peer, unrolled for the prover
+                        // (the prover declines a loop whose turn can skip the
+                        // interleaving point; each send was already its own step)
+                        if 0 != n && 0 < NODES {
+                            let mut hdown: u64 = 0;
+                            for g in 0..NODES {
+                                if g != n && g != 0 && (pfail[g] || fail[g]) {
+                                    hdown |= 1 << (g as u64);
+                                }
+                            }
+                            send to node[0]: Msg::Ping {
+                                from_id: n as u64, is_pong: true,
+                                cur_epoch, cfg_epoch: cfg_epoch[n],
+                                claims_master: true, master_id: n as u64,
+                                claim0: owner[0] == n as u64,
+                                claim1: owner[1] == n as u64,
+                                down_of: hdown,
+                            };
+                        }
+                        if 1 != n && 1 < NODES {
+                            let mut hdown: u64 = 0;
+                            for g in 0..NODES {
+                                if g != n && g != 1 && (pfail[g] || fail[g]) {
+                                    hdown |= 1 << (g as u64);
+                                }
+                            }
+                            send to node[1]: Msg::Ping {
+                                from_id: n as u64, is_pong: true,
+                                cur_epoch, cfg_epoch: cfg_epoch[n],
+                                claims_master: true, master_id: n as u64,
+                                claim0: owner[0] == n as u64,
+                                claim1: owner[1] == n as u64,
+                                down_of: hdown,
+                            };
+                        }
+                        if 2 != n && 2 < NODES {
+                            let mut hdown: u64 = 0;
+                            for g in 0..NODES {
+                                if g != n && g != 2 && (pfail[g] || fail[g]) {
+                                    hdown |= 1 << (g as u64);
+                                }
+                            }
+                            send to node[2]: Msg::Ping {
+                                from_id: n as u64, is_pong: true,
+                                cur_epoch, cfg_epoch: cfg_epoch[n],
+                                claims_master: true, master_id: n as u64,
+                                claim0: owner[0] == n as u64,
+                                claim1: owner[1] == n as u64,
+                                down_of: hdown,
+                            };
+                        }
+                        if 3 != n && 3 < NODES {
+                            let mut hdown: u64 = 0;
+                            for g in 0..NODES {
+                                if g != n && g != 3 && (pfail[g] || fail[g]) {
+                                    hdown |= 1 << (g as u64);
+                                }
+                            }
+                            send to node[3]: Msg::Ping {
+                                from_id: n as u64, is_pong: true,
+                                cur_epoch, cfg_epoch: cfg_epoch[n],
+                                claims_master: true, master_id: n as u64,
+                                claim0: owner[0] == n as u64,
+                                claim1: owner[1] == n as u64,
+                                down_of: hdown,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // cron arm: the clusterCron drivers (:5044-5253); always enabled in the
+        // model, as the randomized timers are (syntax.md "Blocking and timeouts")
+        else => {
+            choose {
+                tick_ping => {
+                    // per-node ping scheduling (:7229-7237; random ping :7145-7160
+                    // folded in; send :5536), digest-throttled (A17)
+                    let m: usize = choose(0..NODES);
+                    let hm: bool = is_master[n];
+                    let hmid: u64 = if hm { n as u64 } else { slaveof[n] };
+                    let hce: u64 = if hm { cfg_epoch[n] }
+                        else if hmid != NONE { cfg_epoch[hmid as usize] } else { 0 };
+                    let hc0: bool = owner[0] == hmid;
+                    let hc1: bool = owner[1] == hmid;
+                    let mut hdown: u64 = 0;
+                    for g in 0..NODES {
+                        if g != n && g != m && (pfail[g] || fail[g]) {
+                            hdown |= 1 << (g as u64);
+                        }
+                    }
+                    let digest: u64 = (((((cur_epoch * 8 + hce) * 2
+                        + (if hm { 1 } else { 0 })) * 8 + hmid) * 4
+                        + (if hc0 { 2 } else { 0 }) + (if hc1 { 1 } else { 0 })) * 16
+                        + hdown);
+                    if m != n && !ping_outstanding[m] && digest != ping_digest[m] {
+                        ping_outstanding[m] = true;
+                        ping_digest[m] = digest;
+                        send to node[m]: Msg::Ping {
+                            from_id: n as u64, is_pong: false,
+                            cur_epoch, cfg_epoch: hce,
+                            claims_master: hm, master_id: hmid,
+                            claim0: hc0, claim1: hc1,
+                            down_of: hdown,
+                        };
+                    }
+                }
+                timeout => {
+                    // PFAIL on ping/data silence (:7251-7271)
+                    let m: usize = choose(0..NODES);
+                    if m != n && ping_outstanding[m] && !pfail[m] && !fail[m] {
+                        pfail[m] = true;
+                    }
+                }
+                quorum_check => {
+                    // markNodeAsFailingIfNeeded (:2880-2903): fresh reports from
+                    // voting primaries plus self if voting (:2887-2890; review M3),
+                    // vs size/2+1 (:2882); C calls it inline on gossip receive too
+                    // — this branch subsumes the timing
+                    let m: usize = choose(0..NODES);
+                    if m != n && pfail[m] && !fail[m] && fail_sets[m] < FLIP_CAP {
+                        let mut reports: usize = 0;
+                        for r in 0..NODES {
+                            if reported_by[m * 4 + r] { reports += 1; }
+                        }
+                        let mut n_voting: bool = is_master[n];
+                        if n_voting {
+                            let mut n_any: bool = false;
+                            for s in 0..SLOTS {
+                                if owner[s] == n as u64 { n_any = true; }
+                            }
+                            n_voting = n_any;
+                        }
+                        let tally: usize = reports + (if n_voting { 1 } else { 0 });
+                        if v_fail_no_quorum || tally >= MASTERS / 2 + 1 {
+                            pfail[m] = false;
+                            fail[m] = true;
+                            fail_sets[m] += 1;
+                            fail_undo_ready[m] = false;
+                            // C3 certificate: the REAL tally only — a variant-forced
+                            // fire must not forge it (audit G1: the unconditional
+                            // set made fail_needs_quorum vacuous and the
+                            // v_fail_no_quorum expect unachievable)
+                            aux { if tally >= MASTERS / 2 + 1 {
+                                ever_fail_quorum[m] = true;
+                            } }
+                            // FAIL broadcast (:1963-1969, :4140-4153), unrolled for the prover
+                            // (the prover declines a loop whose turn can skip the
+                            // interleaving point; each send was already its own step)
+                            if 0 != n && 0 < NODES {
+                                send to node[0]: Msg::Fail {
+                                    from_id: n as u64, about_id: m as u64,
+                                };
+                            }
+                            if 1 != n && 1 < NODES {
+                                send to node[1]: Msg::Fail {
+                                    from_id: n as u64, about_id: m as u64,
+                                };
+                            }
+                            if 2 != n && 2 < NODES {
+                                send to node[2]: Msg::Fail {
+                                    from_id: n as u64, about_id: m as u64,
+                                };
+                            }
+                            if 3 != n && 3 < NODES {
+                                send to node[3]: Msg::Fail {
+                                    from_id: n as u64, about_id: m as u64,
+                                };
+                            }
+                        }
+                    }
+                }
+                report_expire => {
+                    // failure-report TTL 2*node_timeout (:2345-2368); guarded to
+                    // set bits so the no-op clear adds no self-loop states
+                    let g: usize = choose(0..NODES);
+                    let r: usize = choose(0..NODES);
+                    if reported_by[g * 4 + r] {
+                        reported_by[g * 4 + r] = false;
+                    }
+                }
+                undo_window => {
+                    // CLUSTER_FAIL_UNDO_TIME_MULT * node_timeout elapsed (:2936-2954)
+                    let m: usize = choose(0..NODES);
+                    if m != n && fail[m] {
+                        fail_undo_ready[m] = true;
+                    }
+                }
+                reconnect => {
+                    // half-timeout (and full-timeout, :7218-7227) silence drops and
+                    // reconnects the link regardless of failure flags (:7204-7227;
+                    // review L2 drops the model's pfail/fail conjunct); the
+                    // reconnect re-arms ping_sent — the digest reset stands for the
+                    // ping sent on reconnect (redis@2c5cf6d line :5009-5012; A17)
+                    let m: usize = choose(0..NODES);
+                    if m != n && ping_outstanding[m] {
+                        ping_outstanding[m] = false;
+                        ping_digest[m] = DIGEST_NONE;
+                    }
+                }
+                start_election => {
+                    // replica of a FAIL primary starts an election (:6731-6750);
+                    // request payload :5990-6016 (A15: force_ack false)
+                    if !is_master[n] && slaveof[n] != NONE
+                        && fail[slaveof[n] as usize] && cur_epoch < EPOCH_CAP
+                    {
+                        cur_epoch += 1;
+                        auth_epoch = cur_epoch;
+                        auth_sent = true;
+                        for g in 0..NODES {
+                            granters[g] = false;
+                        }
+                        let mst: u64 = slaveof[n];
+                        // broadcast FAILOVER_AUTH_REQUEST (:4262-4273), unrolled for the prover
+                        // (the prover declines a loop whose turn can skip the
+                        // interleaving point; each send was already its own step)
+                        if 0 != n && 0 < NODES {
+                            send to node[0]: Msg::AuthReq {
+                                from_id: n as u64,
+                                cur_epoch,
+                                cfg_epoch: cfg_epoch[mst as usize],
+                                claim0: owner[0] == mst, claim1: owner[1] == mst,
+                                force_ack: false,
+                            };
+                        }
+                        if 1 != n && 1 < NODES {
+                            send to node[1]: Msg::AuthReq {
+                                from_id: n as u64,
+                                cur_epoch,
+                                cfg_epoch: cfg_epoch[mst as usize],
+                                claim0: owner[0] == mst, claim1: owner[1] == mst,
+                                force_ack: false,
+                            };
+                        }
+                        if 2 != n && 2 < NODES {
+                            send to node[2]: Msg::AuthReq {
+                                from_id: n as u64,
+                                cur_epoch,
+                                cfg_epoch: cfg_epoch[mst as usize],
+                                claim0: owner[0] == mst, claim1: owner[1] == mst,
+                                force_ack: false,
+                            };
+                        }
+                        if 3 != n && 3 < NODES {
+                            send to node[3]: Msg::AuthReq {
+                                from_id: n as u64,
+                                cur_epoch,
+                                cfg_epoch: cfg_epoch[mst as usize],
+                                claim0: owner[0] == mst, claim1: owner[1] == mst,
+                                force_ack: false,
+                            };
+                        }
+                    }
+                }
+                bump_unilateral => {
+                    // clusterBumpConfigEpochWithoutConsensus (:2667-2695);
+                    // env-triggered: SETSLOT-close / BUMPEPOCH / TAKEOVER callers
+                    // (recon §3.7)
+                    if is_master[n] && cur_epoch < EPOCH_CAP {
+                        // clusterGetMaxEpoch EXCLUDES self (:2618-2665); the fire
+                        // condition is cfg==0 || cfg <= maxEpoch || cfg < currentEpoch
+                        // (:2679-2683) — equality with a PEER fires (review L3). Given
+                        // cfg_le_cur, maxe <= cur_epoch, so ++ subsumes C's
+                        // ratchet-then-++ (:2679-2682)
+                        let mut maxe: u64 = 0;
+                        for x in 0..NODES {
+                            if x != n && cfg_epoch[x] > maxe { maxe = cfg_epoch[x]; }
+                        }
+                        if cfg_epoch[n] == 0 || cfg_epoch[n] <= maxe
+                            || cfg_epoch[n] < cur_epoch
+                        {
+                            aux { if cur_epoch + 1 < cfg_epoch[n] { cfg_regress = true; } }
+                            cur_epoch += 1;
+                            cfg_epoch[n] = cur_epoch;
+                            // broadcast the new epoch (:2690-2694), unrolled for the prover
+                            // (the prover declines a loop whose turn can skip the
+                            // interleaving point; each send was already its own step)
+                            if 0 != n && 0 < NODES {
+                                send to node[0]: Msg::Ping {
+                                    from_id: n as u64, is_pong: true,
+                                    cur_epoch, cfg_epoch: cfg_epoch[n],
+                                    claims_master: true, master_id: n as u64,
+                                    claim0: owner[0] == n as u64,
+                                    claim1: owner[1] == n as u64,
+                                    down_of: 0,
+                                };
+                            }
+                            if 1 != n && 1 < NODES {
+                                send to node[1]: Msg::Ping {
+                                    from_id: n as u64, is_pong: true,
+                                    cur_epoch, cfg_epoch: cfg_epoch[n],
+                                    claims_master: true, master_id: n as u64,
+                                    claim0: owner[0] == n as u64,
+                                    claim1: owner[1] == n as u64,
+                                    down_of: 0,
+                                };
+                            }
+                            if 2 != n && 2 < NODES {
+                                send to node[2]: Msg::Ping {
+                                    from_id: n as u64, is_pong: true,
+                                    cur_epoch, cfg_epoch: cfg_epoch[n],
+                                    claims_master: true, master_id: n as u64,
+                                    claim0: owner[0] == n as u64,
+                                    claim1: owner[1] == n as u64,
+                                    down_of: 0,
+                                };
+                            }
+                            if 3 != n && 3 < NODES {
+                                send to node[3]: Msg::Ping {
+                                    from_id: n as u64, is_pong: true,
+                                    cur_epoch, cfg_epoch: cfg_epoch[n],
+                                    claims_master: true, master_id: n as u64,
+                                    claim0: owner[0] == n as u64,
+                                    claim1: owner[1] == n as u64,
+                                    down_of: 0,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- invariant ladder (design §4; declaration order = lemma consumption order) --
+
+// helper: a configEpoch view never exceeds the node's own currentEpoch (every
+// configEpoch was some currentEpoch when stamped; :4418-4419, :2679-2683,
+// :2751-2752, :6758-6765, :4733 with msg_ce <= sender's currentEpoch)
+lemma cfg_le_cur:
+    forall a in 0..NODES {
+        forall x in 0..NODES { node[a].cfg_epoch[x] <= node[a].cur_epoch }
+    };
+
+// L1 (C1): currentEpoch never regresses — every write is a max-ratchet
+// (:4418-4419) or ++ from its own value (:2682, :2751, :6738); the probe flag
+// is checked at each write site against the value before the write
+invariant epoch_recv_mono: !cur_regress;
+
+// L2 (C1): a configEpoch view never regresses — adopt-if-greater (:4421-4423),
+// UPDATE drop (:5025), election stamp guarded by if-greater (:6758-6765),
+// collision/bump set to a fresh currentEpoch (:2751-2752, :2679-2683);
+// the demotion-arm stamp (:4733) is the one unguarded write — see B-cand-1
+invariant cfg_epoch_mono: !cfg_regress;
+
+// L3 (C2 + C5): slot ownership moves only to a strictly greater epoch, or out
+// of an unclaimed slot (owner NONE or owner-not-claiming) — the single rebind
+// guard (:3411-3450 + :246-248), the demotion-arm stale drop (:4707-4722,
+// which admits equality — the probe watches the move), and election wins
+// claiming under a fresh auth epoch (:6752-6768)
+invariant slot_epoch_mono: !slot_regress;
+
+// L4: a voting primary grants at most one vote per epoch (:6112-6118, :6181)
+invariant vote_once_per_epoch:
+    forall v in 0..NODES {
+        forall e in 0..5 { votes_cast[v * 5 + e] <= 1 }
+    };
+
+// L4 aux: lastVoteEpoch never regresses (:6112, :6181)
+invariant last_vote_mono: !last_vote_regress;
+
+// L5: an election won at epoch e rests on a QUORUM of voting primaries that
+// each voted exactly once at e (L4) and saw every claimed slot's owner epoch
+// at most the candidate's advertised epoch (:6147-6180), which is itself below e
+invariant election_epoch_fresh:
+    forall w in 0..NODES {
+        won_epoch[w] == 0 || (
+            // grant count over masters, unrolled to literal indices (MASTERS <= 3;
+            // the prover declines chains over non-literal ranges)
+            (if 0 < MASTERS && grant_cand[won_epoch[w] as usize] == w as u64 { 1usize } else { 0 })
+          + (if 1 < MASTERS && grant_cand[5 + won_epoch[w] as usize] == w as u64 { 1usize } else { 0 })
+          + (if 2 < MASTERS && grant_cand[10 + won_epoch[w] as usize] == w as u64 { 1usize } else { 0 })
+          + (if 3 < MASTERS && grant_cand[15 + won_epoch[w] as usize] == w as u64 { 1usize } else { 0 })
+            >= MASTERS / 2 + 1
+            && (0 >= MASTERS || grant_cand[won_epoch[w] as usize] != w as u64
+                || (grant_maxslot[won_epoch[w] as usize] <= grant_ce[won_epoch[w] as usize]
+                    && grant_ce[won_epoch[w] as usize] < won_epoch[w]))
+            && (1 >= MASTERS || grant_cand[5 + won_epoch[w] as usize] != w as u64
+                || (grant_maxslot[5 + won_epoch[w] as usize] <= grant_ce[5 + won_epoch[w] as usize]
+                    && grant_ce[5 + won_epoch[w] as usize] < won_epoch[w]))
+            && (2 >= MASTERS || grant_cand[10 + won_epoch[w] as usize] != w as u64
+                || (grant_maxslot[10 + won_epoch[w] as usize] <= grant_ce[10 + won_epoch[w] as usize]
+                    && grant_ce[10 + won_epoch[w] as usize] < won_epoch[w]))
+            && (3 >= MASTERS || grant_cand[15 + won_epoch[w] as usize] != w as u64
+                || (grant_maxslot[15 + won_epoch[w] as usize] <= grant_ce[15 + won_epoch[w] as usize]
+                    && grant_ce[15 + won_epoch[w] as usize] < won_epoch[w]))
+        )
+    };
+
+// L6 (C3): a node flags FAIL only after some node observed >= size/2+1 fresh
+// voting-primary failure reports (:2880-2903); FAIL-by-message chains to that
+// certificate (:4945-4958, asserted at the receive site). Scoped by A20: the
+// quorum-less NOADDR origin (:4612-4638) is outside the modeled environment
+// (review H2)
+invariant fail_needs_quorum:
+    forall a in 0..NODES {
+        forall m in 0..NODES { !node[a].fail[m] || ever_fail_quorum[m] }
+    };
+
+// L6 stability: FAIL of a slot-owning primary is not cleared before the undo
+// window while its slots are still attributed to it (:2936-2954)
+invariant fail_undo_stable: !fail_undo_violation;
+
+// L7 (C7, top): equal configEpoch for one slot implies the same owner — the
+// rebind strict-> guard (:3411-3450) refuses sideways moves, election winners
+// stamp a fresh epoch (L5), and collision resolution strictly orders any
+// residual equal-epoch bumps by node ID (:2744-2757)
+invariant no_dual_claim:
+    forall a in 0..NODES {
+        forall b in 0..NODES {
+            forall s in 0..SLOTS {
+                node[a].owner[s] == NONE
+                    || node[b].owner[s] == NONE
+                    || node[a].owner[s] == node[b].owner[s]
+                    || node[a].cfg_epoch[node[a].owner[s] as usize]
+                         != node[b].cfg_epoch[node[b].owner[s] as usize]
+            }
+        }
+    };
+
+// C4: under fair lossy delivery, an outstanding ping leads to a pong (which
+//     clears the outstanding ping and any PFAIL, :4664-4681) or to a
+//     PFAIL/FAIL transition (:7229-7237, :7251-7271); no node removal is
+//     modeled (recon §7)
+property gossip_liveness for i in 0..(NODES * NODES):
+    node[i / NODES].ping_outstanding[i % NODES] leads_to
+        !node[i / NODES].ping_outstanding[i % NODES]
+            || node[i / NODES].pfail[i % NODES]
+            || node[i / NODES].fail[i % NODES];
+
+// ---- expectations (design §5; v_reliable omitted, see the variants note) ------
+
+expect [] => pass;
+expect [v_rebind_ge] => violates slot_epoch_mono;
+expect [v_update_no_guard] => violates cfg_epoch_mono;
+expect [v_no_stale_drop] => violates slot_epoch_mono;
+expect [v_reuse_epoch] => violates no_dual_claim;
+expect [v_vote_no_slot_guard] => violates no_dual_claim;
+expect [v_vote_twice] => violates vote_once_per_epoch;
+expect [v_fail_no_quorum] => violates fail_needs_quorum;
+expect [v_fail_undo_early] => violates fail_undo_stable;
+expect [v_collision_off] => violates no_dual_claim;
+
+// ---- author-lane report --------------------------------------------------------
+// (filled in after the runs; the per-claim verdicts live in
+// port/logs/cluster_bus-prove-summary.md)

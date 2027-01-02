@@ -1,0 +1,675 @@
+// Redis bio: background I/O worker queue + lazyfree, modeled in Danger and checked
+// exhaustively.
+//
+// Source: valkey/src/bio.c and valkey/src/lazyfree.c @ cd9f4b3eaea82038df1914373461ef10e7d15afd
+// (checkout: valkey/). Provenance: originally pinned to redis @
+// 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0 (checkout: redis/); valkey drift of record:
+// docs/recon/bio-valkey-drift.md (VALKEY-DRIFT-COMPLETE). Design of record:
+// docs/design/bio.md (DESIGN-COMPLETE); recon of record: docs/recon/bio.md
+// (RECON-COMPLETE; claims C1-C9, redis pin). The checked core is the lazyfree worker's
+// FIFO job queue (mutexQueue pop-at-take: bio.c:372, mutexqueue.c:117-140),
+// bioDrainWorker (bio.c:457-461, per-type counter poll), and the lazyfree submission
+// gate + refcount discipline (lazyfree.c:198-210, object.c:760-794) with the
+// lazyfree_objects/lazyfreed_objects accounting (lazyfree.c:10-11, 18-19, 34-35, 205,
+// 226). The fused completion-request mechanism exists only at the redis pin — REMOVED
+// in valkey (drift doc §2 D-d); the model's COMP machinery and comp_after_complete
+// claim are redis-provenance only.
+//
+//   bioSubmitJob               bio.c:201-206   tail-append under the queue mutex (204),
+//                                              counter++ AFTER, lock-free atomic (205)
+//   bioProcessBackgroundJobs   bio.c:351-449   take = mutexQueuePop (372; pops the node
+//                                              under the mutex, mutexqueue.c:117-140),
+//                                              process unlocked (374-446), zfree +
+//                                              counter-- (447-448, no relock)
+//   bioDrainWorker             bio.c:457-461   per-TYPE busy poll of the atomic counter
+//   bioCreateCompRq            REMOVED in valkey (redis@2c5cf6d bio.c:210-231):
+//                                              completion request fused into the same queue
+//   bioPipeReadJobCompList     REMOVED in valkey (redis@2c5cf6d bio.c:431-459):
+//                                              swap bio_comp_list under bio_mutex_comp,
+//                                              fire callbacks FIFO
+//   freeObjAsync               lazyfree.c:198-210  gate (204), charge (205), submit (206)
+//   emptyDbAsync               lazyfree.c:215-228  charge kvstoreSize (226), submit (227)
+//   lazyfreeFreeObject         lazyfree.c:15-20    worker: decrRefCount + accounting
+//   lazyfreeFreeDatabase       lazyfree.c:25-36    worker: batch accounting (30, 34-35)
+//
+// Named abstractions (each omission outside the checked core, by name; design §0):
+//   1. ONE worker queue (the lazyfree worker, kind BIO_LAZY_FREE; bio.c:78-86. The
+//      BIO_COMP_RQ_LAZY_FREE kind exists only at the redis pin: redis@2c5cf6d
+//      bio.h:29-31). The six workers' queues are independent (separate mutexQueues,
+//      bio.c:93-100, 182); cross-worker interaction is nil.
+//   2. Cond variables -> `lock .. until`: pthread_cond_wait (mutexqueue.c:122-126)
+//      and the signal (mutexqueue.c:90-92) fold into wait-with-predicate semantics;
+//      waiters recheck under the mutex, so spurious wakeups are subsumed (recon
+//      §6.14). bioDrainWorker no longer cond-waits at all — it busy-polls the atomic
+//      counter (bio.c:457-461). Redis-pin cites: redis@2c5cf6d bio.c:290, 403, 191,
+//      371.
+//   3. (redis pin only; REMOVED in valkey, drift doc §2 D-d) The wakeup pipe and
+//      event-loop registration (redis@2c5cf6d bio.c:80, 149-157, 358-360, 438)
+//      vanish: notification glue. bio_comp_list is the state; a lost pipe byte cannot
+//      lose a comp item (the reader drains whatever is listed, redis@2c5cf6d
+//      bio.c:442-447).
+//   4. (redis pin only; valkey has no async-flush client blocking — db.c:688-741,
+//      completion signaled via post_commit_task.c:167) Callback payloads
+//      (kvsAsyncFreeDoneCB redis@2c5cf6d db.c:1348-1353, asmBackgroundTrimDoneCB
+//      redis@2c5cf6d cluster_asm.c:3490) are a ghost fired-flag; client blocking
+//      (redis@2c5cf6d db.c:1335-1344) is not modeled (design §0.5).
+//   5. The refcount word is a plain non-atomic bitfield in C (server.h:924, 29 bits
+//      at server.h:874; object.h is merged into server.h in valkey — redis@2c5cf6d
+//      object.h:99-118, 22 bits). The model keeps per-object words and ASSERTS the
+//      discipline the source establishes structurally (recon §6.7; valkey replaces
+//      protectClientReplyObjects — redis@2c5cf6d lazyfree.c:233-306 — and the
+//      IO-thread free deferral — redis@2c5cf6d networking.c:1905-1913 — with the
+//      refcount==1-gated IO-thread offload, io_threads.c:1088-1102, 1036-1082): only
+//      main-thread procs and a worker holding the provably-last reference write it
+//      (lazyfree.c:204). OBJ_SHARED_REFCOUNT objects (object.c:263-266, 764, 790;
+//      server.h:875) are excluded by the gate, by construction.
+//   6. Effort estimation (lazyfree.c:128, 148-195) collapses entirely: the gate's
+//      free_effort conjunct (lazyfree.c:204) is data-independent nondeterminism
+//      whose else-outcome — the inline decrRefCount — is already reachable through
+//      the gate's refcount conjunct (an object at refcount > 1, exactly the case
+//      the C comment at lazyfree.c:200-203 names). Design §0.7's `big` boolean is
+//      dropped (deviation D12): both gate outcomes stay reachable, and the drop
+//      halves the free arm's transient choice states.
+//   7. Job identity by sequence number: C has no seq; the model tags each job with a
+//      monotone seq assigned under the queue mutex at submit — seq order == list
+//      order by construction (tail-append under the mutex, bio.c:204 ->
+//      mutexqueue.c:85-96). Ghost needed to state FIFO and CompAfterComplete
+//      (design §0.9).
+//   8. lazyfreeResetStats (lazyfree.c:119-121) excluded so the cumulative accounting
+//      claim is well-formed (recon §6.15).
+//   9. The AOF/close/RDB-save/TLS-reload/cluster-save job types and their payload
+//      effects (bio.c:374-446, incl. the appendfsync=always offload bio.c:277-335),
+//      thread setup (bio.c:353-370), bioKillThreads (bio.c:468-481), allocator
+//      behavior, freed-structure contents (collapsed to the unit count n), the
+//      eviction spin (evict.c:643), INFO readers (server.c:6905-6906): recon §6
+//      items 1, 3, 4, 5, 6, 9, 10.
+//
+// Deviations from the design (each named, with the reason):
+//   D1. freeObjAsync is ONE arm with both branches: the design's separate submit_free
+//       and submit_sync arms are the async/sync branches of lazyfree.c:204-208. The
+//       gate is evaluated after the caller-side unlink (db.c:498-548), matching C.
+//   D2. The lazyfree_objects charge (lazyfree.c:205, 226) is folded into the
+//       submission critical section. In C the charge precedes the queue mutex; the
+//       window between charge and enqueue is observable only by lock-free INFO
+//       readers (server.c:6905-6906, recon §6.10) and by nothing in the claim set.
+//   D3. A full ring blocks the producer (`until q.len < QCAP`) instead of the
+//       design's sync-fallback: C's list is unbounded, so QCAP is a pending-depth
+//       bound either way; backpressure needs no accounting undo. The sync path is
+//       still exercised by the gate's else branch (D1).
+//   D4. The design's two "producers" are call sites on ONE physical main thread
+//       (event loop; module threads hold the GIL, recon §6.8), so freeObjAsync's
+//       unlink-gate-decr section is atomic w.r.t. a concurrent incrRefCount in C.
+//       The model gives the section that atomicity directly: obj_live and refcount
+//       are PACKED in one word (objword) and the gate is a single cas — atomic
+//       check-and-act is exactly the main-thread serialization semantics, with no
+//       serializer lock and no extra interleaving points. Queue pushes stay OUTSIDE
+//       the section, so submissions still race the ring — the contention
+//       PRODUCERS=2 exists for. The bio worker's decr stays a plain load+store on
+//       the same word (abstraction 5): it runs only on objects no producer can see
+//       as live, which is precisely what refcount_safe checks. The cas retry loops
+//       lose no C behavior: a failed cas means another producer's section ran first
+//       (the object changed under us), and the loop re-decides exactly as the
+//       serialized main thread would after it.
+//   D5. lazyfree_objects is i64 (C: _Atomic size_t, lazyfree.c:10) so a missed
+//       charge (skip_account_bug) breaks the design's `lazyfree_objects >= 0`
+//       conjunct instead of wrapping; a wrap of the C counter is the same bug.
+//   D6. refcount_safe's worker conjunct is anchored at label pre_decr (just before
+//       the worker's decrRefCount): the worker itself drives the word to 0, so the
+//       design's "in process(FREE,o) => refcount == 1" is stated at the decr's edge.
+//   D7. drain_terminates is stated WITHOUT the design's "submissions stopped"
+//       premise: JOBS_EACH bounds every producer, so submissions always stop; the
+//       stated form (blocked ~> released) is strictly stronger.
+//   D8. Expect sets follow the engine's claim boundaries, not design §5 verbatim:
+//       double_decr_bug is witnessed by the built-in panic claim (the
+//       object.c:789 underflow panic — RefcountSafe's "never underflows"
+//       clause); lifo_bug also breaks counter_consistent (the pop removes a node
+//       whose kind may differ from the taken job's); early_pop_bug also breaks
+//       no_leak (a popped-before-process job leaves the queue empty with its
+//       charge outstanding).
+//   D9. lazyfreed_objects is aux, not shared: in C it is a cumulative INFO-only
+//       counter (server.c:6905-6906, recon §6.10) that no protocol decision reads.
+//       The ghost mirror is exact (same writers, same points). lazyfree_objects
+//       stays shared: the eviction spin reads it through bioPendingJobsOfType —
+//       well, through the per-type counter; the atomic itself is INFO-only too, but
+//       it carries the no_leak claim and must stay a real interleaving word.
+//   D10. obj_live and refcount are one packed word (D4): 0 = freed, 1..REFMAX =
+//       unlinked with that refcount, REFMAX+1+rc = live with refcount rc. The
+//       packing changes no behavior; it halves the gate section's interleaving
+//       points and is what makes the smoke exhaust fit.
+//   D11. The design's per-object ghosts submitted_count/decremented_count and
+//       no_loss_no_dup's second conjunct are dropped: decremented_count[o] can
+//       increment only inside process(FREE, o), so executed[j] <= 1 per submission
+//       already bounds the per-object decrs by the per-object submits. The conjunct
+//       was entailed, and the two aux arrays cost ~27x27 state entropy.
+//   D12. `big` dropped (abstraction 6).
+//   D13. The pushed[] ghost is dropped: in the base model pushed[j] holds exactly
+//       when j < queue.seq_next (seqs are assigned only at a push). The
+//       comp_direct_bug variant peeks seq_next WITHOUT incrementing it, so the
+//       equivalence is never violated by the variant; the variant's jump still
+//       breaks comp_after_complete (the callback fires while earlier pushed jobs
+//       are unexecuted).
+//   D14. Each producer drains at most once (bioDrainWorker's callers — aof.c:1428,
+//       1935, 4217, config.c:2916, scripting_engine.c:189 for BIO_LAZY_FREE — drain
+//       on rare config/rewrite/engine events, not per command).
+//       One drain per producer keeps two concurrent drainers and every
+//       drain/comp/worker interleaving; repeat drains of a refilled queue are the
+//       lost behavior, and drain_release is stated per block-event, so no block
+//       scenario is lost.
+//   D15. The fifo ghost keeps only (ok, last_deq_seq) with MAXJOBS as the
+//       no-dequeue-yet sentinel; the deq_count dimension was redundant.
+//   D16. Smoke params reduced from the design's smoke block (OBJS 3 -> 2,
+//       QCAP 3 -> 2; design §1 caps both, pins neither): design §7.1 projected
+//       10-30k states but the design's own params measure ~1.5M (safety only) —
+//       the projection missed the interleaving multiplier by ~50-100x (B-1).
+//       OBJS=2 still races incr_ref against the gate on both objects; QCAP=2
+//       still forces ring backpressure and mixed-kind rings; K=2 keeps batch
+//       accounting; JOBS_EACH=2 keeps comp-after-free. Every claim's trigger
+//       scenario survives. Measured (smoke block): 2,307,565 states for the
+//       full 13-claim pass; 555,576 safety-only.
+//
+// B-series findings:
+//   B-1  Not a redis bug: the design's state-space projection method (design
+//        §7.1) underestimates by ~50-100x on this subsystem — it counted data
+//        domains but not the schedule multiplier of ~36 interleaving points
+//        per run across 4 procs. Recorded for the next subsystem's sizing:
+//        measure the audit-model state count BEFORE fixing the smoke block.
+//   B-2  Engine hand-off (prove tier): `danger prove --only fifo` and `--only
+//        drain_release` (DANGER_PROVE_WORK=1000000000) decline: "line 302: a
+//        loop that can repeat without an interleaving point" — the producer
+//        round loop has arms that can be no-ops (submit_comp before did_free,
+//        drain_wait after the one permitted drain, free_obj on a dead object).
+//        The engine's own `next` says to rely on `danger check`; both claims
+//        settle exhaustively (2,307,565 states). Repair-phase options: give
+//        every arm an interleaving statement, or restructure rounds so the
+//        loop cannot iterate without one.
+//
+// Engine commands:
+//   bash port/run-model.sh bio -- --max-states 250000
+//       (brief's smoke gate: INCOMPLETE at 250k — the full claim set needs
+//        2,307,565 states; settled with:)
+//   bash port/run-model.sh bio -- --max-states 4000000     (PASS, 13/13 claims)
+//   cd ~/danger && nice -n 10 DANGER_PROVE_WORK=1000000000 \
+//     ./target/release/danger prove <this file>   (declines, B-2; check covers)
+
+use std::sync::Mutex;
+
+param PRODUCERS: usize = 2;   // main-thread submit call sites (db.c:762,957, t_set.c:3661,3673, t_zset.c:3753)
+param OBJS: usize = 3;        // distinct objects; projection to 5 per brief
+param QCAP: usize = 3;        // FIFO ring capacity (array-packed per brief)
+param JOBS_EACH: usize = 2;   // max submissions per producer (bounds total jobs)
+param K: usize = 2;           // KVS batch size domain 1..K (kvstoreSize, lazyfree.c:341)
+param REFMAX: usize = 2;      // refcount domain 1..REFMAX (the gate distinguishes 1 from >1)
+param MAXJOBS: usize = 4;     // PRODUCERS * JOBS_EACH: total submissions bound
+
+model {
+    PRODUCERS = 2; OBJS = 2; QCAP = 2; JOBS_EACH = 2; K = 2; REFMAX = 2; MAXJOBS = 4;
+    constraint PRODUCERS == 2;
+    constraint OBJS <= 5;
+    constraint QCAP <= 4;
+    constraint JOBS_EACH <= 3;
+    constraint K <= 2;
+    constraint REFMAX == 2;
+    constraint MAXJOBS == PRODUCERS * JOBS_EACH;
+}
+model smoke {
+    PRODUCERS = 2; OBJS = 2; QCAP = 2; JOBS_EACH = 2; K = 2; REFMAX = 2; MAXJOBS = 4;
+    constraint PRODUCERS == 2;
+    constraint OBJS <= 5;
+    constraint QCAP <= 4;
+    constraint JOBS_EACH <= 3;
+    constraint K <= 2;
+    constraint REFMAX == 2;
+    constraint MAXJOBS == PRODUCERS * JOBS_EACH;
+}
+// prove-tier projection (design §7.2). NOTE (B-1): smoke measures ~2^21.1, so
+// wide is well past the brief's 2^21 exhaust bar — prove tier is mandatory here.
+model wide {
+    PRODUCERS = 2; OBJS = 5; QCAP = 4; JOBS_EACH = 3; K = 2; REFMAX = 2; MAXJOBS = 6;
+    constraint PRODUCERS == 2;
+    constraint OBJS <= 5;
+    constraint QCAP <= 4;
+    constraint JOBS_EACH <= 3;
+    constraint K <= 2;
+    constraint REFMAX == 2;
+    constraint MAXJOBS == PRODUCERS * JOBS_EACH;
+}
+// reduced for `danger audit` (254,822 states safety-only, measured)
+model audit {
+    PRODUCERS = 2; OBJS = 2; QCAP = 2; JOBS_EACH = 2; K = 1; REFMAX = 2; MAXJOBS = 4;
+    constraint PRODUCERS == 2;
+    constraint OBJS <= 5;
+    constraint QCAP <= 4;
+    constraint JOBS_EACH <= 3;
+    constraint K <= 2;
+    constraint REFMAX == 2;
+    constraint MAXJOBS == PRODUCERS * JOBS_EACH;
+}
+
+variant lifo_bug;          // worker finish pops the tail instead of the head
+variant early_pop_bug;     // worker pops the node BEFORE process (node gone while processing)
+variant double_decr_bug;   // worker runs decrRefCount twice for a FREE job
+variant shared_free_bug;   // the gate drops the refcount == 1 conjunct (lazyfree.c:219 violated)
+variant skip_account_bug;  // the submit path omits the lazyfree_objects charge
+variant comp_direct_bug;   // a completion request jumps the queue straight into bio_comp_list
+
+const KIND_FREE: usize = 0;   // BIO_LAZY_FREE, single object (lazyfreeFreeObject)
+const KIND_KVS: usize = 1;    // BIO_LAZY_FREE, detached DB batch (lazyfreeFreeKvs)
+const KIND_COMP: usize = 2;   // BIO_COMP_RQ_LAZY_FREE (bio.h:21-30)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Job {
+    kind: usize,   // KIND_*; union bio_job's tag (bio.c:90-117)
+    seq: usize,    // ghost: monotone per-worker sequence number (abstraction 7)
+    obj: usize,    // object index + 1; 0 = none (KVS jobs free detached containers)
+    n: usize,      // freed-unit count: 1 for FREE, kvstoreSize for KVS (lazyfree.c:40)
+}
+
+const EMPTY_JOB: Job = Job { kind: KIND_FREE, seq: 0, obj: 0, n: 0 };
+
+// physical storage bound (struct fields may not be param-length arrays): the
+// logical capacity is QCAP <= QMAX, enforced by the model constraints
+const QMAX: usize = 4;
+
+#[derive(Clone, Copy)]
+struct Queue {
+    buf: [Job; QMAX],          // list *bio_jobs[worker] (bio.c:71), ring-packed to QCAP
+    head: usize,
+    len: usize,
+    counter_free: usize,       // bio_jobs_counter[BIO_LAZY_FREE] (bio.c:73)
+    counter_comp: usize,       // bio_jobs_counter[BIO_COMP_RQ_LAZY_FREE] (bio.c:73)
+    seq_next: usize,           // ghost seq source, assigned under the mutex (abstraction 7)
+}
+
+#[derive(Clone, Copy)]
+struct Comp {
+    list: [usize; QMAX],       // bio_comp_list: completed comp-rq seqs, FIFO (bio.c:75)
+    len: usize,
+}
+
+// the worker queue + bio_mutex[worker] (bio.c:69-73)
+shared queue: Mutex<Queue> = Queue {
+    buf: [EMPTY_JOB; QMAX],
+    head: 0,
+    len: 0,
+    counter_free: 0,
+    counter_comp: 0,
+    seq_next: 0,
+};
+
+// bio_comp_list + bio_mutex_comp (bio.c:75-79)
+shared comp: Mutex<Comp> = Comp { list: [0; QMAX], len: 0 };
+
+// robj reachability + refcount, one packed word per object (deviations D4, D10;
+// object.h:104-118 for the plain refcount word; db.c:957-960 for the unlink).
+// The bio worker's decr is a plain load+store on this word (abstraction 5).
+shared objword: [usize; OBJS] = [REFMAX + 2; OBJS];   // all live with refcount 1
+
+// redisAtomic lazyfree_objects (lazyfree.c:9); i64 per deviation D5
+shared lazyfree_objects: i64 = 0;
+
+// redisAtomic lazyfreed_objects (lazyfree.c:10) — INFO-only observer; aux (D9)
+aux lazyfreed_objects: usize = 0;
+
+// packed-word codecs (D10)
+fn obj_live_of(w: usize) -> bool { w > REFMAX }
+fn obj_rc(w: usize) -> usize { if w > REFMAX { w - REFMAX - 1 } else { w } }
+fn pack(live: bool, rc: usize) -> usize { if live { REFMAX + 1 + rc } else { rc } }
+
+// ---- ghosts (design §6) -----------------------------------------------------------------
+
+aux executed: [usize; MAXJOBS] = [0; MAXJOBS];            // per-job handler-run count
+aux callback_fired: [usize; MAXJOBS] = [0; MAXJOBS];      // per-comp-rq callback count
+aux submitted_units_total: usize = 0;                     // Sum n over all submissions
+aux fifo_ok: bool = true;                                 // dequeue seqs strictly increase
+aux last_deq_seq: usize = MAXJOBS;                        // sentinel: nothing dequeued yet
+// drain snapshot (drain_release's witness): FIFO order makes the ring's seqs a
+// contiguous interval, so the snapshot is its maximum (the tail's seq), not a set
+aux blocked_max: [usize; PRODUCERS] = [0; PRODUCERS];
+aux blocked_any: [bool; PRODUCERS] = [false; PRODUCERS];
+aux drain_released: [bool; PRODUCERS] = [false; PRODUCERS];
+
+// count of ring jobs of one counter class, for counter_consistent
+fn ring_kind_count(g: &Queue, want_comp: bool) -> usize {
+    let mut c: usize = 0;
+    let mut i: usize = 0;
+    while i < g.len {
+        let is_comp: bool = g.buf[(g.head + i) % QCAP].kind == KIND_COMP;
+        if is_comp == want_comp { c += 1; }
+        i += 1;
+    }
+    c
+}
+
+// ---- procs --------------------------------------------------------------------------------
+
+// main-thread submitters: freeObjAsync (lazyfree.c:213-226), emptyDbDataAsync
+// (lazyfree.c:336-344), bioCreateCompRq (bio.c:210-231), bioDrainWorker
+// (bio.c:398-406), and a concurrent incrRefCount (object.c:636-648)
+proc producer[p in 0..PRODUCERS] {
+    let mut did_free: bool = false;   // this producer has a FREE/KVS submission queued
+    let mut drained: bool = false;    // one drain per producer (deviation D14)
+    for _round in 0..JOBS_EACH {
+        choose {
+            free_obj => {
+                // freeObjAsync (lazyfree.c:213-226) + the caller-side unlink
+                // (db.c:957-960) as one atomic section (deviations D1, D4, D10)
+                let o: usize = choose(0..OBJS);
+                let mut pass: bool = false;
+                let mut w: usize = load objword[o];
+                loop {
+                    if !obj_live_of(w) { break; }   // another section took it (D4)
+                    let rc: usize = obj_rc(w);
+                    if rc == 1 || shared_free_bug {
+                        // async arm (lazyfree.c:219-221; free_effort always passes,
+                        // abstraction 6): unlink, keep the refcount for the worker
+                        let ok = cas objword[o]: w => pack(false, rc);
+                        if ok.is_ok() { pass = true; break; }
+                    } else {
+                        // sync arm (lazyfree.c:223 -> object.c:650-697): unlink +
+                        // decrRefCount inline; rc >= 1 for a live object (L4), so the
+                        // object.c:654-657 underflow panic is unreachable here
+                        let ok = cas objword[o]: w => pack(false, rc - 1);
+                        if ok.is_ok() { break; }
+                    }
+                    w = load objword[o];
+                }
+                if pass {
+                    // bioCreateLazyFreeJob -> bioSubmitJob (lazyfree.c:221 ->
+                    // bio.c:185-193): tail-append (189) + counter++ (190) under
+                    // bio_mutex; the charge (lazyfree.c:220) is folded in (D2); a full
+                    // ring backpressures (D3)
+                    lock q = queue until q.len < QCAP {
+                        if !skip_account_bug {
+                            let _ = fetch lazyfree_objects += 1;   // lazyfree.c:220
+                        }
+                        q.buf[(q.head + q.len) % QCAP] =
+                            Job { kind: KIND_FREE, seq: q.seq_next, obj: o + 1, n: 1 };
+                        aux { submitted_units_total += 1; }
+                        q.seq_next += 1;
+                        q.len += 1;
+                        q.counter_free += 1;
+                    }
+                    did_free = true;
+                }
+            }
+            incr_ref => {
+                // incrRefCount (object.c:636-648): a main-thread retain racing the
+                // gate through the same atomic word (D4); makes refcount_safe
+                // non-vacuous
+                let o: usize = choose(0..OBJS);
+                let mut w: usize = load objword[o];
+                loop {
+                    if !obj_live_of(w) { break; }
+                    let rc: usize = obj_rc(w);
+                    if rc >= REFMAX { break; }
+                    let ok = cas objword[o]: w => pack(true, rc + 1);
+                    if ok.is_ok() { break; }
+                    w = load objword[o];
+                }
+            }
+            submit_kvs => {
+                // emptyDbDataAsync (lazyfree.c:336-344): the DB swap (lazyfree.c:316-327)
+                // is main-thread-only and collapses (recon §6.12); n is kvstoreSize of
+                // the detached store (lazyfree.c:341) — the worker reads the same
+                // detached size (lazyfree.c:40), so one n travels with the job
+                let n: usize = choose(1..(K + 1));
+                lock q = queue until q.len < QCAP {
+                    if !skip_account_bug {
+                        let _ = fetch lazyfree_objects += n as i64;   // lazyfree.c:341 (D2)
+                    }
+                    q.buf[(q.head + q.len) % QCAP] =
+                        Job { kind: KIND_KVS, seq: q.seq_next, obj: 0, n: n };
+                    aux { submitted_units_total += n; }
+                    q.seq_next += 1;
+                    q.len += 1;
+                    q.counter_free += 1;
+                }
+                did_free = true;
+            }
+            submit_comp => {
+                // bioCreateCompRq (bio.c:210-231): fused behind this producer's earlier
+                // work (the flush/trim flows, db.c:1425-1427, cluster_asm.c:3490)
+                if did_free {
+                    if comp_direct_bug {
+                        // variant: the comp request jumps the queue straight into
+                        // bio_comp_list; it peeks seq_next without consuming it (D13)
+                        let mut s: usize = 0;
+                        lock q = queue { s = q.seq_next; }
+                        lock c = comp until c.len < QCAP {
+                            c.list[c.len] = s;
+                            c.len += 1;
+                        }
+                    } else {
+                        lock q = queue until q.len < QCAP {
+                            q.buf[(q.head + q.len) % QCAP] =
+                                Job { kind: KIND_COMP, seq: q.seq_next, obj: 0, n: 0 };
+                            q.seq_next += 1;
+                            q.len += 1;
+                            q.counter_comp += 1;
+                        }
+                    }
+                }
+            }
+            drain_wait => {
+                // bioDrainWorker (bio.c:398-406): wait until the whole worker queue is
+                // empty; the snapshot is drain_release's witness (design L6); one
+                // drain per producer (deviation D14)
+                if drained {
+                    // already drained: a wasted round (D14)
+                } else {
+                drained = true;
+                lock q = queue {
+                    aux {
+                        if q.len > 0 {
+                            blocked_max[p] = q.buf[(q.head + q.len - 1) % QCAP].seq;
+                            blocked_any[p] = true;
+                        } else {
+                            blocked_any[p] = false;
+                        }
+                        drain_released[p] = false;
+                    }
+                }
+                label drain_blocked;
+                // the release flag is set in the same step as the wait's release, so
+                // drain_release's witness is atomic with the empty-queue observation
+                lock q = queue until q.len == 0 {
+                    aux { drain_released[p] = true; }
+                }
+                }
+            }
+        }
+    }
+}
+
+// bioProcessBackgroundJobs (bio.c:261-373): take (288-298) — cond_wait at 290,
+// listFirst at 294, UNLOCK at 298 with the node still linked — process unlocked
+// (302-362), then relock + listDelNode + counter-- + signal (368-371)
+proc worker daemon {
+    let mut wo: usize = 0;   // object of the FREE job being processed (for refcount_safe)
+    loop {
+        wo = 0;   // canonicalize: no stale object index between iterations
+        let mut job: Job = EMPTY_JOB;
+        // take (bio.c:288-298)
+        lock q = queue until q.len > 0 {
+            job = q.buf[q.head];
+        }
+        aux {
+            fifo_ok = fifo_ok && (last_deq_seq == MAXJOBS || job.seq > last_deq_seq);
+            last_deq_seq = job.seq;
+        }
+        if early_pop_bug {
+            // variant: listDelNode + counter-- (bio.c:369-370) BEFORE processing
+            lock q = queue {
+                q.buf[q.head] = EMPTY_JOB;   // canonicalize: a popped slot holds no stale job
+                q.head = (q.head + 1) % QCAP;
+                q.len -= 1;
+                if job.kind == KIND_COMP { q.counter_comp -= 1; } else { q.counter_free -= 1; }
+            }
+        }
+        // process, lock-free (bio.c:302-362)
+        if job.kind == KIND_FREE {
+            // lazyfreeFreeObject (lazyfree.c:14-19)
+            wo = job.obj - 1;
+            label pre_decr;
+            let r: usize = load objword[wo];
+            assert!(obj_rc(r) > 0, "decrRefCount on refcount <= 0 panics (object.c:654-657)");
+            // decrRefCount frees at 0 (lazyfree.c:16 -> object.c:659); a plain
+            // load+store (abstraction 5, D10)
+            store objword[wo] = obj_rc(r) - 1;
+            if double_decr_bug {
+                // variant: decrRefCount runs twice for one submission
+                let r2: usize = load objword[wo];
+                assert!(obj_rc(r2) > 0, "second decrRefCount panics (object.c:654-657)");
+                store objword[wo] = obj_rc(r2) - 1;
+            }
+            aux {
+                executed[job.seq] += 1;
+                lazyfreed_objects += 1;   // lazyfree.c:18 (aux per D9)
+            }
+            let _ = fetch lazyfree_objects -= 1;    // lazyfree.c:17
+        } else if job.kind == KIND_KVS {
+            // lazyfreeFreeKvs (lazyfree.c:24-48): numkeys = kvstoreSize(da1)
+            // (lazyfree.c:40) is the submitter's n (lazyfree.c:341)
+            let _ = fetch lazyfree_objects -= job.n as i64;   // lazyfree.c:43
+            aux {
+                lazyfreed_objects += job.n;   // lazyfree.c:44 (aux per D9)
+                executed[job.seq] += 1;
+            }
+        } else {
+            // BIO_COMP_RQ_*: alloc + append under bio_mutex_comp (bio.c:348-356); the
+            // pipe write (bio.c:358-360) is notification glue (abstraction 3)
+            lock c = comp until c.len < QCAP {
+                c.list[c.len] = job.seq;
+                c.len += 1;
+            }
+            aux { executed[job.seq] += 1; }
+        }
+        if !early_pop_bug {
+            // finish (bio.c:368-371): relock, listDelNode (369), counter-- (370),
+            // signal (371); the popped node must be the one `take` read
+            lock q = queue {
+                if lifo_bug {
+                    // variant: listDelNode removes the tail node, not the taken one
+                    q.buf[(q.head + q.len - 1) % QCAP] = EMPTY_JOB;
+                    q.len -= 1;
+                } else {
+                    assert!(q.len > 0 && q.buf[q.head].seq == job.seq,
+                        "listDelNode removed a node other than the taken one (bio.c:369)");
+                    q.buf[q.head] = EMPTY_JOB;   // canonicalize popped slots
+                    q.head = (q.head + 1) % QCAP;
+                    q.len -= 1;
+                }
+                if job.kind == KIND_COMP { q.counter_comp -= 1; } else { q.counter_free -= 1; }
+            }
+        }
+    }
+}
+
+// bioPipeReadJobCompList (bio.c:431-459): swap bio_comp_list under bio_mutex_comp
+// (442-447), fire callbacks FIFO off the lock (449-459); payloads are ghost
+// (abstraction 4)
+proc comp_reader daemon {
+    loop {
+        let mut n: usize = 0;
+        let mut snap: [usize; QMAX] = [0; QMAX];
+        lock c = comp until c.len > 0 {
+            n = c.len;
+            let mut i: usize = 0;
+            while i < c.len {
+                snap[i] = c.list[i];
+                c.list[i] = 0;   // canonicalize drained slots
+                i += 1;
+            }
+            c.len = 0;
+        }
+        let mut i: usize = 0;
+        while i < n {
+            aux { callback_fired[snap[i]] += 1; }
+            i += 1;
+        }
+    }
+}
+
+// ---- the invariant ladder (design §4; declaration order = consumption order) -------------
+
+// L1 (recon C1): whenever the queue mutex is free, the per-type counters mirror the
+// ring contents (increment at submit under the lock, bio.c:190; decrement bundled
+// with the pop under the lock, bio.c:369-370 — the only writers)
+invariant counter_consistent:
+    queue.counter_free == ring_kind_count(&queue, false)
+        && queue.counter_comp == ring_kind_count(&queue, true);
+
+// L2 (recon C2): each submitted job's handler runs at most once (single consumer;
+// `finish` pops the node `take` read before the next `take`). The design's
+// per-object dec<=submit conjunct is entailed (deviation D11).
+invariant no_loss_no_dup:
+    forall j in 0..MAXJOBS { executed[j] <= 1 };
+
+// L3 (recon C3): per-worker dequeue seqs strictly increase (tail-append under the
+// mutex, bio.c:189, vs head-pop, bio.c:294, 369)
+invariant fifo: fifo_ok;
+
+// L4 (recon C4): the bio decr runs only on unreachable refcount-1 objects; no
+// underflow (the object.c:654-657 panic is the worker's assert); no live object at
+// refcount 0 and no dead object held live (gate lazyfree.c:219 + unlink-before-submit
+// db.c:957-960 + abstraction 5)
+invariant refcount_safe:
+    forall o in 0..OBJS {
+        (obj_rc(objword[o]) != 0 || !obj_live_of(objword[o]))
+            && (!obj_live_of(objword[o]) || obj_rc(objword[o]) >= 1)
+    }
+    && (!worker.at(pre_decr)
+        || (obj_rc(objword[worker.wo]) == 1 && !obj_live_of(objword[worker.wo])));
+
+// L5 (recon C5): accounting — never negative (D5 makes the wrap a claim break),
+// never over-freed, and at quiescence every charged unit is freed. Queue empty
+// implies no in-flight job: the node stays linked through processing
+// (bio.c:294-298) and is popped only after (bio.c:369).
+invariant no_leak:
+    lazyfree_objects >= 0
+        && lazyfreed_objects <= submitted_units_total
+        && (queue.len != 0 || (lazyfree_objects == 0 && lazyfreed_objects == submitted_units_total));
+
+// L6 (recon C6): a released drain waiter implies every job present when it blocked
+// has completed (`until q.len == 0` + the in-flight node stays linked + pop only
+// after process; L3)
+invariant drain_release:
+    forall p in 0..PRODUCERS {
+        !drain_released[p] || !blocked_any[p]
+            || forall j in 0..MAXJOBS {
+                j > blocked_max[p] || j >= queue.seq_next || executed[j] == 1
+            }
+    };
+
+// L7 (recon C7): a comp callback fired only after every earlier-seq job on the
+// worker completed (the comp item enters bio_comp_list when the worker processes
+// the COMP job, bio.c:354-356, which L3 orders after all earlier jobs; the reader
+// drains FIFO, bio.c:449-459), and fires at most once (L2)
+invariant comp_after_complete:
+    forall s in 0..MAXJOBS {
+        callback_fired[s] <= 1
+            && (callback_fired[s] == 0
+                || forall t in 0..s { t >= queue.seq_next || executed[t] == 1 })
+    };
+
+// ---- liveness (design L8/L9) --------------------------------------------------------------
+
+// L8 (recon C8): every enqueued job eventually completes (weak fairness on the
+// worker loop; the reader is fair so comp-list space always frees)
+property job_completes for j in 0..MAXJOBS: j < queue.seq_next leads_to executed[j] == 1;
+
+// L9 (recon C9): a blocked drain waiter is eventually released (D7: bounded
+// producers make the design's "submissions stopped" premise unconditional)
+property drain_terminates for p in 0..PRODUCERS:
+    producer[p].at(drain_blocked) leads_to drain_released[p];
+
+fair weak worker;
+fair weak comp_reader;
+
+expect [] => pass;
+expect [lifo_bug] => violates fifo, counter_consistent;   // D8
+expect [early_pop_bug] => violates no_leak, drain_release;   // D8
+expect [double_decr_bug] => assertion;   // the object.c:654-657 panic (D8)
+expect [shared_free_bug] => violates refcount_safe;
+expect [skip_account_bug] => violates no_leak;
+expect [comp_direct_bug] => violates comp_after_complete;

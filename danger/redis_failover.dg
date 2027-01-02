@@ -1,0 +1,1325 @@
+// Redis Cluster failover: replica election + manual failover + slot fences, modeled in Danger.
+//
+// Sources: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd
+//   (provenance: re-pinned from redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0;
+//    drift analysis: docs/recon/failover-valkey-drift.md)
+//   src/cluster_legacy.c, src/cluster_legacy.h, src/networking.c (pause machinery),
+//   src/server.c (cron pause expiry)
+//   Renamed-file check: no citation here names iothread.c or dict.c (valkey
+//   io_threads.c / hashtable.c) -- nothing to re-path. Bare line numbers below
+//   are (redis@2c5cf6d line) cites; the valkey line map is the drift doc SS2.
+//   Valkey deltas that touch claims (annotated at the claims below): C6 fence
+//   removed upstream (claim false of valkey, kept redis-scoped), C2 receiver
+//   dedup added upstream (B1 mechanism gone), election reset no longer skips
+//   manual failovers (valkey cluster_legacy.c:4426-4446, claim-neutral).
+// Design:  docs/design/failover.md (DESIGN-COMPLETE) · Recon: docs/recon/failover.md (RECON-COMPLETE)
+//
+// Modeled: replica election (campaign, vote grant, tally, promotion),
+// manual failover (MFSTART -> pause -> offset gate -> forced election),
+// slot fences (importing/migrating, SETSLOT close, bus rebind epoch guard),
+// replica migration to orphaned masters, epoch machinery (adopt-max, collision
+// resolution), replica offset catch-up as a bounded counter.
+//
+// Transitions and their citations (recon §1-§6 verified each against the tree;
+// all cluster_legacy.c unless noted):
+//   election_tick      4735-4743 wait/expiry; 4665-4684 (re)schedule; 4687-4713 folded (A1)
+//   start_election     4622-4632 preconditions; 4746-4758 bump+request; 4256-4271 broadcast;
+//                      FORCEACK 4267-4268; hdr->configEpoch = master's 3886-3887
+//   grant_vote         4297-4402 (dispatch 3533-3535); adopt 3082-3089; deny stale 4315-4323;
+//                      once-per-epoch 4325-4331, set 4392; failed-master/FORCEACK 4335-4361;
+//                      slot-epoch guard 4371-4389; ACK 4395 -> 4275-4283
+//   tally_ack          3536-3548 — NO per-sender dedup at 3544 in redis (load-bearing, C2);
+//                      valkey dedups receiver-side (6204-6220), VK_DEDUP arm below (repair L2)
+//   promote            quorum 4594, 4761; configEpoch 4766-4773;
+//                      clusterFailoverReplaceYourMaster 4549-4570 (4556-4564); reset 4576
+//   handle_pingpong    header 3070-3113; election reset 3095-3108 (skip under mf 3098);
+//                      offset learn 3112-3113; mf offset learn 3116-3127;
+//                      slot update 3427-3428 -> 2441-2515 (import fence 2485, epoch guard
+//                      2491-2492, rebind 2515-2516, demote 2565-2576);
+//                      collision 3477-3479 -> 1825-1848
+//   cluster_failover   CLUSTER FAILOVER 6641-6695; MFSTART send 6693 -> 4286-4294;
+//                      FORCE 6688-6691; TAKEOVER 6680-6686 (variant)
+//   handle_mfstart     3549-3570; pause 3560-3562 (networking.c:5838-5851);
+//                      PAUSED flag 3898-3899; reply 3570
+//   mf_progress        clusterHandleManualFailover 4954-4974 (cron 5233 / beforeSleep 5262-5268)
+//   mf_timeout         manualFailoverCheckTimeout 4945-4950 (cron 5230); reset 4932-4942
+//   pause_expiry       updatePausedActions networking.c:5769-5787 (serverCron server.c:1819)
+//   master_write       writes blocked while paused (3560-3562 write set); offset 3891-3894
+//   replica_catchup    replicationGetSlaveOffset() vs master offset, compared 4964
+//   setslot_*          CLUSTER SETSLOT 6398-6549 (MIGRATING 6435-6448, IMPORTING 6450-6465,
+//                      STABLE 6467-6470, NODE 6472-6547)
+//   migrate_replica    clusterHandleSlaveMigration 4809-4895; gates 5241-5243
+//   mark/clear_failed  FAIL message arrival folded to a driver (3485-3505; tested 4337, 4625)
+//
+// Named abstractions (deviations from source, each with its reason):
+//  A1 Wall clock -> nondeterministic timer edges (design §0.1): rank delays 4671-4680,
+//     retry windows 4606-4610/4665/4741, re-vote rate limit 4363-4377, migration delay
+//     4885, MF timeout 4945-4950. Safety never depends on their values.
+//  A2 FAIL detection folded (design §0.2): gossip/PFAIL (recon §7.2) becomes a
+//     nondeterministic per-(viewer, subject) peer_failed driver. A node never marks
+//     itself (redis never sets FAIL on myself).
+//  A3 Replication stream -> bounded counter (design §0.3): repl_offset in 0..OFFSET_CAP;
+//     master_write gated on !paused; replica_catchup follows the offset learned from
+//     packet headers (3112-3113).
+//  A4 16384 slots -> SLOTS <= 2 (design §0.4). hdr->myslots is a SLOTS-wide bitmap.
+//  A5 Node names -> indices (design §0.5); id order used only by collision (1828-1830)
+//     and migration candidacy (4841-4860, folded: any eligible candidate).
+//  A6 Duplicating mailbox kept and load-bearing (design §0.6): the receiver counts
+//     ACKs without dedup (3541-3547); the voter's once-per-epoch gate (4325, 4392) is
+//     what must save it. C2/C2' probe exactly this.
+//  A7 Single-flight election throttle (design §0.7): fa_sent bounds AUTH_REQUESTs to
+//     one per attempt per replica (4747-4754).
+//  A8 Ping throttle: a node re-sends PingPong only when the advertised content
+//     (epochs, slaveof, slots bitmap, offset, paused) changed since its last send
+//     (same argument as raft A8: identical re-sends add no new sent/received facts
+//     beyond the duplicating discipline; loss is subsumed by lossy).
+//  A9 Slotless-master abstraction (fills design §2's init): the model's SLOTS slots
+//     are master 0's slice of the 16384-slot space; masters 1.. serve unmodeled slots.
+//     Vote eligibility (4309 numslots > 0) is therefore `owns a modeled slot || id >= 1`.
+//     Without this, at SLOTS=1 master 1 could never vote and no election would exist
+//     to check. Symmetrically, start_election's master-serves-slots gate (4628) is
+//     `owns a modeled slot || master id >= 1`.
+// A10 ACK sender eligibility (3541: master serving slots) enforced at send time:
+//     AuthAck is only ever sent by grant_vote, which requires 4309. The receiver-side
+//     re-check is folded (a demoted ex-master's stale ACK is the one lost case; noted).
+// A11 Offset learn folded to PingPong letters: 3112-3113 learns sender->repl_offset
+//     from EVERY packet header; AuthReq/AuthAck/MFStart letters here carry no offset.
+//     The throttled PingPong stream carries the same offsets, so no offset value is
+//     unlearnable; only per-letter interleavings are dropped.
+// A12 MFSTART carries no epoch fields: header epoch adoption (3082-3089) on the
+//     MFSTART path is folded (adoption is monotone and the master's re-pings
+//     5179-5186 cover it). MFStart keeps only from_id.
+// A13 UPDATE message folded into PingPong (recon §7.9): clusterUpdateSlotsConfigWith
+//     is reached identically from PING/PONG myslots (3427-3428) and UPDATE (3589-3591);
+//     the UPDATE epoch drop (3580) is the same max-only adoption as 3086-3089.
+// A14 MF attempt cap: mf_attempts <= MF_CAP (=2) per replica. Without a bound the
+//     cmd->timeout->cmd cycle re-sends MFSTART letters forever and the state space is
+//     infinite (real redis bounds it only by wall clock). Two rounds suffice to reach
+//     every claim-relevant interleaving, including the cross-round stale-PAUSED race
+//     (B1); further rounds are state-identical up to the counter.
+// A15 CLUSTER FAILOVER re-arm folded: the command is enabled only while no manual
+//     failover is armed (real redis re-arms unconditionally, 6671-6675; a re-arm is
+//     reachable here as timeout-then-recommand, the same state transition).
+// A16 beforeSleep coalescing folded into immediate transitions (design §0.10).
+// A17 While write-paused, a node's only enabled timer/driver steps are the two
+//     pause exits (mf timeout 4945-4950; wall-clock expiry networking.c:5769-5787):
+//     the else arm branches on `paused` first. This is what the design's C5
+//     liveness form means ("no exit waits on a letter", §4.7) under the engine's
+//     proc-level weak fairness — branch-level `fair` is unsupported (dangerc),
+//     and a no-op else branch would otherwise offer fair avoidance forever.
+//     Pruned while paused, all deferred until the pause lifts: failure-view
+//     flips (A2), cron re-pings (5179-5186; the MFSTART reply letter already
+//     carries the paused offset, lossy/duplicating covers multiplicity), and
+//     admin SETSLOT (the fence claims are exercised in the MF=0 `fence` model,
+//     where nothing is pruned). Handlers are unaffected: a paused master still
+//     receives and votes (FORCEACK path 4335-4361).
+//     Consequence: paused => role == MASTER (demote-while-paused is pruned).
+// A18 SETSLOT runs only in the `fence` model (FENCE param): the design assigns
+//     C6/C7 to that variant (§5), and the four admin branches' choose fan-out
+//     (~34 state-changing moves per master per state) starved the election chain
+//     in the default model (1M states, no grant reached). The bus-side writers
+//     of the fence claims (rebind 2515-2516, guard 2491-2492) stay enabled in
+//     every model. mark_failed/clear_failed are one toggle driver (same states,
+//     half the branches).
+// A19 Replicas do not send PingPong. Their header fields reach no claim path:
+//     membership is static so every node's peer_slaveof starts correct (3873-3875
+//     propagation is a no-op until a migration, and the post-migration election
+//     vote it would enable is named here as the pruned scenario); the offset and
+//     configEpoch a replica advertises (3887-3894) are consumed only from master
+//     letters (3112-3113, 3116-3127). Masters keep pinging (reset 3095-3108,
+//     collision 3477-3479, slot updates 3427-3428 all need them).
+// A20 Masters flip failure views of masters only: a master's view of a REPLICA's
+//     liveness is read by no claim path (4337 reads the candidate's master;
+//     sibling/orphan checks 4823-4863 run on the migrant replica's own view).
+//     Replicas still flip every subject.
+// A21 Failure views converge: at most FLIP_CAP (=2) flips per viewer. Failure
+//     detection stabilizes in every scenario the claims exercise (mark master 0,
+//     optionally clear and re-mark); unbounded flapping added no claim-relevant
+//     state and priced every promotion out of the breadth-first exhaust budget.
+// A22 Slot-epoch guards read the LIVE owner epoch (repair M1): the vote guard
+//     (4375) and the rebind guard (2491-2492) dereference
+//     server.cluster->slots[j]->configEpoch — the bound owner's node-object
+//     field, adopt-max refreshed on every packet (3086-3089, UPDATE 3580). The
+//     model reads peer_epoch[owner-1] (my_epoch when self-bound). slot_epoch[j]
+//     survives only as the rebind-time record C7 pins. Pre-repair the guards
+//     read the slot_epoch[j] snapshot — strictly MORE permissive (conservative
+//     direction: more grants and rebinds admitted, so exhaust/prove
+//     over-approximated the hostile environment), but not the cited line
+//     semantics, and it could have made a future C3/C2 break a model artifact.
+// A23 Default-config / steady-state gates folded (repair M3): CLUSTER FAILOVER
+//     plain's refusal when the master is failed or unlinked without FORCE
+//     (6663-6669); the bus-demotion cluster_allow_replica_migration and
+//     "newmaster took curmaster's slot in this message" conditions (2565-2567);
+//     SETSLOT-NODE demote's allow_replica_migration (6501); start_election's
+//     cluster_slave_no_failover (4627); migrate_replica's cluster->state ==
+//     CLUSTER_OK gate (4816). All hold under default config / steady state;
+//     every fold only ADMITS moves the source would refuse (over-approximation,
+//     sound for safety; B1/B2 traces do not depend on them).
+//
+// Design slips found while authoring (model follows the SOURCE, cited):
+//  D1 design §3.7 collision direction inverted: source 1828-1830 returns when the
+//     SENDER id <= ours, so the node with the SMALLER id bumps (recon §6 agrees).
+//     The model bumps when msg.from_id-1 > n.
+//  D2 design §3.4 says AuthReq cfg_epoch = my_epoch; source 3886-3887 sets
+//     hdr->configEpoch = master->configEpoch (the candidate's MASTER's epoch, in the
+//     candidate's view; same for replicas' PingPong). Model sends
+//     peer_epoch[slaveof-1]. Without D2 the slot-epoch guard (4371-4389) compares
+//     against the wrong epoch.
+//  D3 design §3.8 gates cluster_failover on MF==1, but then the takeover variant
+//     (TAKEOVER=1, MF=0) could never fire. Cmd gated on (MF==1 || TAKEOVER==1);
+//     the plain/FORCE sub-branches stay MF-gated, TAKEOVER stays TAKEOVER-gated.
+//  D4 design §3.9 gates the SETSLOT-NODE self-assign bump (6533 -> 1758-1777) on
+//     TAKEOVER; the source bumps unconditionally (refusing only when already maximal,
+//     1761-1762). Model keeps the design's gate (smoke isolates the bump as a
+//     variant) and records the difference.
+//  D5 design §3.8 enables CLUSTER FAILOVER FORCE (6688-6691) whenever MF == 1, but
+//     recon §7.14 runs smoke with FORCE disabled: FORCE sets mf_can_start with no
+//     offset gate by design, which would vacuously break C4. FORCE is a param
+//     (default 0; no smoke model block enables it), and C4/C4c exempt the
+//     FORCE-armed path via mf_forced regardless.
+//
+// Claims (ladder order, design §4.12; L* are lemmas, C* are recon §8 claims):
+//   L1 EpochMonotone        cur/my epoch never decrease (transition over aux mirrors)
+//   L2 VoteOncePerEpoch     granted[m][e] => last_vote_epoch[m] >= e (4325, 4392)
+//   L3 SlotEpochGuard       granted[m][e] => requested cfg < e (4371-4389 chain)
+//   C6 ImportFence          no bus rebind of j while importing[j] set (2485)
+//     VALKEY-CHANGED: the fence is removed in valkey (rebind allowed at
+//     cluster_legacy.c:3411-3413 with import fix-up 3466-3499; source-vanished
+//     takeover 3545-3579). False of valkey@cd9f4b3; claim below is re-scoped
+//     to the redis pin. Replacement property (ImportFollowsOwner) is a named
+//     follow-up in the drift doc -- it needs shard identity (A5 folds it).
+//   C7 EpochNoRegress       bus rebind of j strictly raises slot_epoch[j] (2491-2492)
+//   C4 MFOffsetGate         can_start => offset >= master's latest paused offset (design form)
+//   C4c MFOffsetGateCode    can_start => offset >= the PAUSED offset we learned (code-true form)
+//   C5 MFBoundedPause       shadow: paused => mf_end armed; property: paused ~> !paused
+//   C2 AuthCountIntegrity   fa_count <= distinct voters that granted fa_epoch
+//   C2' AuthCountIntegrity' fa_count >= quorum => quorum distinct grants
+//     VALKEY-CHANGED: valkey dedups ACKs receiver-side (voter_election_state,
+//     cluster_legacy.c:6204-6220; reset per election 6192-6201/6744) and adds
+//     FAILOVER_AUTH_NACK fast-fail (6242-6304). The B1 mechanism below is
+//     redis-specific and does not exist in valkey; claims stay redis-scoped.
+//   C3 WinnerEpoch          winner epoch > loser's epoch as seen by every granting voter
+//   C1 ElectionSafe         at most one promotion per election epoch
+//   C8 MigrationSafety      migrate only to an orphaned slot-serving master, barrier kept
+//
+// B-series findings (author lane; traces in port/logs/failover-*.out and
+// /tmp/failover-smokemf-full.out; verdict rows at the bottom of the file):
+//  B1 C2 AuthCountIntegrity + C2' AuthCountIntegrityPrime FALSIFIED (smoke_mf,
+//     506940 states; expected by design §4.8/§5). The receiver counts
+//     FAILOVER_AUTH_ACK without per-sender dedup (cluster_legacy.c:3541-3547);
+//     the once-per-epoch guarantee is voter-side only (4325-4331, set 4392).
+//     The duplicating bus delivers one voter's single epoch-e ACK twice and
+//     fa_count reaches quorum (4594) from ONE distinct grant — trace: the old
+//     master grants under FORCEACK (4267-4268/4335-4361), the ACK arrives as
+//     two copies, fa_count 2 = q with granted[m][e] for one m only. Deployment
+//     note: the real bus is TCP per link — no duplication, and no app-level
+//     retransmit after reconnect (clusterSendFailoverAuth sends once,
+//     4275-4283) — so redis's election safety rests on the TRANSPORT's
+//     no-duplication, not on any protocol-level dedup. Anything that replays
+//     bus bytes (a proxy, a reconnect replay) defeats it. ElectionSafe (C1)
+//     itself was NOT falsified: a second distinct promotion in the same epoch
+//     needs a second voter's grant, which vote-once (4325) denies; the
+//     duplicate only inflates one candidate's count.
+//  B2 C4 MFOffsetGate (design §4.6 form) FALSIFIED (smoke_mf; expected-false
+//     candidate the design did not foresee — it predicted C4 holds). Across
+//     two pause rounds a PAUSED packet from round 1 (3898-3899), delivered
+//     after the master unpaused (4936 / networking.c:5769-5787), took a write,
+//     and re-paused at the higher offset, populates mf_master_offset through
+//     the accept gate (3116-3127): the gate checks only mf_end && slaveof &&
+//     PAUSED && mf_master_offset == -1 — no round/epoch guard — and the
+//     equality test (4964) then arms mf_can_start (4967) against the STALE
+//     offset. Trace: MFStart handled (pause at 0), mf timeout, master_write
+//     (0->1), duplicate MFStart re-pauses at 1, round-1 PingPong{offset:0,
+//     paused} delivered, mf_master_offset = 0, can_start at 0 < 1. On a live
+//     FIFO link the round-1 packet still arrives FIRST and the -1 gate takes
+//     it, so the stale arm does not need reordering; the only protection is
+//     that the replica's mf_end (CLUSTER_MF_TIMEOUT, h:24) expires before the
+//     master's pause window (x CLUSTER_MF_PAUSE_MULT, h:25) — a timing
+//     argument, not a state one. The code-true form MFOffsetGateCode (C4c:
+//     can_start => offset >= the PAUSED offset actually learned) was never
+//     falsified in 16M states.
+//  B3 Sizing: the recon/design exhaust estimate (recon §8: ~10^5-4*10^5
+//     reachable; brief: ~100k) undercounts by >100x. Breadth-first exploration
+//     with the folded drivers (per-viewer failure flips, ping broadcasts,
+//     duplicating mailboxes) puts the first promotion at depth ~11 and the
+//     smoke reachable space beyond 16M states. Mitigations landed in-model:
+//     A14 (MF attempt cap), A17 (paused-branch isolation), A18 (FENCE gate,
+//     toggle driver), A19 (replica pings folded), A20 (master flip subjects),
+//     A21 (flip budget). Open claims go to the prove tier per cookbook §2.
+//  B4 Engine/proto note: branch-level `fair weak node.<choose-branch>` is
+//     rejected by dangerc ("fairness on a label, a choose branch or a mailbox
+//     action is not supported yet") — liveness claims needing timer-branch
+//     fairness must be restructured (A17) instead. `lemma` items are not
+//     checked by `danger check` (only `danger prove` reads them); L2/L3 are
+//     therefore declared `invariant` here and still ladder-consumed by prove.
+//
+// Verify (bounded exhaust, smoke config MASTERS=2 REPLICAS=2 SLOTS=1 EPOCH_CAP=2 OFFSET_CAP=1):
+//   bash port/run-model.sh failover -- --max-states 250000
+// Variants:
+//   cd ~/danger && nice -n 10 DANGER_CHECK_THREADS=4 ./target/release/danger check \
+//     /home/termag/termag/projects/redis/danger/redis_failover.dg --model fence -- --max-states 250000
+// Prove tier (projection MASTERS=3 / EPOCH_CAP=3; per-claim down the ladder):
+//   cd ~/danger && nice -n 10 DANGER_PROVE_WORK=1000000000 ./target/release/danger prove \
+//     /home/termag/termag/projects/redis/danger/redis_failover.dg --only VoteOncePerEpoch
+
+param MASTERS: usize = 2;    // voting masters; quorum = MASTERS/2 + 1 (4594)
+param REPLICAS: usize = 2;   // replicas of master 0 at init
+param SLOTS: usize = 1;      // modeled slots, all owned by master 0 at init
+param EPOCH_CAP: u64 = 2;    // max epoch any node may reach
+param OFFSET_CAP: u64 = 1;   // replication offsets 0..OFFSET_CAP
+param MF: u64 = 1;           // 1 = manual-failover transitions enabled
+param TAKEOVER: u64 = 0;     // 1 = CLUSTER FAILOVER TAKEOVER + setslot bump (variant)
+param MF_CAP: u64 = 2;       // manual-failover attempts per replica (A14)
+param FORCE: u64 = 0;        // 1 = CLUSTER FAILOVER FORCE branch enabled (D5; recon §7.14)
+param FENCE: u64 = 0;        // 1 = CLUSTER SETSLOT admin branches enabled (A18; fence model)
+param FLIP_CAP: u64 = 2;     // failure-view flips per node (A21)
+
+model { MASTERS = 2; REPLICAS = 2; SLOTS = 1; EPOCH_CAP = 2; OFFSET_CAP = 1; MF = 1; TAKEOVER = 0; MF_CAP = 2; FORCE = 0; FENCE = 0; FLIP_CAP = 2;
+    constraint MASTERS == 2; constraint REPLICAS <= 2; constraint SLOTS <= 2; constraint EPOCH_CAP <= 3;
+    constraint OFFSET_CAP <= 2; constraint MF <= 1; constraint TAKEOVER <= 1; constraint MF_CAP <= 2; constraint FORCE <= 1; constraint FENCE <= 1; constraint FLIP_CAP <= 3; }
+model smoke_mf { MASTERS = 2; REPLICAS = 1; SLOTS = 1; EPOCH_CAP = 2; OFFSET_CAP = 1; MF = 1; TAKEOVER = 0; MF_CAP = 2; FORCE = 0; FENCE = 0; FLIP_CAP = 2;
+    constraint MASTERS == 2; constraint REPLICAS <= 2; constraint SLOTS <= 2; constraint EPOCH_CAP <= 3;
+    constraint OFFSET_CAP <= 2; constraint MF <= 1; constraint TAKEOVER <= 1; constraint MF_CAP <= 2; constraint FORCE <= 1; constraint FENCE <= 1; constraint FLIP_CAP <= 3; }
+model fence { MASTERS = 2; REPLICAS = 1; SLOTS = 2; EPOCH_CAP = 2; OFFSET_CAP = 1; MF = 0; TAKEOVER = 0; MF_CAP = 2; FORCE = 0; FENCE = 1;
+    constraint MASTERS == 2; constraint REPLICAS <= 2; constraint SLOTS <= 2; constraint EPOCH_CAP <= 3;
+    constraint OFFSET_CAP <= 2; constraint MF <= 1; constraint TAKEOVER <= 1; constraint MF_CAP <= 2; constraint FORCE <= 1; constraint FENCE <= 1; constraint FLIP_CAP <= 3; }
+model takeover { MASTERS = 2; REPLICAS = 1; SLOTS = 1; EPOCH_CAP = 2; OFFSET_CAP = 1; MF = 0; TAKEOVER = 1; MF_CAP = 2; FORCE = 0; FENCE = 0; FLIP_CAP = 2;
+    constraint MASTERS == 2; constraint REPLICAS <= 2; constraint SLOTS <= 2; constraint EPOCH_CAP <= 3;
+    constraint OFFSET_CAP <= 2; constraint MF <= 1; constraint TAKEOVER <= 1; constraint MF_CAP <= 2; constraint FORCE <= 1; constraint FENCE <= 1; constraint FLIP_CAP <= 3; }
+model audit { MASTERS = 2; REPLICAS = 2; SLOTS = 1; EPOCH_CAP = 2; OFFSET_CAP = 1; MF = 1; TAKEOVER = 0; MF_CAP = 2; FORCE = 0; FENCE = 0; FLIP_CAP = 2;
+    constraint MASTERS == 2; constraint REPLICAS <= 2; constraint SLOTS <= 2; constraint EPOCH_CAP <= 3;
+    constraint OFFSET_CAP <= 2; constraint MF <= 1; constraint TAKEOVER <= 1; constraint MF_CAP <= 2; constraint FORCE <= 1; constraint FENCE <= 1; constraint FLIP_CAP <= 3; }
+
+const MASTER: u64 = 0;   // CLUSTER_NODE_MASTER (define cluster_legacy.h:59; flags field h:303)
+const REPLICA: u64 = 1;  // CLUSTER_NODE_SLAVE
+
+#[derive(Clone, Copy)]
+enum Msg {
+    AuthReq  { cur_epoch: u64, cfg_epoch: u64, from_id: u64, slots_bm: u64, force: bool },
+    // 4256-4271; header fields cluster_legacy.h:224-260; FORCEACK 4267-4268
+    AuthAck  { cur_epoch: u64, from_id: u64 },   // 4275-4283; counted 3541-3547
+    MFStart  { from_id: u64 },                   // 4286-4294; handled 3549-3570 (A12)
+    PingPong { cur_epoch: u64, cfg_epoch: u64, from_id: u64, slaveof: u64,
+               slots_bm: u64, offset: u64, paused: bool },
+    // header fill 3871-3899; receive 3070-3113, 3427-3428; UPDATE folded (A13)
+}
+
+fn bit(j: usize) -> u64 {
+    1u64 << j
+}
+
+fn b2u(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }   // repair L4 (C2/C2' sums)
+
+// ---- ghost/aux state (design §7) ---------------------------------------------------------
+aux granted: [[bool; 4]; 4] = [[false; 4]; 4];   // granted[voter][epoch]: a grant happened (4392)
+param VK_DEDUP: u64 = 1;      // 1 = valkey receiver-side ACK dedup (tally_ack 6204-6220)
+                              // 0 = redis-era voter-side-only guarantee + duplicating bus
+                              //     (kept for provenance; expect line B1-b below)
+aux grant_cfg: [[u64; 4]; 4] = [[0; 4]; 4];      // requestConfigEpoch seen at grant (4371-4389)
+aux grant_loser: [[u64; 4]; 4] = [[0; 4]; 4];    // voter's peer_epoch[loser] at grant
+aux promoted_epoch: [u64; 4] = [0; 4];           // election epoch of each node's promotion (4766-4773)
+aux loser_epoch: [u64; 4] = [0; 4];              // winner's peer_epoch[loser] at promotion
+// mirrors so the `transition` claims can see machine locals (transitions read shared/aux only):
+aux cur_mirror: [u64; 4] = [0; 4];
+aux my_mirror: [u64; 4] = [0; 4];
+aux slot_owner_mirror: [[u64; 2]; 4] = [[1, 0], [1, 0], [1, 0], [1, 0]];
+aux slot_epoch_mirror: [[u64; 2]; 4] = [[0; 2]; 4];
+aux importing_mirror: [[u64; 2]; 4] = [[0; 2]; 4];
+aux slaveof_mirror: [u64; 4] = [0, 0, 1, 1];
+aux slaveof_writer: [u64; 4] = [0; 4];   // 1 = migrate, 2 = bus demote, 3 = admin demote, 4 = promote
+aux mig_check: [u64; 4] = [0; 4];        // bit0 barrier, bit1 orphaned, bit2 serves — at migrate (4823-4863)
+aux paused_offset_mirror: [u64; 4] = [0; 4]; // offset+1 advertised under PAUSED at the latest pause (3891-3899)
+// violation flags for guard-conformance claims (set only where the cited guard was bypassed):
+aux import_fence_broken: bool = false;   // would be set by a bus rebind under importing (2485)
+aux epoch_regress_broken: bool = false;  // would be set by a non-increasing bus rebind (2491-2492)
+aux takeover_epoch: [u64; 4] = [0; 4];         // TAKEOVER promotion epoch (6680-6686); exempt from C1/C3 (1755-1757; repair M2)
+aux grant_failed_or_force: [[bool; 4]; 4] = [[false; 4]; 4]; // failed-master || FORCEACK evaluation at grant (4335-4361; audit G3)
+aux grant_slots_fresh: [[bool; 4]; 4] = [[false; 4]; 4];     // slot-epoch guard evaluation at grant (4371-4389; audit G3)
+aux collision_cfg: [u64; 4] = [0; 4];          // colliding peer's advertised cfg at our bump (1832-1834; audit G5)
+aux collision_dir_broken: bool = false;        // would be set by a bump at sender id <= ours (1828-1830, D1; audit G5)
+aux mfstart_bypass: bool = false;              // would be set by a pause without the own-replica check (3551-3552; audit G8)
+
+machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy, duplicating) {
+    // ---- cluster-node view (design §2.1) ---------------------------------------------------
+    var role: u64 = if n < MASTERS { MASTER } else { REPLICA };   // flags field h:303 (MASTER define h:59)
+    var slaveof: u64 = if n < MASTERS { 0 } else { 1 };           // 0 = none, else id+1 (h:307-311)
+    var cur_epoch: u64 = 0;       // clusterState.currentEpoch (h:337)
+    var my_epoch: u64 = 0;        // clusterNode.configEpoch of myself (h:304)
+    var peer_epoch: [u64; 4] = [0; 4];     // view of each peer's configEpoch (3086-3089)
+    var peer_failed: [bool; 4] = [false; 4]; // view of CLUSTER_NODE_FAIL (define h:62; flags h:303)
+    var peer_slaveof: [u64; 4] = [0, 0, 1, 1]; // view of each peer's master (hdr->slaveof 3873-3875)
+    var slot_owner: [u64; 2] = [1, 0];    // clusterState.slots[] (h:345); 0 = unclaimed, else id+1
+    var slot_epoch: [u64; 2] = [0; 2];    // slots[j]->configEpoch rebind-time record (2491-2492; C7)
+    var importing: [u64; 2] = [0; 2];     // importing_slots_from[] (h:344)
+    var migrating: [u64; 2] = [0; 2];     // migrating_slots_to[] (h:343)
+
+    // ---- election state (design §2.2) ------------------------------------------------------
+    var last_vote_epoch: u64 = 0;   // clusterState.lastVoteEpoch (h:367; 4325-4331, 4392)
+    var fa_sent: bool = false;       // failover_auth_sent (4753)
+    var fa_epoch: u64 = 0;           // failover_auth_epoch (4749)
+    var fa_count: u64 = 0;           // failover_auth_count (3544), capped at MASTERS+1
+    var acked_f: [bool; 44] = [false; 44];   // (valkey tally_ack dedup 6204-6220) acked_f[e*5+from]:
+                                     // this recipient already counted one ACK from `from` for
+                                     // epoch e — receiver-side dedup (VK_DEDUP gates it)
+    var fa_retry_armed: bool = false; // auth_retry_time elapsed (4665)
+
+    // ---- manual failover + pause state (design §2.3) ---------------------------------------
+    var mf_end_armed: bool = false;  // mf_end != 0 (h:357)
+    var mf_slave: u64 = 0;           // mf_slave, master side; id+1 (3559)
+    var mf_master_offset: u64 = 0;   // learned paused offset + 1; 0 = unknown (-1 at 4941)
+    var mf_can_start: bool = false;  // mf_can_start (4967, 6690)
+    var mf_forced: bool = false;     // can_start came via FORCE (6688-6691): skips the offset gate
+    var mf_attempts: u64 = 0;        // attempt cap (A14)
+    var paused: bool = false;        // PAUSE_DURING_FAILOVER write pause (3560-3562)
+    var paused_offset: u64 = 0;      // offset+1 advertised under PAUSED (3891-3899)
+    var offset: u64 = 0;             // master_repl_offset / replicationGetSlaveOffset() (3891-3894)
+    var known_master_offset: u64 = 0; // sender->repl_offset learned from headers (3112-3113, A11)
+    var ping_sent: u64 = 0;          // content digest of the last PingPong broadcast (A8)
+    var flips: u64 = 0;              // failure-view flips so far (A21)
+
+    start state Run {
+        on Msg::AuthReq { cur_epoch: req_cur, cfg_epoch: req_cfg, from_id, slots_bm, force } => {
+            // grant_vote: clusterSendFailoverAuthIfNeeded 4297-4402 (dispatch 3533-3535)
+            if from_id >= 1 && from_id <= (MASTERS + REPLICAS) as u64 && from_id != (n + 1) as u64 {
+                let cand: usize = (from_id - 1) as usize;
+                // receive-side epoch adoption happens for every packet: 3082-3089
+                if req_cur > cur_epoch {
+                    cur_epoch = req_cur;
+                    aux { cur_mirror[n] = cur_epoch; }
+                }
+                if req_cfg > peer_epoch[cand] {
+                    peer_epoch[cand] = req_cfg;
+                }
+                // voter eligibility: master serving slots (4309); A9 for masters >= 1
+                let mut serves: bool = n >= 1;
+                for j in 0..SLOTS {
+                    if slot_owner[j] == (n + 1) as u64 { serves = true; }
+                }
+                if role == MASTER && serves {
+                    if req_cur >= cur_epoch {              // deny stale 4315-4323 (post-adoption)
+                        if last_vote_epoch != cur_epoch {  // once per epoch 4325-4331
+                            let m: u64 = peer_slaveof[cand];  // candidate's master in our view
+                            if m >= 1 && m <= MASTERS as u64 {
+                                // candidate a replica of a FAILED master, unless FORCEACK (4335-4361)
+                                if peer_failed[(m - 1) as usize] || force {
+                                    // slot-epoch guard 4371-4389: deny if any claimed slot is
+                                    // owned by a higher configEpoch than the request's.
+                                    // 4375 reads slots[j]->configEpoch LIVE (the bound owner's
+                                    // node-object field, adopt-max refreshed 3086-3089):
+                                    // peer_epoch[owner-1], my_epoch when self-bound (A22; repair M1)
+                                    let mut deny: bool = false;
+                                    for j in 0..SLOTS {
+                                        if slots_bm & bit(j) != 0 && slot_owner[j] != 0 {
+                                            let live: u64 = if slot_owner[j] == (n + 1) as u64 {
+                                                my_epoch
+                                            } else {
+                                                peer_epoch[(slot_owner[j] - 1) as usize]
+                                            };
+                                            if live > req_cfg { deny = true; }
+                                        }
+                                    }
+                                    if !deny {
+                                        last_vote_epoch = cur_epoch;   // 4392
+                                        aux {
+                                            granted[n][cur_epoch as usize] = true;
+                                            grant_cfg[n][cur_epoch as usize] = req_cfg;
+                                            grant_loser[n][cur_epoch as usize] =
+                                                peer_epoch[(m - 1) as usize];
+                                            // audit G3: record the two grant-side predicate
+                                            // evaluations from STATE (not the guard outcome)
+                                            grant_failed_or_force[n][cur_epoch as usize] =
+                                                peer_failed[(m - 1) as usize] || force;
+                                            let mut fresh: bool = true;
+                                            for j in 0..SLOTS {
+                                                if slots_bm & bit(j) != 0 && slot_owner[j] != 0 {
+                                                    let l2: u64 = if slot_owner[j] == (n + 1) as u64 {
+                                                        my_epoch
+                                                    } else {
+                                                        peer_epoch[(slot_owner[j] - 1) as usize]
+                                                    };
+                                                    if l2 > req_cfg { fresh = false; }
+                                                }
+                                            }
+                                            grant_slots_fresh[n][cur_epoch as usize] = fresh;
+                                        }
+                                        send to node[cand]: Msg::AuthAck {
+                                            cur_epoch, from_id: (n + 1) as u64,
+                                        };   // 4395 -> 4275-4283
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        on Msg::AuthAck { cur_epoch: ack_epoch, from_id } => {
+            // tally_ack: 3536-3548 — NO per-sender dedup at 3544 in redis (load-bearing,
+            // C2); the VK_DEDUP arm below is valkey's receiver-side dedup (6204-6220)
+            if ack_epoch > cur_epoch {
+                cur_epoch = ack_epoch;   // 3082-3084
+                aux { cur_mirror[n] = cur_epoch; }
+            }
+            if role == REPLICA && fa_sent
+                && from_id >= 1 && from_id <= (MASTERS + REPLICAS) as u64
+                && from_id != (n + 1) as u64
+            {
+                // sender eligibility (3541) enforced at send (A10)
+                if ack_epoch >= fa_epoch {   // senderCurrentEpoch >= failover_auth_epoch (3542)
+                    // valkey tally_ack (6204-6220): the receiver counts one ACK per
+                    // (sender, epoch); redis-era (3544) counted every deliverable copy.
+                    // [vk_dedup0] reverts to the redis-era count (provenance arm).
+                    let dedup_on = VK_DEDUP == 1 && !vk_dedup0;
+                    if ack_epoch <= 7 {
+                        let key_idx = ack_epoch * 5 + from_id;
+                        let dup = acked_f[key_idx as usize] && dedup_on;
+                        if dedup_on && !dup {
+                            acked_f[key_idx as usize] = true;
+                        }
+                        if (!dedup_on || !dup) && fa_count <= MASTERS as u64 {
+                            fa_count += 1;   // 3544 (redis) / deduped tally (valkey)
+                        }
+                    } else if fa_count <= MASTERS as u64 {
+                        fa_count += 1;
+                    }
+                }
+            }
+        }
+
+        on Msg::MFStart { from_id } => {
+            // handle_mfstart: 3549-3570
+            if role == MASTER && MF == 1
+                && from_id >= 1 && from_id <= (MASTERS + REPLICAS) as u64
+                && from_id != (n + 1) as u64
+                && peer_slaveof[(from_id - 1) as usize] == (n + 1) as u64   // own replica 3551-3552
+            {
+                // resetManualFailover 3557 -> 4932-4942 (unpause 4936)
+                if mf_slave != 0 {
+                    paused = false;
+                    aux { paused_offset_mirror[n] = 0; }
+                }
+                mf_end_armed = true;        // 3558
+                mf_slave = from_id;         // 3559
+                mf_can_start = false;
+                mf_forced = false;
+                mf_master_offset = 0;
+                paused = true;              // 3560-3562 (PAUSE_ACTIONS_CLIENT_WRITE_SET)
+                paused_offset = offset + 1; // offset advertised under PAUSED (3891-3899)
+                aux {
+                    paused_offset_mirror[n] = paused_offset;
+                    if peer_slaveof[(from_id - 1) as usize] != (n + 1) as u64 {
+                        mfstart_bypass = true;   // own-replica check bypassed (3551-3552; audit G8)
+                    }
+                }
+                // reply ping carrying the paused offset (3570; flag on all outgoing 3898-3899)
+                let cfg: u64 = my_epoch;    // master: hdr->configEpoch = my configEpoch (3887)
+                let mut bm: u64 = 0;
+                for j in 0..SLOTS {
+                    if slot_owner[j] == (n + 1) as u64 { bm |= bit(j); }
+                }
+                send to node[(from_id - 1) as usize]: Msg::PingPong {
+                    cur_epoch, cfg_epoch: cfg, from_id: (n + 1) as u64, slaveof: 0,
+                    slots_bm: bm, offset, paused: true,
+                };
+            }
+        }
+
+        on Msg::PingPong { cur_epoch: pp_cur, cfg_epoch: pp_cfg, from_id, slaveof: pp_slaveof,
+                           slots_bm, offset: pp_offset, paused: pp_paused } => {
+            // handle_pingpong: header 3070-3113; reset 3095-3108; mf learn 3116-3127;
+            // slot update 3427-3428 -> 2441-2515; collision 3477-3479 -> 1825-1848
+            if from_id >= 1 && from_id <= (MASTERS + REPLICAS) as u64 && from_id != (n + 1) as u64 {
+                let s: usize = (from_id - 1) as usize;
+                if pp_cur > cur_epoch {
+                    cur_epoch = pp_cur;   // adopt-max 3082-3084
+                    aux { cur_mirror[n] = cur_epoch; }
+                }
+                if pp_cfg > peer_epoch[s] {   // max-only adoption 3086-3089
+                    peer_epoch[s] = pp_cfg;
+                    // election reset 3095-3108 (skipped during manual failover, 3098)
+                    if pp_slaveof == 0 && fa_sent && !mf_end_armed && pp_cfg >= fa_epoch {
+                        // failover_auth_time = 0: retry promptly (3108; arm folded, A1)
+                        fa_sent = false;
+                        fa_count = 0;
+                    }
+                }
+                peer_slaveof[s] = pp_slaveof;   // hdr->slaveof (3873-3875)
+                // replication offset learn (3112-3113; folded to PingPong, A11)
+                if role == REPLICA && slaveof != 0 && from_id == slaveof
+                    && pp_offset > known_master_offset
+                {
+                    known_master_offset = pp_offset;
+                }
+                // configEpoch collision: both masters, same nonzero epoch, sender id larger
+                // -> WE bump (1828-1830 returns when sender <= myself; D1)
+                if role == MASTER && pp_slaveof == 0 && pp_cfg != 0 && pp_cfg == my_epoch {
+                    if s > n && cur_epoch < EPOCH_CAP {
+                        cur_epoch += 1;         // 1832
+                        my_epoch = cur_epoch;   // 1833-1834
+                        aux {
+                            cur_mirror[n] = cur_epoch;
+                            my_mirror[n] = my_epoch;
+                            collision_cfg[n] = pp_cfg;   // audit G5 (CollisionBumpCovers)
+                            if s <= n {
+                                collision_dir_broken = true;   // bump at sender id <= ours (D1)
+                            }
+                        }
+                    }
+                }
+                // slot config update (sender claims slots): 3427-3428 -> 2441-2515
+                if pp_slaveof == 0 {
+                    for j in 0..SLOTS {
+                        if slots_bm & bit(j) != 0 {
+                            if slot_owner[j] == from_id {
+                                // already bound to sender: keep (2477-2480)
+                            } else if importing[j] != 0 {
+                                // IMPORT FENCE 2485: the bus never rebinds an importing slot
+                            } else if slot_owner[j] == 0
+                                || (if slot_owner[j] == (n + 1) as u64 {
+                                        my_epoch
+                                    } else {
+                                        peer_epoch[(slot_owner[j] - 1) as usize]
+                                    }) < pp_cfg
+                            {
+                                // last-epoch guard 2491-2492 reads slots[j]->configEpoch LIVE
+                                // (same node-object field as 4375; A22, repair M1);
+                                // rebind 2515-2516 (del+add)
+                                aux {
+                                    if importing[j] != 0 {
+                                        import_fence_broken = true;   // fence bypassed (C6)
+                                    }
+                                    if slot_owner[j] != 0 && pp_cfg <= slot_epoch[j] {
+                                        epoch_regress_broken = true;   // guard bypassed (C7)
+                                    }
+                                }
+                                slot_owner[j] = from_id;
+                                slot_epoch[j] = pp_cfg;
+                                aux {
+                                    slot_owner_mirror[n][j] = slot_owner[j];
+                                    slot_epoch_mirror[n][j] = slot_epoch[j];
+                                }
+                                // my master lost its last slot to sender: become its
+                                // replica (2565-2576)
+                                if slaveof != 0 {
+                                    let mut master_has_slot: bool = false;
+                                    for k in 0..SLOTS {
+                                        if slot_owner[k] == slaveof { master_has_slot = true; }
+                                    }
+                                    if !master_has_slot {
+                                        slaveof = from_id;
+                                        aux {
+                                            slaveof_mirror[n] = slaveof;
+                                            slaveof_writer[n] = 2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // manual-failover offset learn, replica side: 3116-3127
+                if role == REPLICA && mf_end_armed && slaveof != 0 && from_id == slaveof
+                    && pp_paused && mf_master_offset == 0
+                {
+                    mf_master_offset = pp_offset + 1;   // 0 = unknown (source: -1, 3121)
+                }
+            }
+        }
+
+        // Timer edges, admin commands and drivers: each is its own atomic step (recon §2).
+        else => {
+            if paused {
+                // Write-paused for a manual failover: the only enabled local steps
+                // are the two pause exits (A17). Both lift the pause in the same
+                // step, so any fair move of this process reaches !paused (C5).
+                choose {
+                    mf_timeout_exit => {
+                        // manualFailoverCheckTimeout: 4945-4950 (cron 5230);
+                        // resetManualFailover 4932-4942 unpauses (4936)
+                        if mf_end_armed {
+                            if mf_slave != 0 {
+                                paused = false;
+                                aux { paused_offset_mirror[n] = 0; }
+                            }
+                            mf_end_armed = false;
+                            mf_can_start = false;
+                            mf_forced = false;
+                            mf_slave = 0;
+                            mf_master_offset = 0;
+                        }
+                    }
+                    pause_expiry_exit => {
+                        // updatePausedActions: networking.c:5769-5787 (server.c:1819)
+                        paused = false;
+                        aux { paused_offset_mirror[n] = 0; }
+                    }
+                }
+            } else {
+            choose {
+                election_tick => {
+                    // attempt expired: auth_retry_time elapsed 4665; reschedule 4665-4670.
+                    // (The schedule-then-wait arm is folded into start_election, A1.)
+                    if role == REPLICA && slaveof != 0
+                        && (peer_failed[(slaveof - 1) as usize] || mf_end_armed)
+                    {
+                        if fa_sent && fa_retry_armed {
+                            // reschedule after auth_retry_time: 4665-4670
+                            fa_sent = false;
+                            fa_count = 0;
+                            fa_retry_armed = false;
+                        } else if fa_sent {
+                            fa_retry_armed = true;  // auth_retry_time elapsed 4665
+                        }
+                    }
+                }
+                start_election => {
+                    // clusterHandleSlaveFailover: preconditions 4622-4632, request 4746-4758
+                    if role == REPLICA && slaveof != 0 && !fa_sent
+                        && cur_epoch < EPOCH_CAP
+                    {
+                        let manual: bool = mf_end_armed && mf_can_start;   // 4596-4598
+                        let mut master_serves: bool = slaveof >= 2;   // A9 (master id >= 1)
+                        for j in 0..SLOTS {
+                            if slot_owner[j] == slaveof { master_serves = true; }
+                        }
+                        if (peer_failed[(slaveof - 1) as usize] || manual) && master_serves {
+                            // 4625, 4628
+                            cur_epoch += 1;         // 4748
+                            aux { cur_mirror[n] = cur_epoch; }
+                            fa_epoch = cur_epoch;   // 4749
+                            fa_count = 0;
+                            let mut bm: u64 = 0;
+                            for j in 0..SLOTS {
+                                if slot_owner[j] == slaveof { bm |= bit(j); }   // master's slots 3871
+                            }
+                            // hdr->configEpoch = master's configEpoch in our view (3886-3887; D2)
+                            let cfg: u64 = peer_epoch[(slaveof - 1) as usize];
+                            for p in 0..(MASTERS + REPLICAS) {
+                                if p != n {
+                                    send to node[p]: Msg::AuthReq {
+                                        cur_epoch, cfg_epoch: cfg, from_id: (n + 1) as u64,
+                                        slots_bm: bm, force: mf_end_armed,   // FORCEACK 4267-4268
+                                    };
+                                }
+                            }
+                            fa_sent = true;         // 4753
+                            fa_retry_armed = false;
+                        }
+                    }
+                }
+                promote => {
+                    // quorum check 4594/4761 + clusterFailoverReplaceYourMaster 4549-4570
+                    if role == REPLICA && fa_sent && slaveof != 0
+                        && fa_count >= (MASTERS as u64) / 2 + 1
+                    {
+                        if my_epoch < fa_epoch {
+                            my_epoch = fa_epoch;   // 4766-4773
+                            aux { my_mirror[n] = my_epoch; }
+                        }
+                        let m: u64 = slaveof;
+                        aux {
+                            promoted_epoch[n] = fa_epoch;
+                            loser_epoch[n] = peer_epoch[(m - 1) as usize];
+                        }
+                        role = MASTER;      // 4556 (clusterSetNodeAsMaster)
+                        slaveof = 0;        // 4557
+                        aux {
+                            slaveof_mirror[n] = 0;
+                            slaveof_writer[n] = 4;
+                        }
+                        for j in 0..SLOTS {
+                            if slot_owner[j] == m {
+                                // claim the old master's slots: del+add 4560-4564
+                                slot_owner[j] = (n + 1) as u64;
+                                slot_epoch[j] = my_epoch;
+                                aux {
+                                    slot_owner_mirror[n][j] = slot_owner[j];
+                                    slot_epoch_mirror[n][j] = slot_epoch[j];
+                                }
+                            }
+                        }
+                        // resetManualFailover 4576 -> 4932-4942 (replica side: mf_slave == 0)
+                        mf_end_armed = false;
+                        mf_can_start = false;
+                        mf_forced = false;
+                        mf_slave = 0;
+                        mf_master_offset = 0;
+                        fa_sent = false;
+                        fa_count = 0;
+                        fa_retry_armed = false;
+                    }
+                }
+                cluster_failover => {
+                    // CLUSTER FAILOVER [FORCE|TAKEOVER]: 6641-6695 (admin, client port)
+                    if (MF == 1 || TAKEOVER == 1) && role == REPLICA && slaveof != 0
+                        && !mf_end_armed && mf_attempts < MF_CAP   // A14, A15
+                    {
+                        choose {
+                            mf_plain => {
+                                if MF == 1 {
+                                    // reset 6671; arm 6675; send MFSTART 6693 -> 4286-4294
+                                    mf_attempts += 1;
+                                    mf_end_armed = true;
+                                    mf_can_start = false;
+                                    mf_forced = false;
+                                    mf_slave = 0;
+                                    mf_master_offset = 0;
+                                    send to node[(slaveof - 1) as usize]: Msg::MFStart {
+                                        from_id: (n + 1) as u64,
+                                    };
+                                }
+                            }
+                            mf_force => {
+                                if MF == 1 && FORCE == 1 {   // D5: variant only (recon §7.14)
+                                    // FORCE: skip the offset gate 6688-6691
+                                    mf_attempts += 1;
+                                    mf_end_armed = true;
+                                    mf_can_start = true;
+                                    mf_forced = true;
+                                    mf_slave = 0;
+                                    mf_master_offset = 0;
+                                }
+                            }
+                            mf_takeover => {
+                                if TAKEOVER == 1 {
+                                    // TAKEOVER 6680-6686: bump without consensus
+                                    // (1758-1777, refusal folded) then replace the master
+                                    mf_attempts += 1;
+                                    if cur_epoch < EPOCH_CAP {
+                                        cur_epoch += 1;
+                                        my_epoch = cur_epoch;
+                                        aux {
+                                            cur_mirror[n] = cur_epoch;
+                                            my_mirror[n] = my_epoch;
+                                        }
+                                    }
+                                    let m: u64 = slaveof;
+                                    role = MASTER;   // 4549-4570
+                                    slaveof = 0;
+                                    aux {
+                                        slaveof_mirror[n] = 0;
+                                        slaveof_writer[n] = 4;
+                                        // TAKEOVER promotions are exempt from C1/C3: the
+                                        // bump without consensus "may violate the 'last
+                                        // failover wins' rule" (1755-1757; repair M2)
+                                        takeover_epoch[n] = my_epoch;
+                                        loser_epoch[n] = peer_epoch[(m - 1) as usize];
+                                    }
+                                    for j in 0..SLOTS {
+                                        if slot_owner[j] == m {
+                                            slot_owner[j] = (n + 1) as u64;
+                                            slot_epoch[j] = my_epoch;
+                                            aux {
+                                                slot_owner_mirror[n][j] = slot_owner[j];
+                                                slot_epoch_mirror[n][j] = slot_epoch[j];
+                                            }
+                                        }
+                                    }
+                                    mf_end_armed = false;
+                                    mf_can_start = false;
+                                    mf_forced = false;
+                                    mf_slave = 0;
+                                    mf_master_offset = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                mf_progress => {
+                    // clusterHandleManualFailover: 4954-4974 (cron 5233 / beforeSleep 5262-5268)
+                    if role == REPLICA && mf_end_armed && !mf_can_start
+                        && mf_master_offset != 0 && mf_master_offset - 1 == offset   // 4964
+                    {
+                        mf_can_start = true;   // 4967 -> election with FORCEACK
+                    }
+                }
+                mf_timeout => {
+                    // manualFailoverCheckTimeout: 4945-4950 (from clusterCron 5230)
+                    if mf_end_armed {
+                        // resetManualFailover 4932-4942; master side unpauses (4936)
+                        if mf_slave != 0 {
+                            paused = false;
+                            aux { paused_offset_mirror[n] = 0; }
+                        }
+                        mf_end_armed = false;
+                        mf_can_start = false;
+                        mf_slave = 0;
+                        mf_master_offset = 0;
+                    }
+                }
+                pause_expiry => {
+                    // updatePausedActions wall-clock expiry: networking.c:5769-5787,
+                    // invoked from serverCron (server.c:1819). Independent of mf state.
+                    if paused {
+                        paused = false;
+                        aux { paused_offset_mirror[n] = 0; }
+                    }
+                }
+                master_write => {
+                    // writes accepted only while not paused (3560-3562 write set;
+                    // networking.c:5838-5851); offset fill 3891-3894
+                    if role == MASTER && !paused && offset < OFFSET_CAP {
+                        offset += 1;
+                    }
+                }
+                replica_catchup => {
+                    // replicationGetSlaveOffset() advances toward the learned master
+                    // offset (3112-3113); compared at 4964
+                    if role == REPLICA && slaveof != 0 && offset < known_master_offset {
+                        offset += 1;
+                    }
+                }
+                flip_failed => {
+                    // FAIL message arrival / flag clear at this viewer, one toggle
+                    // driver (A18; folded gossip, A2; set by FAIL msg 3485-3505,
+                    // tested 4337 and 4625). Masters flip masters only (A20).
+                    let s: usize = if role == MASTER {
+                        choose(0..MASTERS)
+                    } else {
+                        choose(0..(MASTERS + REPLICAS))
+                    };
+                    if s != n && flips < FLIP_CAP {
+                        peer_failed[s] = !peer_failed[s];
+                        flips += 1;
+                    }
+                }
+                send_ping => {
+                    // cluster bus ping broadcast; header fill 3871-3899; cron 5179-5186.
+                    // Re-sent only on content change (A8); masters only (A19).
+                    if role == MASTER {
+                    let cfg: u64 = if role == REPLICA && slaveof != 0 {
+                        peer_epoch[(slaveof - 1) as usize]   // replicas report master's (3887; D2)
+                    } else {
+                        my_epoch
+                    };
+                    let mut bm: u64 = 0;
+                    for j in 0..SLOTS {
+                        if slot_owner[j] == (n + 1) as u64 { bm |= bit(j); }
+                    }
+                    let pa: u64 = if paused { 1 } else { 0 };   // PAUSED flag 3898-3899
+                    let digest: u64 = 1 + cur_epoch + 4 * cfg + 16 * slaveof
+                        + 64 * bm + 256 * offset + 1024 * pa;
+                    if digest != ping_sent {
+                        ping_sent = digest;
+                        for p in 0..(MASTERS + REPLICAS) {
+                            if p != n {
+                                send to node[p]: Msg::PingPong {
+                                    cur_epoch, cfg_epoch: cfg, from_id: (n + 1) as u64,
+                                    slaveof, slots_bm: bm, offset, paused,
+                                };
+                            }
+                        }
+                    }
+                    }
+                }
+                setslot_migrating => {
+                    // CLUSTER SETSLOT j MIGRATING t: 6435-6448 (owner only); A18 gate
+                    if FENCE == 1 && role == MASTER {
+                        let j: usize = choose(0..SLOTS);
+                        let t: usize = choose(0..(MASTERS + REPLICAS));
+                        if slot_owner[j] == (n + 1) as u64 && t != n {
+                            migrating[j] = (t + 1) as u64;   // 6448
+                        }
+                    }
+                }
+                setslot_importing => {
+                    // CLUSTER SETSLOT j IMPORTING t: 6450-6465 (not-owner only); A18 gate
+                    if FENCE == 1 && role == MASTER {
+                        let j: usize = choose(0..SLOTS);
+                        let t: usize = choose(0..(MASTERS + REPLICAS));
+                        if slot_owner[j] != (n + 1) as u64 && t != n {
+                            importing[j] = (t + 1) as u64;   // 6465
+                            aux { importing_mirror[n][j] = importing[j]; }
+                        }
+                    }
+                }
+                setslot_stable => {
+                    // CLUSTER SETSLOT j STABLE: 6467-6470; A18 gate
+                    if FENCE == 1 && role == MASTER {
+                        let j: usize = choose(0..SLOTS);
+                        importing[j] = 0;
+                        migrating[j] = 0;
+                        aux { importing_mirror[n][j] = 0; }
+                    }
+                }
+                setslot_node => {
+                    // CLUSTER SETSLOT j NODE t: 6472-6547; A18 gate
+                    if FENCE == 1 && role == MASTER {
+                        let j: usize = choose(0..SLOTS);
+                        let t: usize = choose(0..(MASTERS + REPLICAS));
+                        // keyspace modeled away (recon §7.12): nondeterministic has_keys
+                        let has_keys: bool = choose(0..2) == 1;   // 6485, 6490
+                        if !(slot_owner[j] == (n + 1) as u64 && t != n && has_keys) {
+                            // not refused by 6481-6488
+                            if !has_keys {
+                                migrating[j] = 0;   // 6490-6492
+                            }
+                            if slot_owner[j] == (n + 1) as u64 && t != n {
+                                // giving the slot away, keyless: del+add 6495-6496
+                                slot_owner[j] = (t + 1) as u64;
+                                slot_epoch[j] = peer_epoch[t];
+                                aux {
+                                    slot_owner_mirror[n][j] = slot_owner[j];
+                                    slot_epoch_mirror[n][j] = slot_epoch[j];
+                                }
+                                // gave away my last slot: demote to replica of t (6498-6512);
+                                // masters 1.. keep their unmodeled slots (A9) and stay masters
+                                let mut owns: bool = false;
+                                for k in 0..SLOTS {
+                                    if slot_owner[k] == (n + 1) as u64 { owns = true; }
+                                }
+                                if !owns && n == 0 && t < MASTERS {
+                                    role = REPLICA;
+                                    slaveof = (t + 1) as u64;
+                                    aux {
+                                        slaveof_mirror[n] = slaveof;
+                                        slaveof_writer[n] = 3;
+                                    }
+                                }
+                            } else if t == n && importing[j] != 0 {
+                                // self-assignment closes the importing fence (6519-6542)
+                                if TAKEOVER == 1 && cur_epoch < EPOCH_CAP {
+                                    // bump without consensus 6533 -> 1758-1777 (D4)
+                                    cur_epoch += 1;
+                                    my_epoch = cur_epoch;
+                                    aux {
+                                        cur_mirror[n] = cur_epoch;
+                                        my_mirror[n] = my_epoch;
+                                    }
+                                }
+                                slot_owner[j] = (n + 1) as u64;   // 6495-6496
+                                slot_epoch[j] = my_epoch;
+                                importing[j] = 0;                 // 6537
+                                aux {
+                                    slot_owner_mirror[n][j] = slot_owner[j];
+                                    slot_epoch_mirror[n][j] = slot_epoch[j];
+                                    importing_mirror[n][j] = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                migrate_replica => {
+                    // clusterHandleSlaveMigration: 4809-4895 (callsite gates 5241-5243;
+                    // delay 4885 folded, A1; candidacy 4841-4860 folded, A5)
+                    if role == REPLICA && slaveof != 0 && !paused {
+                        // barrier 4823-4827: keep >= 1 other working replica with my master
+                        let mut ok_siblings: u64 = 0;
+                        for p in 0..(MASTERS + REPLICAS) {
+                            if p != n && peer_slaveof[p] == slaveof && !peer_failed[p] {
+                                ok_siblings += 1;
+                            }
+                        }
+                        if ok_siblings >= 1 {
+                            // target: master serving slots, orphaned (no working
+                            // replica), MIGRATE_TO folded: 4841-4863
+                            let t: usize = choose(0..MASTERS);
+                            if (t + 1) as u64 != slaveof {
+                                let mut orphaned: bool = true;
+                                for p in 0..(MASTERS + REPLICAS) {
+                                    if peer_slaveof[p] == (t + 1) as u64 && !peer_failed[p] {
+                                        orphaned = false;
+                                    }
+                                }
+                                let mut serves: bool = t >= 1;   // A9 (unmodeled slots)
+                                for j in 0..SLOTS {
+                                    if slot_owner[j] == (t + 1) as u64 { serves = true; }
+                                }
+                                if orphaned && serves {
+                                    slaveof = (t + 1) as u64;   // clusterSetMaster 4890
+                                    aux {
+                                        slaveof_mirror[n] = slaveof;
+                                        slaveof_writer[n] = 1;
+                                        // bits computed from the mover's view, not stamped
+                                        // (audit G2): bit0 barrier 4823-4827, bit1 orphaned
+                                        // 4841-4863, bit2 serves 4841-4863
+                                        mig_check[n] =
+                                            (if ok_siblings >= 1 { 1u64 } else { 0u64 })
+                                            | (if orphaned { 2u64 } else { 0u64 })
+                                            | (if serves { 4u64 } else { 0u64 });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
+    }
+}
+
+// ---- lemma ladder (declaration order = consumption order, design §4.12) ------------------
+
+// L1: epochs never decrease (adopt-max 3082-3089; bump-only writes 4748, 1764, 1832).
+// Over aux mirrors because a `transition` reads shared/aux only.
+transition EpochMonotone:
+    forall i in 0..(MASTERS + REPLICAS) {
+        old.cur_mirror[i] <= cur_mirror[i] && old.my_mirror[i] <= my_mirror[i]
+    };
+
+// L2: once-per-epoch vote (4325-4331, set 4392): a grant at epoch e pins
+// last_vote_epoch >= e forever after (last_vote_epoch is write-monotone).
+invariant VoteOncePerEpoch:
+    forall m in 0..MASTERS {
+        forall e in 1..(EPOCH_CAP as usize + 1) {
+            !granted[m][e] || node[m].last_vote_epoch >= e as u64
+        }
+    };
+
+// L3: the slot-epoch guard chain (4371-4389): a grant at epoch e saw a requested
+// configEpoch below e (candidate's view of its master <= candidate's pre-bump
+// currentEpoch = e - 1; 4748-4749).
+invariant SlotEpochGuard:
+    forall m in 0..MASTERS {
+        forall e in 1..(EPOCH_CAP as usize + 1) {
+            !granted[m][e] || grant_cfg[m][e] < e as u64
+        }
+    };
+
+// C6: the importing fence (2485): no bus-driven rebind of slot j happens while
+// importing[j] is set. Guard-conformance: the flag is set exactly where a rebind
+// would bypass the fence; the explorer proves that point unreachable.
+// C6 note (valkey drift): this invariant is the redis@2c5cf6d property; valkey
+// removed the fence (see claims-list annotation and docs/recon/failover-valkey-drift.md).
+invariant ImportFence: !import_fence_broken;
+
+// C7: last-epoch guard (2491-2492): a bus rebind of a claimed slot strictly raises
+// slot_epoch[j]. Same guard-conformance form as C6.
+invariant EpochNoRegress: !epoch_regress_broken;
+
+// C4 (design §4.6 form): mf_can_start => replica offset >= the offset the master
+// advertised under the PAUSED flag at its latest pause entry (3560-3562, 3891-3899).
+// paused_offset_mirror is offset+1 while paused, 0 when unpaused.
+invariant MFOffsetGate:
+    forall r in 0..(MASTERS + REPLICAS) {
+        !(node[r].role == REPLICA && node[r].mf_can_start && !node[r].mf_forced
+            && node[r].slaveof != 0)
+            || node[r].offset + 1 >= paused_offset_mirror[(node[r].slaveof - 1) as usize]
+    };
+
+// C4c (code-true shadow): mf_can_start => offset >= the PAUSED offset this replica
+// actually learned (3116-3127 accept gate + 4964 equality).
+invariant MFOffsetGateCode:
+    forall r in 0..(MASTERS + REPLICAS) {
+        !(node[r].mf_can_start && !node[r].mf_forced)
+            || (node[r].mf_master_offset != 0 && node[r].offset + 1 >= node[r].mf_master_offset)
+    };
+
+// C5 shadow (safety form for the exhaust tier, design §4.7): every write pause is
+// entered only via handle_mfstart (3560-3562) and always with the MF timer armed.
+invariant MFPauseArmed:
+    forall m in 0..MASTERS { !node[m].paused || node[m].mf_end_armed };
+
+// C5 (liveness form, design §4.7): a master write-pause from MFSTART is always
+// lifted, with no message dependency (three exits: success reset 4576, MF timeout
+// 4945-4950, wall-clock pause expiry networking.c:5769-5787).
+property MFBoundedPause for m in 0..MASTERS:
+    node[m].paused leads_to !node[m].paused;
+
+// C2: fa_count <= number of distinct voters that granted fa_epoch (no receiver
+// dedup 3541-3547 vs duplicating mailbox — the expected first counterexample).
+// The sum is unrolled over the full 4-wide aux, every node (repair L4): a
+// promoted replica is a voter too, and the prove projection may grow MASTERS —
+// the aux width (MASTERS + REPLICAS <= 4) is the binding constraint.
+invariant AuthCountIntegrity:
+    forall r in 0..(MASTERS + REPLICAS) {
+        node[r].fa_count
+            <= b2u(granted[0][node[r].fa_epoch as usize])
+             + b2u(granted[1][node[r].fa_epoch as usize])
+             + b2u(granted[2][node[r].fa_epoch as usize])
+             + b2u(granted[3][node[r].fa_epoch as usize])
+    };
+
+// C2': the safety-relevant form (design §4.8): a quorum-looking count implies
+// quorum many distinct grants. Same generalized sum as C2 (repair L4).
+invariant AuthCountIntegrityPrime:
+    forall r in 0..(MASTERS + REPLICAS) {
+        node[r].fa_count < (MASTERS as u64) / 2 + 1
+            || b2u(granted[0][node[r].fa_epoch as usize])
+             + b2u(granted[1][node[r].fa_epoch as usize])
+             + b2u(granted[2][node[r].fa_epoch as usize])
+             + b2u(granted[3][node[r].fa_epoch as usize])
+                >= (MASTERS as u64) / 2 + 1
+    };
+
+// C3: a promoted replica's epoch exceeds the losing master's configEpoch as known
+// to every voter that granted (design §4.9; 4766-4773, 4371-4389, 3082-3089).
+invariant WinnerEpoch:
+    forall r in 0..(MASTERS + REPLICAS) {
+        forall m in 0..MASTERS {
+            !(promoted_epoch[r] != 0 && granted[m][promoted_epoch[r] as usize])
+                || grant_loser[m][promoted_epoch[r] as usize] < promoted_epoch[r]
+        }
+    };
+
+// C1: at most one promotion per election epoch (design §4.10; quorum
+// intersection 4594/4761 over L2 and C2'). Scoped to ELECTION-based promotion
+// (repair M2): CLUSTER FAILOVER TAKEOVER bumps configEpoch without consensus,
+// which "may violate the 'last failover wins' rule, so should only be used with
+// care" (1755-1757) — takeover promotions record takeover_epoch instead and are
+// exempt per the source's own warning; a future C1 break in the takeover model
+// would be source-consistent, not a system bug.
+invariant ElectionSafe:
+    forall a in 0..(MASTERS + REPLICAS) {
+        forall b in 0..(MASTERS + REPLICAS) {
+            !(promoted_epoch[a] != 0 && promoted_epoch[a] == promoted_epoch[b]) || a == b
+        }
+    };
+
+// C8: migration guard conformance (4823-4827, 4841-4863, 4890): slaveof changed by
+// migrate_replica (writer 1) only with barrier + orphaned + serving all true.
+invariant MigrationSafety:
+    forall r in 0..(MASTERS + REPLICAS) {
+        slaveof_writer[r] != 1 || mig_check[r] == 7
+    };
+
+// ---- repair-lane claims (review/audit failover; cites redis@2c5cf6d) ----------------------
+
+// G1: write-pause enforcement — while PAUSE_DURING_FAILOVER holds the master
+// accepts no writes, so its offset stays at the pause-entry value (3560-3562
+// write set, networking.c:5838-5851; mirror fill 3891-3899). The data-loss
+// property of manual failover: no write acknowledged after the pause point is
+// lost in the promotion. Companion to MFPauseArmed (which pins the arming).
+invariant WritePauseEnforcement:
+    forall m in 0..MASTERS {
+        !node[m].paused || node[m].offset + 1 == paused_offset_mirror[m]
+    };
+
+// G3a: a grant requires the candidate's master FAILED in the voter's view, or
+// FORCEACK (4335-4361). The aux records the evaluation at grant, computed from
+// state, so a dropped `nodeFailed(master) || force_ack` test breaks this.
+invariant GrantRequiresFailure:
+    forall m in 0..MASTERS {
+        forall e in 1..(EPOCH_CAP as usize + 1) {
+            !granted[m][e] || grant_failed_or_force[m][e]
+        }
+    };
+
+// G3b: at grant time the slot-epoch guard held for every claimed slot
+// (4371-4389): no claimed slot's live owner epoch exceeded the request cfg.
+// Aux-recorded evaluation, same style as G3a.
+invariant SlotGuardHeld:
+    forall m in 0..MASTERS {
+        forall e in 1..(EPOCH_CAP as usize + 1) {
+            !granted[m][e] || grant_slots_fresh[m][e]
+        }
+    };
+
+// G4: a promotion claims the old master's slots in the winner's own view
+// (clusterFailoverReplaceYourMaster 4556-4564). Edge-triggered on the
+// promotion step (slaveof_writer -> 4), so later slot churn cannot misfire it;
+// takeover promotions claim the same way (6680-6686 -> 4549-4570).
+transition PromotionClaimsSlots:
+    forall r in 0..(MASTERS + REPLICAS) {
+        forall j in 0..SLOTS {
+            !(slaveof_writer[r] == 4 && old.slaveof_writer[r] != 4
+                && old.slaveof_mirror[r] != 0
+                && old.slot_owner_mirror[r][j] == old.slaveof_mirror[r])
+                || slot_owner_mirror[r][j] == (r + 1) as u64
+        }
+    };
+
+// G5: collision-resolution safety half (1825-1848): a collision bump leaves
+// the bumper's configEpoch strictly above the colliding peer's advertised cfg
+// (progress per collision). collision_cfg is recorded at the bump; my_mirror
+// is monotone (L1), so the invariant is stable once true.
+invariant CollisionBumpCovers:
+    forall m in 0..MASTERS {
+        collision_cfg[m] == 0 || my_mirror[m] > collision_cfg[m]
+    };
+
+// G5 shadow (the D1 regression): no bump when the sender's id is smaller —
+// 1828-1830 returns when sender id <= ours, so the smaller-id node bumps.
+// Guard-conformance flag, same style as C6/C7.
+invariant CollisionDirection: !collision_dir_broken;
+
+// G6: admin close of an import is symmetric in this node's own tables
+// (6519-6542 vs 6467-6470): never owning j while still importing it — an owner
+// still importing j is exactly the stuck mid-move state. Fence-model claim
+// (A18); vacuous where FENCE=0.
+invariant ImportCloseConsistent:
+    forall m in 0..MASTERS {
+        forall j in 0..SLOTS {
+            !(node[m].slot_owner[j] == (m + 1) as u64) || node[m].importing[j] == 0
+        }
+    };
+
+// G8: MFSTART sender conformance (3551-3552): the write pause is entered only
+// when the sender is the master's own replica. Guard-conformance flag, same
+// style as C6/C7.
+invariant MFStartSenderChecked: !mfstart_bypass;
+
+// G7 (audit): election liveness beyond the pause is ACCEPTED, not claimed —
+// design scoped it out with the wall-clock folds (A1/A16); a fair form
+// (fa_sent ~> role == MASTER || !fa_sent) needs the proc-level-fairness
+// restructure of A17 (branch-level `fair` unsupported, B4) and is prove-tier
+// only. Recorded gap, not an oversight.
+
+// Exactly one `expect` line (bottom of file): `expect [] => violates
+// MFOffsetGate;` records the B2 true-finding. Every other verdict lives in the
+// rows below + port/logs/failover-prove-summary.md, because every model in
+// this file has a reachable space far beyond the exhaust budget (B3) and the
+// breaks the file documents sit deeper than the search's stop-after-first-break
+// window a `violates A, B` verdict would need (deviation from the
+// worked-example idiom, recorded for the reviewer). (Repair L1: this paragraph
+// previously claimed the file carried NO expect lines; it went stale when the
+// B2 row landed.)
+// G7 accept: see the repair-lane claims block above (election liveness beyond
+// the pause is a recorded, accepted gap — A1/A16/A17/B4).
+
+// ---- author-lane report ------------------------------------------------------------------
+// Verdict rows (this box, danger @ 1e867632d807; logs port/logs/failover-*.out,
+// /tmp/failover-smokemf-full.out, /tmp/failover-fence.out, /tmp/failover-takeover.out,
+// /tmp/failover-nodup.out, /tmp/failover-prove*.out).
+// (Repair L2: the four rows below PREDATE the VK_DEDUP arm — they describe the
+// shipped redis-era model. At the current default (VK_DEDUP=1, valkey dedup
+// 6204-6220) C2/C2' are no longer falsified; see the post-repair rows.)
+//   model smoke_mf, --every-failure, 16,000,000 states (incomplete):
+//     BROKEN  MFOffsetGate (B2), AuthCountIntegrity (B1), AuthCountIntegrityPrime (B1)
+//     OPEN    everything else (incomplete; no other violation in 16M states)
+//   model smoke_mf no_dup diagnostic (/tmp copy, design §5; 8,000,000 states):
+//     BROKEN  MFOffsetGate only — B2 needs no duplication, B1 needs it (mechanisms
+//     isolated)
+//   model fence, --every-failure, 4,000,000 states (incomplete):
+//     BROKEN  AuthCountIntegrity, AuthCountIntegrityPrime (B1 again); ImportFence
+//     and EpochNoRegress never falsified
+//   model takeover, --every-failure, 4,000,000 states (incomplete):
+//     BROKEN  AuthCountIntegrity, AuthCountIntegrityPrime
+//   model default (MASTERS=2 REPLICAS=2), 4,000,000 states (incomplete):
+//     no violation reached; promotions below the BFS horizon (B3)
+//   prove tier: see port/logs/failover-prove-summary.md
+// Claim-by-claim status: the summary file.
+// ---- repair-lane rows (review/audit failover repair, 2027-01-01; logs
+//      port/logs/failover-2027*.out, /tmp/failover-probes*.out; summary
+//      port/logs/failover-repair-summary.md) --------------------------------------------
+//   default model, per-claim --only, 250,000 states each (incomplete, B3 horizon):
+//     OPEN (no violation) every claim: L1 L2 L3 C6 C7 C4 C4c C5-shadow C2 C2' C3 C1 C8
+//     and the repair claims WritePauseEnforcement, GrantRequiresFailure, SlotGuardHeld,
+//     PromotionClaimsSlots, CollisionBumpCovers, CollisionDirection,
+//     ImportCloseConsistent, MFStartSenderChecked.
+//   fence model: ImportCloseConsistent, ImportFence, EpochNoRegress OPEN at 250,000.
+//   takeover model: ElectionSafe, PromotionClaimsSlots OPEN at 250,000 (promotion edge
+//     exercised — probe below).
+//   B1 reproduction (regression check for the L4-generalized C2 sum + M1 guard):
+//     smoke_mf [vk_dedup0], AuthCountIntegrity BROKEN at 506,940 states — identical to
+//     the pre-repair record.
+//   Trigger probes (/tmp/failover-probe.dg, diagnostic-only twin):
+//     pause entered <= 20k states (default); grant reached <= 5k states (smoke_mf);
+//     importing set <= 20k (fence); promotion edge <= 20k (takeover); promotion and
+//     collision below the 1M-state horizon in smoke_mf (B3 class, same as C1).
+// ---- expectations (valkey-pin closure, 2027-01-01) ---------------------------------------
+// After modeling valkey's receiver-side tally_ack dedup (VK_DEDUP = 1, cluster_legacy.c:6204-6220):
+//   AuthCountIntegrity / Prime hold at default params (valkey behavior); the redis-era
+//   transport-reliant B1 break is preserved under the provenance variant vk_dedup0.
+//   MFOffsetGate (C4, design §4.6 strengthened form) is broken by the stale-PAUSED-offset
+//   arm that BOTH redis and valkey still expose (mf_primary_offset == -1 gate only;
+//   valkey cluster_legacy.c:4449-4457, no round/epoch guard) — the code-true companion
+//   MFOffsetGateCode holds, and B2 stands as a true system finding, not a model defect.
+variant vk_dedup0;   // provenance: redis-era without receiver dedup (drop the ACK-dedup edit)
+
+expect [] => violates MFOffsetGate;              // B2 — valkey still exposes the stale-PAUSED arm
+// B1's provenance wimess lives in comments + the wave summary, not in an expect row:
+// under [vk_dedup0] the B2 break preempts the search before AuthCountIntegrity can be
+// shown broken (danger test stops at the first break), so the row can never match.

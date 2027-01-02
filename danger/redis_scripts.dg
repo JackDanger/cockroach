@@ -1,0 +1,628 @@
+// Redis Lua scripting (EVAL / SCRIPT KILL / busy window / effect propagation /
+// cron handoff), modeled in Danger.
+//
+// Target pin: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd (checkout valkey/).
+// Provenance: recon'd and first verified against redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+// (checkout redis/); valkey drift analysis: docs/recon/scripts-valkey-drift.md
+// (VALKEY-DRIFT-COMPLETE — no claim falsified, transitions/claims unchanged).
+// Recon of record: docs/recon/scripts.md (RECON-COMPLETE). Design of record:
+// docs/design/scripts.md (DESIGN-COMPLETE) — params, state, procs, transitions,
+// invariant ladder, variants, sizing projection.
+//
+// Checked core (every transition cites valkey path:line, verified at the valkey
+// pin; in valkey script_lua.c moved to modules/lua/script_lua.c and the Lua VM
+// is a scripting-engine module behind scripting_engine.c — the hook reaches the
+// core through VM_GetFunctionExecutionState, one API hop deeper):
+//   run lifecycle   scriptPrepareForRun script.c:131-251 (singleton assert 137,
+//                   flags/repl init 229-230, ctx install 249) ->
+//                   scriptingEngineCallFunction scripting_engine.c:332 ->
+//                   modules/lua/script_lua.c (hook armed 2079, pcall return
+//                   2112-2114, hook disarmed 2173) -> scriptResetRun
+//                   script.c:255-273
+//   timeout window  luaMaskCountHook modules/lua/script_lua.c:1923-1947 ->
+//                   VM_GetFunctionExecutionState module.c:15178-15182 ->
+//                   scriptInterrupt script.c:79-112 (already-timedout path
+//                   81-84, elapsed gate 91-93, enterScriptTimedOutMode 59-65,
+//                   protectClient 107 -> networking.c:4055,
+//                   processEventsWhileBlocked 109 -> networking.c:7227-7262).
+//                   The kill check runs in the SAME scriptInterrupt invocation
+//                   that ran the window (script.c:83-84 and 111 — verified
+//                   against the valkey pin), and the post-kill MASKLINE re-arm
+//                   (modules/lua/script_lua.c:1944) lands before any further
+//                   script step.
+//   busy gate       processCommand (singleton assert server.c:4773-4775) ->
+//                   server.c:5140-5154 (-BUSY, sloweval variant since the
+//                   runner is EVAL) via isInsideYieldingLongCommand
+//                   server.c:959; the CMD_ALLOW_BUSY whitelist admits
+//                   SCRIPT KILL (commands.def:6671)
+//   kill            scriptKill script.c:291-320 (NOTBUSY 292-295, UNKILLABLE
+//                   master-obeyed 296-300, UNKILLABLE write-dirty 301-307, kind
+//                   check 308-317 [constant-true here: EVAL runner, SCRIPT
+//                   KILL], set SCRIPT_KILLED 318-319). VALKEY DELTA (drift doc
+//                   D-b): SCRIPT_WRITE_DIRTY is now set only AFTER validation
+//                   passes, still before call() (module.c:7119-7121, call at
+//                   7151); SCR-1 unaffected — rejected writes never mutated.
+//   propagation     dirty inner command queues via alsoPropagate
+//                   (server.c:4508 -> 4026; call flags from the Lua call ctx
+//                   modules/lua/script_lua.c:1185-1200 -> VM_Call
+//                   module.c:7133-7139); drain gate execution_nesting == 0
+//                   (postExecutionUnitOperations server.c:4181-4182);
+//                   MULTI/EXEC wrap iff >1 op (server.c:4119, 4131-4133,
+//                   4142-4144); in-order drain (server.c:4135-4139); the EVAL
+//                   itself is vetoed (preventCommandPropagation, script.c:269)
+//   cron handoff    blockingOperationStarts/Ends server.c:1864-1875;
+//                   whileBlockedCron quantum advance server.c:1882-1921
+//                   (same-millisecond no-op guard 1893)
+//
+// Omitted, with names (design "Named omissions" = recon "What is modeled away"):
+//   1. Lua VM internals — the script body is one choose {Noop, Write(k), Spin}
+//      per step; only the count-hook yield is modeled (brief citation rule).
+//   2. LDB debugger (scripting_engine.c debugger half; modules/lua/debug_lua.c)
+//      — single-client forked protocol.
+//   3. ACL / arity / NOSCRIPT / shebang / RESP conversion — per-command local
+//      validation; no shared mutable state crosses it.
+//   4. mustObeyClient unkillable-master bit (script.c:296-300) — param OBEY.
+//   5. Cluster gates (module.c:7061-7110) — standalone (non-cluster) server.
+//   6. Admission denies (script.c:139-226) — collapsed into the prepare step.
+//   7. jemalloc Lua arena (redis@2c5cf6d line: script.c:53-112; engine-side in
+//      valkey) — allocator internals.
+//   8. I/O-thread details of protectClient — the `frozen` boolean only.
+//   9. ProcessingEventsWhileBlocked counter — the window is modeled directly.
+//  10. AOF/replication byte streams — a symbolic ordered op log with
+//      MULTI/EXEC markers.
+//  11. bio.c queue internals / the SCR-6 flush handoff — the design keeps V4
+//      out of this base model (separate ~20k-state variant).
+//  12. maxmemory_eval_scripts eviction — same path as the 500-cap LRU (SCR-7).
+//  13. FUNCTION DUMP/RESTORE payloads, non-Lua engines — the ctx swap is
+//      covered by SCR-6's exclusivity argument (flush is not CMD_ALLOW_BUSY,
+//      commands.def:6669/6466).
+//  14. FUNCTION LOAD load-hook timeout — invisible until ctx install.
+//  15. Monitors — read-only tap.
+//  16. scriptSetResp / RESP negotiation — per-run reply formatting.
+//  17. Error-stats counters.
+//
+// Modeling decisions beyond the design, with reasons:
+//   D1. The design's `shared log: seq<Op>` becomes capped arrays + counts
+//       (Danger has no seq type): `log` (the drained stream, stores the first
+//       LOG_CAP entries — a trace record) and `pending` (server.also_propagate,
+//       cap 4 >= SCRIPT_STEPS; overflow witnessed by pending_overflow).
+//       SCR-5's claims are NOT limited to the stored prefix: the MULTI/EXEC
+//       well-formedness automaton (wf_state/multi_writes/wf_violation), the
+//       accounting check (npending == run_writes at drain) and the
+//       foreign-interleave witness run on EVERY drained op, stored or not, so
+//       nothing is dropped from checking — only from trace inspection.
+//   D2. Run/client budgets RUNS = 2, CLIENT_CMDS = 2 added to the design's
+//       param set: the design's own liveness argument requires "clients have
+//       finitely many outstanding commands", and without budgets the explorer
+//       never quiesces. Two runs re-exercise prepare/reset pairing (SCR-3)
+//       across a snapshot boundary.
+//   D3. The busy window is any gap between two runner atomic regions while
+//       `timedout` (design T3's reading of processEventsWhileBlocked): client
+//       arms gate on `timedout`, so they interleave exactly there. This
+//       coarsens C (events are processed only inside hook hits), adding
+//       traces; every C trace is still present. Kill observation happens at
+//       the top of EVERY runner region: the C check is in the same
+//       scriptInterrupt invocation that ran the window (script.c:83-84,
+//       111 — verified at the valkey pin) and the MASKLINE re-arm
+//       (modules/lua/script_lua.c:1944) lands before any further script step, so no Write
+//       can intervene between kill acceptance and abort (SCR-1's crux).
+//   D4. Reply production (T5/T6) and reset (T7) are one atomic region: in C
+//       one call path (modules/lua/script_lua.c:2112-2173 -> scriptResetRun
+//       script.c:255-273) with no event processing between.
+//   D5. Replies are proc locals per the design; claims observe aux witnesses
+//       (set exactly where the C would make the fact true) instead of the
+//       transient reply values.
+//   D6. cronloops advances only inside window arms (whileBlockedCron runs
+//       inside processEventsWhileBlocked, i.e. at hook hits); there is no
+//       serverCron proc. The double-fire content of SCR-4 is the bound
+//       cronloops <= now_ms plus blocked_last never ahead of the clock;
+//       monotonicity is structural (the only writes are +=).
+//   D7. `load now_ms` never appears inside a lock body (redis_blocked D7):
+//       the clock is read before each region; staleness is safe (the inductive
+//       shape is cronloops <= blocked_last - 1 <= now_ms).
+//   B1. Design-param gap (kept loud per the brief, not silently weakened): at
+//       the design's frozen smoke HOOK_BUDGET = 2, timeout entry needs
+//       HOOK_BUDGET+1 = 3 Spin steps (budget quanta + the firing hook hit,
+//       script.c:91-93), so within SCRIPT_STEPS = 3 no run can both Write
+//       and reach the window — write_dirty && timedout is unreachable, the
+//       dirty-guard refusal arm (script.c:301-307) never fires, and the V2
+//       (kill_dirty) mutation is inert (verified: it PASSed 14/14 at
+//       HOOK_BUDGET = 2). The smoke block therefore sets HOOK_BUDGET = 1,
+//       which restores the conjunction (Write + 2 Spins) while keeping every
+//       other behavior and shrinking the state space. The design's variant
+//       table then reproduces exactly (see expectations).
+//   D8. The design's ladder rungs 1-4 ("lemma") are declared `invariant`:
+//       Danger's `lemma` is a prove-tier construct that `expect ... violates`
+//       cannot name, and kill_clean / busy_gate are expect targets. Same
+//       safety semantics; declaration order = the design's consumption order.
+//
+// Engine commands:
+//   danger fast danger/redis_scripts.dg                            syntax turns
+//   bash port/run-model.sh scripts -- --max-states 250000          smoke exhaust
+//   bash port/run-model.sh scripts --variant kill_dirty -- --max-states 250000
+//   bash port/run-model.sh scripts --variant gate_open -- --max-states 250000
+//   bash port/run-model.sh scripts --model obey -- --max-states 250000
+
+use std::sync::Mutex;
+
+// ---- params (design "Params (frozen up front)"; RUNS/CLIENT_CMDS added per D2) ---------------
+
+param KEYS: usize = 3;          // dataset keys (brief sizing)
+param CLIENTS: usize = 2;       // normal clients (brief sizing)
+param HOOK_BUDGET: u64 = 2;     // hook quanta before timeout entry (script.c:132-134)
+param SCRIPT_STEPS: u64 = 3;    // max choose steps per run
+param LOG_CAP: usize = 4;       // drained-stream storage capacity (D1)
+param CLOCK_MAX: u64 = 3;       // millisecond-quanta horizon for the cron claim
+param OBEY: u64 = 0;            // run is replication-master-sent (script.c:350-353)
+param RUNS: u64 = 2;            // runner run budget (D2)
+param CLIENT_CMDS: u64 = 2;     // per-client command budget (D2)
+
+model { KEYS = 3; CLIENTS = 2; HOOK_BUDGET = 1; SCRIPT_STEPS = 3; LOG_CAP = 4;
+    CLOCK_MAX = 3; OBEY = 0; RUNS = 1; CLIENT_CMDS = 1;      // smoke (design;
+    // HOOK_BUDGET 2 -> 1 per B1: at 2 the dirty-window conjunction is
+    // unreachable within SCRIPT_STEPS = 3 and V2 is inert). The D2 budgets sit
+    // at 1/1: PASS 108946 states. Growth attempts RUNS=2 (any CLIENT_CMDS) and
+    // CLIENT_CMDS=2 (RUNS=1) are each INCOMPLETE at 250k — the interleaving
+    // product, not a leaked quantity (every counter is structurally bounded;
+    // the leak check passes). Growing further is a --max-states question, and
+    // re-running identical params with a bigger cap is thrash per the brief.
+    constraint KEYS < 5; constraint CLIENTS < 3; constraint HOOK_BUDGET < 4;
+    constraint SCRIPT_STEPS < 5; constraint LOG_CAP < 6; constraint CLOCK_MAX < 5;
+    constraint OBEY < 2; constraint RUNS < 4; constraint CLIENT_CMDS < 4;
+    constraint now_ms <= CLOCK_MAX; }
+
+model obey { KEYS = 3; CLIENTS = 2; HOOK_BUDGET = 1; SCRIPT_STEPS = 3; LOG_CAP = 4;
+    CLOCK_MAX = 3; OBEY = 1; RUNS = 1; CLIENT_CMDS = 1;      // V5 (design variants;
+    // HOOK_BUDGET = 1 per B1)
+    constraint KEYS < 5; constraint CLIENTS < 3; constraint HOOK_BUDGET < 4;
+    constraint SCRIPT_STEPS < 5; constraint LOG_CAP < 6; constraint CLOCK_MAX < 5;
+    constraint OBEY < 2; constraint RUNS < 4; constraint CLIENT_CMDS < 4;
+    constraint now_ms <= CLOCK_MAX; }
+
+// ---- variants (design "Variants with expected verdicts"; V4 flush/bio stays out, D-omit 11) --
+
+variant kill_dirty;    // V2: scriptKill accepts the kill even when SCRIPT_WRITE_DIRTY
+                       // (deletes script.c:354-361 from the model)
+variant gate_open;     // V3: the busy gate lets writes through
+                       // (deletes server.c:5101-5113 from the model)
+
+// ---- constants --------------------------------------------------------------------------------
+
+const OP_MULTI: u64 = 1;        // MULTI marker (server.c:4082-4098)
+const OP_EXEC: u64 = 2;         // EXEC marker (server.c:4117)
+const OP_WRITE_BASE: u64 = 3;   // op = OP_WRITE_BASE + k; no Eval op exists (script.c:323)
+
+const R_NONE: u64 = 0;
+const R_BUSY: u64 = 1;          // -BUSY (server.c:5101-5113)
+const R_OK: u64 = 2;
+const R_NOTBUSY: u64 = 3;       // script.c:346-349
+const R_UNKILLABLE: u64 = 4;    // script.c:350-361
+const R_KILLEDERR: u64 = 5;     // script_lua.c:1708-1738 error path
+
+const RPC_IDLE: u64 = 0;        // runner between runs
+const RPC_RUN: u64 = 1;         // runner inside prepare..reset
+
+// ---- state (design "Shared state") ------------------------------------------------------------
+//
+// Redis is single-threaded: each atomic region below is exactly one C stretch
+// between event-loop yields (one script step, one window-served command, one
+// reset) — the Mutex body is that region (same discipline as redis_blocked).
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct St {
+    running: bool,            // curr_run_ctx != NULL (script.c:33, 330-332)
+    timedout: bool,           // SCRIPT_TIMEDOUT (script.h:44)
+    killed: bool,             // SCRIPT_KILLED (script.h:45)
+    write_dirty: bool,        // SCRIPT_WRITE_DIRTY (script.h:42)
+    frozen: bool,             // original client protected (networking.c:3243-3250)
+    blk_nesting: u64,         // server.blocking_op_nesting (server.c:1912-1923)
+    nesting: u64,             // server.execution_nesting (server.c:1453-1466)
+    data: [u64; 4],           // dataset, values {0,1}; only 0..KEYS touched
+    pending: [u64; 4],        // server.also_propagate op queue (server.c:4479)
+    npending: usize,
+    log: [u64; 6],            // drained replication/AOF stream, first LOG_CAP ops (D1)
+    nlog: usize,
+    cronloops: u64,           // server.cronloops (server.c:1936-1948)
+    blocked_last: u64,        // blocked_last_cron + 1; 0 = unset (server.c:1912-1923)
+}
+
+shared st: Mutex<St> level 1 = St {
+    running: false,
+    timedout: false,
+    killed: false,
+    write_dirty: false,
+    frozen: false,
+    blk_nesting: 0,
+    nesting: 0,
+    data: [0; 4],
+    pending: [0; 4],
+    npending: 0,
+    log: [0; 6],
+    nlog: 0,
+    cronloops: 0,
+    blocked_last: 0,
+};
+
+shared now_ms: u64 = 0;         // the monotone mstime oracle (IP5); D7: read before lock
+
+// ghosts (never read by transitions)
+aux rpc: u64 = RPC_IDLE;                   // runner-region witness (L1)
+aux snap: [u64; 4] = [0; 4];               // dataset at the current run's prepare (SCR-1)
+aux run_writes: u64 = 0;                   // effect ops queued by the current run (SCR-5)
+aux killed_replied: bool = false;          // a KilledErr reply was produced (SCR-1)
+aux abort_dirty: bool = false;             // killed run left data != snap (SCR-1)
+aux dirty_killed: bool = false;            // KilledErr produced with write_dirty (SCR-1)
+aux foreign_write_in_window: bool = false; // a client write executed while timedout (L3)
+aux foreign_interleave: bool = false;      // a foreign op queued between a run's ops (SCR-5)
+aux acct_violation: bool = false;          // drained ops != the run's writes (SCR-5)
+aux pending_overflow: bool = false;        // also_propagate cap exceeded (D1)
+aux eval_propagated: bool = false;         // the EVAL itself was propagated (script.c:323;
+                                           // set nowhere — no Eval op exists)
+aux evicted_running: bool = false;         // eviction targeted the in-flight script (SCR-7;
+                                           // set nowhere — eviction is load-path only,
+                                           // eval.c:568-596, and prepare implies !running)
+aux wf_state: u64 = 0;                     // MULTI/EXEC automaton: 0 outside region,
+aux multi_writes: u64 = 0;                 //   1 inside; writes seen in the open region
+aux wf_violation: bool = false;            // malformed stream (SCR-5)
+
+// ---- procs (design "Procs") --------------------------------------------------------------------
+
+// The model's Mutex is not a Redis lock: Redis is single-threaded and the
+// running script IS the processor — it holds the event loop until the hook
+// yields (script_lua.c:1597-1613) or the run returns (run-to-completion,
+// recon "Lock / partition scheme"; the caller is even protectClient-masked,
+// networking.c:3243-3250). Weak fairness lets the clients' lock re-acquisition
+// starve it (the fairness_probe scenario); strong fairness states what the
+// single-threaded loop already promises.
+fair strong runner;
+
+proc runner {
+    let mut reply: u64 = R_NONE;
+    for _run in 0..RUNS {
+        // ---- T1 prepare (scriptPrepareForRun, script.c:176-301) ----
+        // singleton assert !curr_run_ctx (script.c:177) — structural: this proc
+        // is the only script executor and it is between runs here; flags/repl
+        // init script.c:279-280; ctx installed script.c:298; the outer EVAL's
+        // call() holds execution_nesting >= 1 for the whole run
+        // (server.c:1453-1461). Admission denies (script.c:183-258) collapsed
+        // to "admitted" (omission 6).
+        let mut b: u64 = HOOK_BUDGET;     // count-hook quanta (script_lua.c:1670)
+        let mut aborted: bool = false;
+        lock g = st {
+            g.running = true;
+            g.timedout = false;
+            g.killed = false;
+            g.write_dirty = false;
+            g.nesting += 1;
+            aux {
+                rpc = RPC_RUN;
+                run_writes = 0;
+                killed_replied = false;
+                for k in 0..KEYS { snap[k] = g.data[k]; }
+            }
+        }
+        // ---- script body: <= SCRIPT_STEPS choose steps (the Lua VM, omission 1) ----
+        let mut step: u64 = 0;
+        while step < SCRIPT_STEPS && !aborted {
+            let now_v: u64 = load now_ms;   // D7
+            lock g = st {
+                // hook-return kill check BEFORE any further script step (D3):
+                // script.c:129-130, 153; MASKLINE re-arm script_lua.c:1609
+                if g.killed {
+                    aborted = true;
+                } else {
+                    let c: u64 = choose(0..3);
+                    if c == 1 {
+                        // T2 Write(k): SCRIPT_WRITE_DIRTY set on the write
+                        // COMMAND, before execution (script.c:664-666); the
+                        // dirty inner call() queues itself via alsoPropagateEx
+                        // (server.c:4479; flags from scriptCall script.c:675-681)
+                        let k: usize = choose(0..KEYS);
+                        g.data[k] = 1 - g.data[k];
+                        g.write_dirty = true;
+                        if g.npending < 4 {
+                            g.pending[g.npending] = OP_WRITE_BASE + k as u64;
+                            g.npending += 1;
+                        } else {
+                            aux { pending_overflow = true; }
+                        }
+                        aux { run_writes += 1; }
+                    } else if c == 2 {
+                        // T2 Spin: the count hook fires (script_lua.c:1597-1613
+                        // -> scriptInterrupt script.c:125-155)
+                        if b > 0 {
+                            b -= 1;         // below busy_reply_threshold (script.c:132-134)
+                        } else if !g.timedout {
+                            // T4 timeout entry: enterScriptTimedoutMode
+                            // (script.c:43-50), protectClient (script.c:149 ->
+                            // networking.c:3243-3250), blockingOperationStarts
+                            // snapshot (server.c:1912-1917); the first window
+                            // (script.c:151) is the gap after this region (D3)
+                            g.timedout = true;
+                            g.blk_nesting += 1;
+                            g.blocked_last = now_v + 1;
+                            g.frozen = true;
+                        } else {
+                            // T3 window arm: whileBlockedCron inside
+                            // processEventsWhileBlocked — no-op within the same
+                            // millisecond (server.c:1941-1943), else advance by
+                            // whole quanta (server.c:1944-1948)
+                            if g.blocked_last - 1 < now_v {
+                                let delta: u64 = now_v - (g.blocked_last - 1);
+                                g.cronloops += delta;
+                                g.blocked_last = now_v + 1;
+                            }
+                        }
+                    }
+                    // c == 0: Noop — plain Lua instructions between hook hits
+                    step += 1;
+                }
+            }
+            // the gap to the next region IS the window while `timedout` (D3):
+            // processEventsWhileBlocked, networking.c:5897-5945
+        }
+        // ---- T5/T6 reply + T7 reset (one C call path, D4) ----
+        lock g = st {
+            // final hook-return check: a kill accepted in the last window is
+            // observed before the pcall return (script.c:129-130, 153; the hook
+            // is disarmed only after pcall returns, script_lua.c:1741)
+            if g.killed { aborted = true; }
+            if aborted {
+                // T6: the pcall error path replies (script_lua.c:1708-1738)
+                reply = R_KILLEDERR;
+                aux {
+                    killed_replied = true;
+                    if g.write_dirty { dirty_killed = true; }
+                    for k in 0..KEYS {
+                        if g.data[k] != snap[k] { abort_dirty = true; }
+                    }
+                }
+            } else {
+                // T5: success reply (script_lua.c:1708+)
+                reply = R_OK;
+            }
+            // T7 scriptResetRun (script.c:304-327)
+            if g.timedout {
+                // exitScriptTimedoutMode (script.c:35-41) + unprotectClient
+                // (script.c:312-317 -> networking.c:3252-3262) +
+                // blockingOperationEnds (server.c:1919-1923)
+                g.timedout = false;
+                g.blk_nesting -= 1;
+                if g.blk_nesting == 0 { g.blocked_last = 0; }
+                g.frozen = false;
+            }
+            g.killed = false;
+            g.write_dirty = false;
+            g.running = false;              // curr_run_ctx = NULL (script.c:326)
+            // the EVAL itself is never propagated (preventCommandPropagation,
+            // script.c:323): no Eval op exists in the encoding and the
+            // eval_propagated witness is set nowhere
+            g.nesting -= 1;
+            if g.nesting == 0 {
+                // propagatePendingCommands at outermost unit end
+                // (server.c:4138-4140 via 4616): wrap iff >1 op
+                // (server.c:4082-4098, 4117), drain in queue order
+                // (server.c:4111-4114)
+                aux { if g.npending != run_writes as usize { acct_violation = true; } }
+                if g.npending > 1 {
+                    if g.nlog < LOG_CAP {
+                        g.log[g.nlog] = OP_MULTI;
+                        g.nlog += 1;
+                    }
+                    aux {
+                        if wf_state != 0 { wf_violation = true; }
+                        wf_state = 1;
+                        multi_writes = 0;
+                    }
+                }
+                for i in 0..g.npending {
+                    let op: u64 = g.pending[i];
+                    if g.nlog < LOG_CAP {
+                        g.log[g.nlog] = op;
+                        g.nlog += 1;
+                    }
+                    aux { if wf_state != 0 { multi_writes += 1; } }
+                }
+                if g.npending > 1 {
+                    if g.nlog < LOG_CAP {
+                        g.log[g.nlog] = OP_EXEC;
+                        g.nlog += 1;
+                    }
+                    aux {
+                        if wf_state == 0 { wf_violation = true; }
+                        if multi_writes < 2 { wf_violation = true; }   // wrap iff >1 op
+                        wf_state = 0;
+                    }
+                }
+                g.npending = 0;
+            }
+            aux { rpc = RPC_IDLE; }
+        }
+    }
+}
+
+proc client[j in 0..CLIENTS] {
+    let mut reply: u64 = R_NONE;
+    let mut left: u64 = CLIENT_CMDS;
+    while left > 0 {
+        let mut acted: bool = false;
+        lock g = st {
+            let c: u64 = choose(0..2);
+            if c == 0 {
+                // ---- T8 normal write (server.c:4766+ entry) ----
+                if g.timedout {
+                    if gate_open {
+                        // V3: the busy gate dropped — the write runs inside the
+                        // window, nested (server.c:4138): its op queues into
+                        // server.also_propagate and does NOT drain
+                        // (execution_nesting > 0)
+                        let k: usize = choose(0..KEYS);
+                        g.data[k] = 1 - g.data[k];
+                        g.nesting += 1;
+                        if g.npending > 0 { aux { foreign_interleave = true; } }
+                        if g.npending < 4 {
+                            g.pending[g.npending] = OP_WRITE_BASE + k as u64;
+                            g.npending += 1;
+                        } else {
+                            aux { pending_overflow = true; }
+                        }
+                        g.nesting -= 1;
+                        aux { foreign_write_in_window = true; }
+                        reply = R_OK;
+                        acted = true;
+                    } else {
+                        // busy gate: -BUSY (sloweval variant; scriptIsEval),
+                        // server.c:5101-5113 via isInsideYieldingLongCommand
+                        // (server.c:860-862); no state change
+                        reply = R_BUSY;
+                        acted = true;
+                    }
+                } else if g.running {
+                    // the event loop runs the script to completion or to the
+                    // timeout window; this command waits behind it — transition
+                    // disabled (run-to-completion, recon "Lock / partition")
+                } else {
+                    // no run: execute; a standalone dirty command propagates
+                    // immediately — one op, no MULTI/EXEC wrap
+                    // (server.c:4138-4140, 4117)
+                    let k: usize = choose(0..KEYS);
+                    g.data[k] = 1 - g.data[k];
+                    g.nesting += 1;
+                    g.nesting -= 1;
+                    if g.nlog < LOG_CAP {
+                        g.log[g.nlog] = OP_WRITE_BASE + k as u64;
+                        g.nlog += 1;
+                    }
+                    aux { if wf_state != 0 { multi_writes += 1; } }
+                    reply = R_OK;
+                    acted = true;
+                }
+            } else {
+                // ---- T9 SCRIPT KILL (CMD_ALLOW_BUSY, commands.def:6943) ----
+                if g.timedout {
+                    // scriptKill (script.c:345-374) inside the window; the
+                    // mode-of-kill check (362-371) is constant-true here
+                    if OBEY == 1 {
+                        reply = R_UNKILLABLE;   // master-obeyed (script.c:350-353)
+                        acted = true;
+                    } else if g.write_dirty && !kill_dirty {
+                        reply = R_UNKILLABLE;   // the dirty guard (script.c:354-361)
+                        acted = true;
+                    } else {
+                        g.killed = true;        // script.c:372-373; lands on the
+                        reply = R_OK;           // runner's next region top (D3)
+                        acted = true;
+                    }
+                } else if g.running {
+                    // pre-timeout: the event loop is inside the script; the
+                    // command waits — transition disabled
+                } else {
+                    reply = R_NOTBUSY;          // no run (script.c:346-349)
+                    acted = true;
+                }
+            }
+        }
+        if acted {
+            left -= 1;
+            reply = R_NONE;   // reply drain: consumed (design "client — reply drain")
+        }
+    }
+}
+
+// ---- the clock daemon (design proc 3): the monotone mstime oracle behind IP5 -------------------
+
+proc clockd daemon {
+    loop {
+        let v: u64 = load now_ms;
+        if v < CLOCK_MAX {
+            store now_ms = v + 1;
+        }
+    }
+}
+
+// ---- the invariant ladder (design "Invariant ladder"; declaration order = consumption order) ---
+
+// L1 (design 1, single-runner exclusion): curr_run_ctx exists exactly between
+// prepare and reset (script.c:177, 298, 326; the processCommand assert pair
+// server.c:4766-4774). With one runner proc no second EVAL/FCALL can start;
+// SCRIPT FLUSH / FUNCTION FLUSH are not CMD_ALLOW_BUSY (commands.def:6941,
+// 6761) and stay out of this base model (omission 11).
+invariant singleton_runner: st.running == (rpc == RPC_RUN);
+
+// L2 (design 2, flags monotone within a run): killed is set only inside the
+// window (T9's guard), so killed implies timedout; the flags clear only at
+// reset, so between runs all are clear (script.c:664-666, 43-50, 372-373,
+// 304-327).
+invariant flags_monotone:
+    (!st.killed || st.timedout)
+        && (st.running || (!st.timedout && !st.killed && !st.write_dirty));
+
+// L3 (design 3, busy gate soundness): no client write ever executed inside the
+// window — every non-whitelisted command gets -BUSY and leaves data untouched
+// (server.c:5101-5113). The gate_open variant removes the gate.
+invariant busy_gate: !foreign_write_in_window;
+
+// L4 (design 4, kill only when clean): the dirty guard (script.c:354-361) is
+// the setter's only precondition (from L2 + T9). From 2.
+invariant kill_clean: !st.killed || !st.write_dirty;
+
+// SCR-1 (design 5, final): a run that replies KilledErr leaves data equal to
+// its value at that run's prepare, and never had a write command called (from
+// L2 + L4 + T2 — writes only at Write steps — + D3's observation ordering).
+invariant abort_pristine: !abort_dirty && !dirty_killed;
+
+// SCR-3 (design 6, final): whenever the runner is between runs, the timeout
+// mode is exited exactly paired (script.c:35-41, 43-50), the client
+// unprotected (script.c:312-317), the singleton clear (script.c:326) and the
+// nesting pair balanced (server.c:1912-1923, 1453-1466).
+invariant reset_quiescent:
+    st.running
+        || (!st.timedout && !st.killed && st.blk_nesting == 0
+            && st.blocked_last == 0 && !st.frozen && st.nesting == 0);
+
+// SCR-5 (design 7, final): the drained stream is well-formed — MULTI/EXEC
+// wraps iff >1 op (server.c:4082-4098, 4117), regions closed (4070-4127) — no
+// foreign op sits between a run's queued ops (nesting gate 4138-4140 + busy
+// gate), the drain accounts for exactly the run's writes (script.c:675-681),
+// and the EVAL itself never appears (script.c:323). Automaton runs on every
+// drained op (D1).
+invariant drain_atomic:
+    !wf_violation && wf_state == 0 && !foreign_interleave && !acct_violation
+        && !pending_overflow && !eval_propagated;
+
+// SCR-4 (design 8, final): cronloops never runs ahead of the millisecond
+// clock — the same-millisecond no-op guard (server.c:1941-1943) and the
+// quantum-quantized advance (1944-1948) give cronloops <= blocked_last - 1 <=
+// now_ms (D7); monotone structurally (only +=). The blocked window adds no
+// duplicate fires.
+invariant cron_no_double_fire:
+    st.cronloops <= now_ms && (st.blocked_last == 0 || st.blocked_last - 1 <= now_ms);
+
+// SCR-7 (design 9, final): eviction exists only on the load path
+// (eval.c:568-596), which runs at prepare time when no run exists; the running
+// entry's relink (eval.c:664-668) folds into T1/T7 and its post-run no-touch
+// (eval.c:675-678) is the reset. The witness is set nowhere.
+invariant running_not_evicted: !evicted_running;
+
+// liveness (design): weak fairness + bounded SCRIPT_STEPS + bounded window
+// rounds (CLIENT_CMDS finite, D2) => every run resets and the runner returns;
+// the window cannot starve the runner at these params.
+property run_completes: runner.started() leads_to runner.done();
+
+// ---- expectations (design "Variants with expected verdicts") -------------------------------------
+
+expect [] => pass;
+expect [kill_dirty] => violates kill_clean, abort_pristine;
+    // V2: without the dirty guard (script.c:354-361) a kill lands after a
+    // write — killed with write_dirty breaks kill_clean first, then the abort
+    // replies KilledErr over a mutated dataset; the guard is load-bearing
+expect [gate_open] => violates busy_gate, abort_pristine, drain_atomic;
+    // V3: without the busy gate (server.c:5101-5113) a foreign write runs in
+    // the window and its op queues between the run's own ops (server.c:4138).
+    // abort_pristine breaks too (verified with --every-failure, 140213
+    // states): the foreign window-write does not set the RUN's write_dirty, so
+    // a later SCRIPT KILL is still accepted (script.c:354-361 reads only the
+    // run ctx) and the aborted clean run's data differs from its prepare
+    // snapshot — the gate backs all three stories, not two (the design's V3
+    // row named busy_gate and drain_atomic; the third is a consequence of the
+    // same removed check)

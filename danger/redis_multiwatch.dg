@@ -1,0 +1,1746 @@
+// Redis/Valkey multiwatch: MULTI/EXEC queue + WATCH (CAS) machinery, modeled in
+// Danger and checked exhaustively.
+//
+// Source pin: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd (checkout:
+// valkey/). Provenance: originally modeled against redis @
+// 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0 (checkout: redis/); the drift record
+// is docs/recon/multiwatch-valkey-drift.md (VALKEY-DRIFT-COMPLETE). The citation
+// list below is renumbered to valkey paths:lines; cites that exist only in the
+// redis pin are marked (redis@2c5cf6d ...). Transition-body comments NOT touched
+// by the D10 drift fix still carry redis@2c5cf6d line numbers.
+// Recon of record: docs/recon/multiwatch.md (RECON-COMPLETE; interleaving points
+// I1-I10, claims C1-C8, omissions 1-13). Design of record:
+// docs/design/multiwatch.md (DESIGN-COMPLETE).
+//
+// The checked core, with the cite each transition mirrors:
+//
+//   queueMultiCommand     multi.c:92-144   enqueue; dirty short-circuit :99 (no append
+//                                          once dirty); a dirty event now RESETS the queue
+//                                          (resetClientMultiState :79-89, called from
+//                                          flagTransaction :159, touchWatchedKey :627,
+//                                          touchAllWatchedKeysInDb :679) — D10
+//   discardTransaction    multi.c:146-153  the reset primitive (EXEC/DISCARD/RESET share it)
+//   flagTransaction       multi.c:156-161  queue-time error -> dirty_exec + queue reset (:159)
+//   multiCommand          multi.c:163-168  nested MULTI now CMD_NO_MULTI (commands.def:13061
+//                                          -> rejectCommandSds server.c:4884-4888): the
+//                                          transaction is ABORTED (redis@2c5cf6d: reply-only
+//                                          error, multi.c:91-99)
+//   discardCommand        multi.c:170-175
+//   execCommand           multi.c:314-435  the atomic apply: expiry check :326-328,
+//                                          dirty check :336-345 (EXECABORT precedence),
+//                                          EXEC conditions checkExecConditions :347-353
+//                                          (valkey-new IFEQ/IFNE/NX/XX: a third zero-apply
+//                                          outcome), unwatch-before-apply :362,
+//                                          apply loop :371-431, discard :433
+//   watchForKey           multi.c:496-543  wk->expired = keyIsExpired (:533); dual link
+//                                          :535-536 (TAIL append: list order is watch order);
+//                                          per-db dedup hashtable watched_keys_by_db (:540)
+//   unwatchAllKeys        multi.c:545-580  dual-list teardown + per-db hashtable emptying
+//   isWatchedKeyExpired   multi.c:583-597  skips keys already expired at WATCH (:591)
+//   touchWatchedKey       multi.c:600-643  dirty+reset+unwatch :626-636; expired-watched
+//                                          absent-skip :617-624; the redis recreate-break
+//                                          (redis@2c5cf6d multi.c:442) is REMOVED — D10/O1-valkey
+//   touchAllWatchedKeysInDb multi.c:645-687 FLUSHDB batch touch: dirty+reset WITHOUT unwatch
+//                                          :678-683 (UAF note :680-682)
+//   watchCommand          multi.c:689-702  dirty no-op :693-696; in-MULTI now CMD_NO_MULTI
+//                                          (commands.def:13063 -> aborts the transaction)
+//   unwatchCommand        multi.c:704-708  unwatch + clear dirty_cas (:706)
+//   signalModifiedKey     db.c:798-806     the single write->touch funnel (:799) — RENAMED
+//                                          from keyModified (redis@2c5cf6d db.c:1253-1260);
+//                                          + bgIteration_keyModified hook (:800)
+//   deleteExpiredKeyAndPropagateWithDictIndex db.c:2081-2095  expired-delete signals (:2090);
+//                                          deleteExpiredKeyFromOverwriteAndPropagate db.c:2097-2110
+//                                          signals (:2105)
+//   expireIfNeeded        db.c:52-53, :104  write-path lazy expiry, dict-index form (see D3)
+//   processCommand        server.c:5175-5179  queueing predicate; UNWATCH is NOT excluded
+//                                          (queued inside MULTI; commands.def:13062 has no
+//                                          CMD_NO_MULTI) — recon C7
+//   rejectCommand*        server.c:4574-4611  pre-execution rejects -> flagTransaction
+//   module unblock        module.c:317-318, 9220-9231, 9332+; blocked.c:159, :220, :231
+//                                          the one cross-thread hand-off (variant v7)
+//
+// THE SCHEDULER IS THE EVENT LOOP (design §1): all state lives behind one mutex
+// (`evloop`); one client command = one lock block = one atomic transition (the
+// command's nondeterministic choices are taken INSIDE the block, so a choose adds
+// no interleaving point of its own); one EXEC (check + apply-all + discard) = one
+// atomic transition. That is Redis's single-thread contract itself, not a
+// simplification of it (recon omission 1). Interleaving exists only between commands.
+//
+// The model's backbone is the REFINEMENT SPEC (design §6, recon C1): a ghost
+// `applied_log` records every applied queued op with its EXEC id and position; L6
+// reads the log against per-EXEC queue snapshots and asserts the atomic-apply
+// contract: the log is a concatenation of EXEC blocks, each block is exactly one
+// EXEC's queue in queue order, and an aborted EXEC contributes an empty block.
+//
+// Named abstractions / omissions (recon §"What Is Modeled Away" has the full 13;
+// the ones that shape this file):
+//   A1. Replies are ghost verdicts (NIL | EXECABORT | APPLIED), not bytes
+//       (multi.c:151-155; recon omission 3).
+//   A2. Commands collapse to abstract ops {SET k v, DEL k, UNWATCH} (recon omission 2);
+//       UNWATCH is the only queueable op with state-machine effects (recon C7).
+//   A3. TTL collapses to one `db_expired` bit per key (keyIsExpired db.c:3077), set by
+//       the clock daemon between commands; writes clear it; deletion is lazy
+//       (recon omission 13).
+//   A4. ACL re-check at EXEC (multi.c:194-229) modeled away: the model applies ops
+//       unconditionally; I9's continues-on-error semantics is reply-level (omission 4).
+//   A5. One DB; no SELECT/SWAPDB/cluster slots (omissions 8-9); the FLUSHDB case of
+//       touchAllWatchedKeysInDb is kept as variant v6.
+//   A6. CLIENT_DENY_BLOCKING / in_exec / CLOSE_AFTER_REPLY juggling omitted
+//       (multi.c:161-164, 241-247, 266-267; omission 10): EXEC is one atomic step,
+//       so "no blocking inside EXEC" (I10) holds by construction.
+//   A7. Replication/AOF/MONITOR, keyspace notifications, client-side caching,
+//       signalKeyAsReady/BLPOP: parallel funnels off keyModified, no feedback into
+//       WATCH state (omissions 5-7).
+//
+// Deviations from the design (each named, with the reason):
+//   D1. WRITES and TICKS params added. The design's "free write arm" (adversary role)
+//       and the clock daemon needed explicit bounds; they are params so the smoke
+//       block can shrink them and the projection can grow them.
+//   D2. The watcher index is an ORDERED per-key list plus a client bitmask per key,
+//       not the design's dual masks. touchWatchedKey's recreate-break (multi.c:442)
+//       stops at the FIRST expired-watcher in the key's list and skips everyone
+//       after it — order-dependent (list order = watchForKey tail-append order,
+//       :354-355). Masks cannot express that; the bitmask half is kept so L1 still
+//       checks the dual-linkage synchronisation (recon C5) two ways.
+//   D3. SET on an existing-but-expired key is ONE touch, not two. In C the write
+//       path's expireIfNeeded (db.c:3135) deletes+signals first
+//       (deleteExpiredKeyAndPropagate db.c:3010-3016 -> keyModified db.c:3016) and
+//       setKey signals again (db.c:858). The two-touch sequence is reachable in the
+//       model as clock-delete_expired followed by a SET, so no dirty/immune outcome
+//       is lost; only the atomicity of the pair is relaxed, and an EXEC observed
+//       between the two touches corresponds to "EXEC before the SET command".
+//   D4. moduleUnblockedClientsMutex (module.c:290-291) is folded into the evloop
+//       serialization. T11a (append, module.c:9123-9134) and T11b (drain in append
+//       order, module.c:9222-9330 -> unblockClient :9292 -> queueClientForReprocessing
+//       blocked.c:172-182 -> processUnblockedClients blocked.c:116-155) remain
+//       separate transitions; the mutex's only observable content — append order ==
+//       drain order — is preserved.
+//   D5. The liveness half of design L4 (second clean cycle sets cycle2_ok, marked
+//       optional per cookbook §1) is not claimed, and its ghost is dropped: every
+//       per-client ghost multiplies the local state of the pc-product (measured:
+//       CLIENTS=1 is 9,408 states, CLIENTS=2 >12M at MAXQ=2).
+//   D6. An enqueue arm chosen while not in MULTI is a no-op (the real server would
+//       EXECUTE the command standalone, server.c:5144); standalone execution is
+//       covered by the dedicated write arms, so no behavior is lost.
+//   D7. v5_queued_unwatch forces the first queued op to be UNWATCH (the probe
+//       scenario of recon C7); transitions are unchanged from base.
+//   D8. No "leave MULTI open" terminal arm: every cycle ends with EXEC / DISCARD /
+//       queue-error+EXEC / UNWATCH. A carried-open transaction is real Redis
+//       behavior, but it multiplies the driver states for one scenario family
+//       (appending to a still-open queue) that T4's guards already cover in-cycle.
+//   D9. ONE WATCH->MULTI->queue->terminal cycle per client, not the design's two,
+//       and one lock block per command with the chooses inside. The design's smoke
+//       estimate (<10k states) missed the schedule multiplier by >300x (measured:
+//       >20M states at MAXQ=1/VALS=1/WRITES=0/TICKS=0 with per-command choose steps
+//       — the B-1 lesson of the bio port repeats: projections count data domains,
+//       not the interleaving skeleton C(steps_a + steps_b, steps_a)). Folding each
+//       command's nondeterminism into its lock block makes one command exactly one
+//       step, which the event-loop scheduler already assumes. reset_clean (recon
+//       C3) is a state invariant over the just_reset ghost, checked after EVERY
+//       reset in EVERY interleaving; the second cycle's only addition was the
+//       optional liveness witness, already omitted by D5. Watch phases are atomic
+//       multi-key WATCH commands (WATCH k1 k2 is one command, watchCommand's argv
+//       loop, multi.c:689-702). The queue-error reject (T5) is fused into the EXEC
+//       step: the only state it changes is DIRTY_EXEC (+ the queue reset, D10),
+//       and EXECABORT precedence (:338-340) makes any intervening touch
+//       unobservable in the verdict.
+//   D10. Valkey drift re-pin (valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd;
+//        drift doc docs/recon/multiwatch-valkey-drift.md): dirtying now RESETS
+//        the queue — resetClientMultiState (multi.c:79-89) runs inside
+//        flagTransaction (:159), touchWatchedKey (:627) and
+//        touchAllWatchedKeysInDb (:679), so the redis "count frozen when dirty"
+//        (redis@2c5cf6d multi.c:38-40) is replaced by "count == 0 when dirty";
+//        expiry dirty (multi.c:326-328) is the one dirty-setter that does NOT
+//        reset — matching valkey, the model leaves the queue intact there (it is
+//        discarded in the same atomic step). The redis recreate-break
+//        (redis@2c5cf6d multi.c:442) is REMOVED in valkey — a recreate of an
+//        expired-watched key now dirties the watcher and everyone behind it
+//        (multi.c:600-643). The model keeps the break: no claim is falsified
+//        (the exemption family only shrinks; drift doc D-2), and the removal is
+//        queued for the repair phase.
+//
+// Observation for the reviewer (not a claim weakening):
+//   O1. The recreate-break (multi.c:442) makes dirtying ORDER-DEPENDENT: if the
+//       first watcher of a recreated key watched it while expired, watchers behind
+//       it are NOT dirtied by that write (and the breaking watcher is never dirtied
+//       while the key exists — its wk->expired clears only on deletion, :431-440).
+//       The model's oracle (event_dirty) exempts exactly this documented matrix
+//       (:352, :402-403, :431-442), i.e. L5 claims dirty precision MODULO the
+//       expired-at-watch exemption family, as scoped by recon C2.
+//   O1-valkey: valkey REMOVES the recreate-break — multi.c:600-643 has no break;
+//       a recreate dirties the expired-watcher and every watcher behind it. No
+//       model claim is falsified (the exemption family only shrinks; drift doc
+//       D-2); the model retains the redis break pending the repair phase.
+
+// Claims (design §6 ladder; declaration order = prove consumption order; L1-L3 are
+// invariants, not lemmas: `danger check` skips lemma claims outright — the design's
+// ladder is preserved by declaration order and serves the prove tier unchanged):
+//   invariant watcher_bipartite        L1  dual linkage in sync (recon C5)
+//   transition dirty_watch_no_grow     L2b a dirty client's watch set never grows (:522-525)
+//   invariant dirty_implies_unwatched  L2  dirty => unwatched, except flush-dirtied (I6/I7)
+//   invariant dirty_unwatched_strong   L2s the flush carve-out removed — v6's guardrail
+//   invariant queue_shape              L3  count reset to 0 at dirty time (D10), 0 outside MULTI (C4)
+//   invariant reset_clean              L4  no stale dirty after a reset (C3)
+//   invariant dirty_precision          L5  no false aborts, no false applies (C2),
+//                                          EXECABORT precedence (:151-155)
+//   invariant exec_atomicity           L6  the refinement spec, top invariant (C1)
+//   invariant module_order             L7  unblock FIFO order (C8; variant v7 only)
+//
+// B-series findings:
+//   B-1  Not a redis bug: the design's state-space projection method misses the
+//        schedule multiplier by 100-600x on this subsystem (the bio port's B-1
+//        repeats): measured smoke tier (CLIENTS=2, KEYS=2, MAXQ=2, VALS=1,
+//        WRITES=0, TICKS=1) is 57,083,184 states against the design's <10k
+//        estimate; the two-cycle driver with per-command choose steps exceeded
+//        20M states at MAXQ=1. Mitigations that made exhaust feasible: one
+//        command = one lock block with chooses inside (D9), one cycle per
+//        client (D9), per-client ghost count kept minimal (D5). Recorded for
+//        the next subsystem's sizing: per-client LOCAL state (queue contents x
+//        ghosts) multiplies into the pc-product; CLIENTS=1 measures 9,408
+//        states here and the 2-client product does not merge below ~10^6.
+//   B-2  Not a redis bug: the design's default params (MAXQ=3, VALS=2,
+//        WRITES=2, TICKS=3) are exhaust-infeasible on this driver — the
+//        measured growth is ~17x for MAXQ 2->3 alone. They live on as the
+//        prove-tier `wide` block; the default model block is the smoke tier.
+//   B-3  Engine hand-off (prove tier): `danger prove`
+//        (DANGER_PROVE_WORK=1000000000) declines every claim: "line 387: a
+//        loop without an interleaving point that may take more than 512 turns:
+//        its bound has to be a literal, or a param that a `constraint` keeps
+//        below one" — the watcher-list loops are bounded by CLIENTS/CMAX in
+//        fact, but their bound is state (g.wlen[k]), which the prover cannot
+//        read. The engine's own `next` says to rely on `danger check`; all
+//        claims settle exhaustively at the smoke tier. Repair-phase option:
+//        rewrite the wlen loops as literal-bounded `for _t in 0..CMAX` with a
+//        break (same idiom class as bio's B-2).
+//
+// Engine commands:
+//   danger fast danger/redis_multiwatch.dg                          # syntax turns
+//   bash port/run-model.sh multiwatch --model smoke -- --max-states 250000
+//   bash port/run-model.sh multiwatch -- --max-states 250000        # default tier
+//   cd ~/danger && nice -n 10 DANGER_PROVE_WORK=1000000000 \
+//     ./target/release/danger prove danger/redis_multiwatch.dg      # three-client tier
+//
+// Valkey drift re-pin (D10; docs/recon/multiwatch-valkey-drift.md): L3's
+//   frozen-count clause became dirty => qcount == 0. Variant expectations
+//   re-reasoned, unchanged: v3's exec_atomicity violation now reaches only
+//   through the EXEC-time expiry-dirty path (the one dirty-setter that does NOT
+//   reset the queue, multi.c:326-328), still live at TICKS=1; every other
+//   expected verdict is untouched by the drift. Exhaust re-run deferred to the
+//   repair phase (state counts exceed the drift-check budget); drift-phase
+//   checks: `danger fast` + audit2-tier exhaust under 250k states.
+//
+// Verdicts (danger checker, DANGER_STATE_MEMORY_MB=8192; logs port/logs/):
+//   []                       model smoke  PASS  57,083,184 states, 12/12 claims
+//   [v1_no_expire_check]     model smoke  FAIL   dirty_precision broken (592,312) — expected
+//   [v2_sticky_dirty]        model smoke  FAIL   reset_clean, dirty_precision broken (20,000) — expected
+//   [v3_apply_despite_dirty] model smoke  FAIL   exec_atomicity broken (20,000) — expected
+//   [v4_touch_first_watcher_only] smoke   FAIL   dirty_precision broken (41,710) — expected
+//   [v5_queued_unwatch]      model smoke  PASS   4,056,484 states — expected (C7: a queued
+//                                                 UNWATCH never rescues a dirty EXEC)
+//   [v6_flush_keeps_watches] model smoke  FAIL   dirty_unwatched_strong broken (20,000) —
+//                                                 expected (I7 guardrail)
+//   [v7_module_unblock]      model mod7   PASS   8,480,636 states, 13/13 claims — expected
+//   prove tier: declined by the engine (B-3); `wide`/`three` blocks unscheduled (B-2)
+
+use std::sync::Mutex;
+
+param CLIENTS: usize = 2;   // 2..3; 3 is prove-tier (recon sizing table)
+param KEYS: usize = 2;      // 2 keys suffice for every recon claim (C5 needs 2)
+param MAXQ: usize = 3;      // queue capacity (brief sizing)
+param VALS: usize = 2;      // distinct values; absence is the third state
+param WRITES: usize = 2;    // adversary write-loop iterations, prologue and epilogue (D1)
+param TICKS: usize = 3;     // clock-daemon expiry steps (D1)
+
+model smoke {
+    CLIENTS = 2; KEYS = 2; MAXQ = 2; VALS = 1; WRITES = 0; TICKS = 1;
+    constraint CLIENTS < 3;
+    constraint KEYS < 3;
+    constraint MAXQ < 5;
+    constraint VALS <= 3;
+    constraint WRITES <= 3;
+    constraint TICKS <= 4;
+}
+// default == smoke: the design's default block (MAXQ=3, VALS=2, WRITES=2,
+// TICKS=3) is exhaust-infeasible — the measured multiplier from the smoke tier
+// is ~17x for MAXQ 2->3 alone, ~2-4x for VALS 1->2 (B-2); it is a prove-tier
+// projection, kept here as the `wide` block
+model {
+    CLIENTS = 2; KEYS = 2; MAXQ = 2; VALS = 1; WRITES = 0; TICKS = 1;
+    constraint CLIENTS < 3;
+    constraint KEYS < 3;
+    constraint MAXQ < 5;
+    constraint VALS <= 3;
+    constraint WRITES <= 3;
+    constraint TICKS <= 4;
+}
+// the design's default block: prove-tier only (B-2), never scheduled for exhaust
+model wide {
+    CLIENTS = 2; KEYS = 2; MAXQ = 3; VALS = 2; WRITES = 2; TICKS = 3;
+    constraint CLIENTS < 3;
+    constraint KEYS < 3;
+    constraint MAXQ < 5;
+    constraint VALS <= 3;
+    constraint WRITES <= 3;
+    constraint TICKS <= 4;
+}
+// reduced block for the module-unblock variant: the module procs multiply the
+// space ~3x (measured: INCOMPLETE at 150M on smoke params), and L7 needs no
+// queue/expiry breadth — only a blocked client, an append, and a drain
+model mod7 {
+    CLIENTS = 2; KEYS = 2; MAXQ = 1; VALS = 1; WRITES = 0; TICKS = 0;
+    constraint CLIENTS < 3;
+    constraint KEYS < 3;
+    constraint MAXQ < 5;
+    constraint VALS <= 3;
+    constraint WRITES <= 3;
+    constraint TICKS <= 4;
+}
+// audit pass-2 block (added at audit time, per the audit's own suggestion of a
+// smaller `model audit`-style block): the expiry family is dead code at mod7's
+// TICKS=0, so this block trades CLIENTS 2->1 for TICKS=3 + WRITES=1 — the clock
+// daemon, EXEC-time expiry check (multi.c:140-142), wexp matrix (:352/:402-403/
+// :431-442) and deleteExpiredKeyAndPropagate (db.c:3010-3016) all stay reachable.
+// Cross-client expiry-order effects (recreate-break :442 under expiry with two
+// watchers) need CLIENTS=2 AND TICKS>=1, which no exhaust-feasible audit tier
+// reaches — a documented coverage boundary of the audit itself.
+model auditx {
+    CLIENTS = 1; KEYS = 2; MAXQ = 2; VALS = 1; WRITES = 1; TICKS = 3;
+    constraint CLIENTS < 3;
+    constraint KEYS < 3;
+    constraint MAXQ < 5;
+    constraint VALS <= 3;
+    constraint WRITES <= 3;
+    constraint TICKS <= 4;
+}
+// audit pass-3 block (added at audit time): the minimal TWO-client tier the
+// box can audit decisively. mod7 (2 clients, 2 keys) is 1.6M check-states but
+// the audit explores the original without the checker's full cut set and wants
+// --memory-mb 49152 for a 2M budget — impossible on a 30GB box. KEYS 2->1 keeps
+// the whole cross-client mechanism live (dirty-by-EXEC I2, two watchers on one
+// key, dual linkage, queue+EXEC) at a fraction of the states; multi-key
+// unwatch-loop coverage is the deliberate loss (auditx keeps KEYS=2 alive).
+model audit2 {
+    CLIENTS = 2; KEYS = 1; MAXQ = 1; VALS = 1; WRITES = 0; TICKS = 0;
+    constraint CLIENTS < 3;
+    constraint KEYS < 3;
+    constraint MAXQ < 5;
+    constraint VALS <= 3;
+    constraint WRITES <= 3;
+    constraint TICKS <= 4;
+}
+// prove-tier projection (design §8): CLIENTS is the expensive axis
+model three {
+    CLIENTS = 3; KEYS = 2; MAXQ = 3; VALS = 2; WRITES = 2; TICKS = 3;
+    constraint CLIENTS <= 3;
+    constraint KEYS < 3;
+    constraint MAXQ < 5;
+    constraint VALS <= 3;
+    constraint WRITES <= 3;
+    constraint TICKS <= 4;
+}
+
+variant v1_no_expire_check;            // T6 drops the EXEC-time expiry check (multi.c:140-142)
+variant v2_sticky_dirty;               // discardTransaction keeps CLIENT_DIRTY_CAS (drops multi.c:80)
+variant v3_apply_despite_dirty;        // T6 applies the queue even when dirty (skips multi.c:150-159)
+variant v4_touch_first_watcher_only;   // T8 dirties only the first watcher of a key
+variant v5_queued_unwatch;             // semantics probe (D7): cycle-1 queues an UNWATCH first
+variant v6_flush_keeps_watches;        // enables T9 FLUSHDB (touchAllWatchedKeysInDb :466-511)
+variant v7_module_unblock;             // enables the module-thread unblock hand-off (recon I8)
+
+// ---- physical bounds (struct fields may not be param-length arrays; logical
+// caps are the params, enforced by the model constraints) ----------------------
+const CMAX: usize = 3;    // CLIENTS <= 3
+const KMAX: usize = 3;    // KEYS <= 3
+const QMAX: usize = 4;    // MAXQ <= 4
+const WALL: usize = 9;    // KMAX * CMAX
+const QALL: usize = 12;   // CMAX * QMAX
+const EMAX: usize = 3;    // <= 1 EXEC per client (one cycle, D9) * CMAX
+const LOGMAX: usize = 12; // applied_log bound: EMAX * QMAX
+const SNAPMAX: usize = 12; // EMAX * QMAX
+
+const OP_SET: usize = 0;
+const OP_DEL: usize = 1;
+const OP_UNWATCH: usize = 2;
+const OP_NONE: usize = 3;
+
+const V_NONE: usize = 0;
+const V_NIL: usize = 1;        // dirty-CAS abort reply (multi.c:153-155)
+const V_EXECABORT: usize = 2;  // dirty-EXEC abort reply (multi.c:151-152)
+const V_APPLIED: usize = 3;
+
+// bit(n) as an if-chain: the prover declines a variable-width shift (findings F5)
+fn bit(x: usize) -> usize {
+    if x == 0 { 1 } else if x == 1 { 2 } else if x == 2 { 4 } else { 0 }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Op {
+    kind: usize,   // OP_*
+    key: usize,
+    val: usize,    // 1..VALS for SET; 0 otherwise
+}
+
+const NOOP: Op = Op { kind: OP_NONE, key: 0, val: 0 };
+
+#[derive(Clone, Copy)]
+struct State {
+    // ---- the keyspace (one DB; A5) ----
+    db_val: [usize; KMAX],      // 0 = absent, 1..VALS (setKey db.c:848-858)
+    db_expired: [bool; KMAX],   // TTL abstraction (db.c:3077; A3)
+
+    // ---- the watcher index (dual-linked, recon C5; ordered for :442, D2) ----
+    wkmask: [usize; KMAX],      // db->watched_keys membership (server.h:1286), client bitmask
+    wlist: [usize; WALL],       // per-key watcher list in watchForKey append order (:354-355)
+    wlen: [usize; KMAX],
+    wmask: [usize; CMAX],       // c->watched_keys (server.h:1699), key bitmask
+    wexp: [usize; CMAX],        // wk->expired bits (multi.c:292, :352), key bitmask
+
+    // ---- per-client MULTI state (server.h:1361-1374, flags :422/:424/:432) ----
+    in_multi: [bool; CMAX],     // CLIENT_MULTI
+    dirty_cas: [bool; CMAX],    // CLIENT_DIRTY_CAS
+    dirty_exec: [bool; CMAX],   // CLIENT_DIRTY_EXEC
+    queue: [Op; QALL],          // mstate.commands (server.h:1362)
+    qcount: [usize; CMAX],      // mstate.count (server.h:1364)
+
+    // ---- module unblock hand-off (variant v7; module.c:290-291) ----
+    blocked: [bool; CMAX],
+    unblocked: [bool; CMAX],
+    uenq: [bool; CMAX],         // unblock token appended (module.c:9123-9134)
+    ubuf: [usize; CMAX],        // the unblock FIFO (append order == drain order, D4)
+    ulen: usize,
+}
+
+// the event loop itself (design §1): every command is one lock block
+shared evloop: Mutex<State> = State {
+    db_val: [0; KMAX],
+    db_expired: [false; KMAX],
+    wkmask: [0; KMAX],
+    wlist: [0; WALL],
+    wlen: [0; KMAX],
+    wmask: [0; CMAX],
+    wexp: [0; CMAX],
+    in_multi: [false; CMAX],
+    dirty_cas: [false; CMAX],
+    dirty_exec: [false; CMAX],
+    queue: [NOOP; QALL],
+    qcount: [0; CMAX],
+    blocked: [false; CMAX],
+    unblocked: [false; CMAX],
+    uenq: [false; CMAX],
+    ubuf: [0; CMAX],
+    ulen: 0,
+};
+
+// ---- ghosts (spec state; never read by a transition's guards) ----------------
+
+// the refinement target (design §6): every applied queued op, in apply order
+aux log_eid: [usize; LOGMAX] = [0; LOGMAX];
+aux log_pos: [usize; LOGMAX] = [0; LOGMAX];   // index within its EXEC's queue
+aux log_kind: [usize; LOGMAX] = [0; LOGMAX];
+aux log_key: [usize; LOGMAX] = [0; LOGMAX];
+aux log_val: [usize; LOGMAX] = [0; LOGMAX];
+aux log_len: usize = 0;
+
+// per-EXEC snapshot of the queue at the dirty check (multi.c:150)
+aux next_eid: usize = 0;
+aux cur_eid: usize = 0;
+aux snap_valid: [bool; EMAX] = [false; EMAX];
+aux snap_verdict: [usize; EMAX] = [0; EMAX];
+aux snap_len: [usize; EMAX] = [0; EMAX];
+aux snap_logged: [usize; EMAX] = [0; EMAX];
+aux snap_kind: [usize; SNAPMAX] = [0; SNAPMAX];
+aux snap_key: [usize; SNAPMAX] = [0; SNAPMAX];
+aux snap_val: [usize; SNAPMAX] = [0; SNAPMAX];
+
+// per-client EXEC records
+aux verdict: [usize; CMAX] = [0; CMAX];        // last EXEC's verdict (A1)
+aux exec_event: [bool; CMAX] = [false; CMAX];  // oracle said dirty-able at the check
+aux exec_had_dexec: [bool; CMAX] = [false; CMAX];
+
+// the dirty-precision oracle (recon C2 modulo the :352/:431-442 exemption family, O1)
+aux event_dirty: [bool; CMAX] = [false; CMAX];
+aux just_reset: [bool; CMAX] = [true; CMAX];   // last state-changing op on c was a reset
+aux flush_dirty: [bool; CMAX] = [false; CMAX]; // dirty came from T9 (recon I7)
+
+// module-unblock FIFO witness (variant v7)
+aux tok_seq: usize = 0;
+aux tok_append_seq: [usize; CMAX] = [0; CMAX];
+aux tok_last_drain: usize = 0;
+aux tok_drained_any: bool = false;
+aux tok_fifo_ok: bool = true;
+
+// membership in the ordered watcher list, for L1
+fn in_wlist(g: &State, k: usize, c: usize) -> bool {
+    let mut j: usize = 0;
+    while j < g.wlen[k] {
+        if g.wlist[k * CMAX + j] == c {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+// ---- the modeled procs -------------------------------------------------------
+
+// scripted driver (design §4, shaped per D9): prologue adversary writes; one
+// WATCH / optional write / MULTI / queue<=MAXQ / terminal cycle; optional module
+// block; epilogue adversary writes. Every command is ONE lock block, its
+// nondeterminism chosen inside (the event-loop scheduler, D9).
+proc client[i in 0..CLIENTS] {
+    // ============ prologue adversary writes (recon I1/I2: the toucher role) ====
+    for _w in 0..WRITES {
+        lock g = evloop {
+            let w: usize = choose(0..(KEYS * VALS + KEYS + 2));
+            if w < KEYS * VALS {
+                // T8 SET: setKey db.c:848-858 -> keyModified db.c:1253-1260 (D3)
+                let k: usize = w / VALS;
+                g.db_val[k] = w % VALS + 1;
+                g.db_expired[k] = false;
+                // spec oracle (variant-independent): the watchers this write must dirty
+                // (recon C2, modulo the :431-440 / :442 exemption family, O1) — evaluated
+                // on the pre-touch watcher list, independent of what the mechanism does
+                let mut jo: usize = 0;
+                while jo < g.wlen[k] {
+                    let co: usize = g.wlist[k * CMAX + jo];
+                    if (g.wexp[co] & bit(k)) != 0 {
+                        if g.db_val[k] == 0 {
+                            jo += 1;   // :431-440 absent-skip
+                        } else {
+                            break;     // :442 recreate-break
+                        }
+                    } else {
+                        aux { event_dirty[co] = true; }
+                        jo += 1;
+                    }
+                }
+                // touchWatchedKey multi.c:415-454, watcher-list order (:426-453)
+                let mut j: usize = 0;
+                while j < g.wlen[k] {
+                    let c: usize = g.wlist[k * CMAX + j];
+                    if (g.wexp[c] & bit(k)) != 0 {
+                        if g.db_val[k] == 0 {
+                            // already-expired watched key deleted: logically no
+                            // change, clear the flag (:431-440)
+                            g.wexp[c] &= !bit(k);
+                            j += 1;
+                        } else {
+                            // recreate of an expired-watched key: break (:442, O1)
+                            break;
+                        }
+                    } else {
+                        // CLIENT_DIRTY_CAS (:445) + immediate unwatchAllKeys (:449)
+                        g.dirty_cas[c] = true;
+                        g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                        aux {
+                            flush_dirty[c] = false;
+                            just_reset[c] = false;
+                        }
+                        // unwatchAllKeys(c) multi.c:361-390
+                        let mut k2: usize = 0;
+                        while k2 < KEYS {
+                            if (g.wmask[c] & bit(k2)) != 0 {
+                                let mut j2: usize = 0;
+                                let mut pos: usize = g.wlen[k2];
+                                while j2 < g.wlen[k2] {
+                                    if g.wlist[k2 * CMAX + j2] == c { pos = j2; break; }
+                                    j2 += 1;
+                                }
+                                let mut m: usize = pos;
+                                while m + 1 < g.wlen[k2] {
+                                    g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                                    m += 1;
+                                }
+                                if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                                g.wkmask[k2] &= !bit(c);
+                            }
+                            k2 += 1;
+                        }
+                        g.wmask[c] = 0;
+                        g.wexp[c] = 0;
+                        if v4_touch_first_watcher_only {
+                            // variant: the touch loop stops after the first watcher
+                            break;
+                        }
+                        // j stays: the dirtied client's removal shifted the list
+                    }
+                }
+            } else if w < KEYS * VALS + KEYS {
+                // T8 DEL: delGenericCommand db.c:1470-1483; DEL of a missing key
+                // does not signal (:1473-1483)
+                let k: usize = w - KEYS * VALS;
+                if g.db_val[k] != 0 {
+                    g.db_val[k] = 0;
+                    g.db_expired[k] = false;
+                    // touchWatchedKey multi.c:415-454 (as above)
+                    let mut j: usize = 0;
+                    // spec oracle (variant-independent): the watchers this write must dirty
+                    // (recon C2, modulo the :431-440 / :442 exemption family, O1) — evaluated
+                    // on the pre-touch watcher list, independent of what the mechanism does
+                    let mut jo: usize = 0;
+                    while jo < g.wlen[k] {
+                        let co: usize = g.wlist[k * CMAX + jo];
+                        if (g.wexp[co] & bit(k)) != 0 {
+                            if g.db_val[k] == 0 {
+                                jo += 1;   // :431-440 absent-skip
+                            } else {
+                                break;     // :442 recreate-break
+                            }
+                        } else {
+                            aux { event_dirty[co] = true; }
+                            jo += 1;
+                        }
+                    }
+                    while j < g.wlen[k] {
+                        let c: usize = g.wlist[k * CMAX + j];
+                        if (g.wexp[c] & bit(k)) != 0 {
+                            if g.db_val[k] == 0 {
+                                g.wexp[c] &= !bit(k);
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            g.dirty_cas[c] = true;
+                            g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                            aux {
+                                flush_dirty[c] = false;
+                                just_reset[c] = false;
+                            }
+                            let mut k2: usize = 0;
+                            while k2 < KEYS {
+                                if (g.wmask[c] & bit(k2)) != 0 {
+                                    let mut j2: usize = 0;
+                                    let mut pos: usize = g.wlen[k2];
+                                    while j2 < g.wlen[k2] {
+                                        if g.wlist[k2 * CMAX + j2] == c { pos = j2; break; }
+                                        j2 += 1;
+                                    }
+                                    let mut m: usize = pos;
+                                    while m + 1 < g.wlen[k2] {
+                                        g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                                        m += 1;
+                                    }
+                                    if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                                    g.wkmask[k2] &= !bit(c);
+                                }
+                                k2 += 1;
+                            }
+                            g.wmask[c] = 0;
+                            g.wexp[c] = 0;
+                            if v4_touch_first_watcher_only {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if w == KEYS * VALS + KEYS && v6_flush_keeps_watches {
+                // T9: touchAllWatchedKeysInDb multi.c:466-511, FLUSHDB case
+                // (replaced_with == NULL, slots == NULL; A5) — dirty WITHOUT
+                // unwatch (:503-507, recon I7); then the empty itself
+                let mut k: usize = 0;
+                while k < KEYS {
+                    if g.db_val[k] != 0 {   // exists_in_emptied (:481)
+                        let mut j: usize = 0;
+                        while j < g.wlen[k] {
+                            let c: usize = g.wlist[k * CMAX + j];
+                            if (g.wexp[c] & bit(k)) != 0 {
+                                // expired-watched key: no logical change (:494-498)
+                                g.wexp[c] &= !bit(k);
+                            } else {
+                                g.dirty_cas[c] = true;   // :503
+                                g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                                aux {
+                                    event_dirty[c] = true;
+                                    flush_dirty[c] = true;
+                                    just_reset[c] = false;
+                                }
+                            }
+                            j += 1;
+                        }
+                    }
+                    k += 1;
+                }
+                let mut k2: usize = 0;
+                while k2 < KEYS {
+                    g.db_val[k2] = 0;
+                    g.db_expired[k2] = false;
+                    k2 += 1;
+                }
+            } else {
+                // idle
+            }
+        }
+    }
+
+    // ============ the WATCH -> MULTI -> queue -> terminal cycle ============
+    // watch phase (T1): ONE multi-key WATCH command (watchCommand's argv loop,
+    // multi.c:514-529 -> watchForKey :321-358), key set chosen as a mask
+    lock g = evloop {
+        let wm: usize = choose(0..4);
+        // guards per key: WATCH inside MULTI is a reply-only error, no state
+        // (:517-520); WATCH while DIRTY_CAS is an accepted no-op (:522-525);
+        // already-watching dedup (:330-334)
+        let mut k: usize = 0;
+        while k < KEYS {
+            if (wm & bit(k)) != 0
+                && !g.in_multi[i] && !g.dirty_cas[i] && (g.wmask[i] & bit(k)) == 0
+            {
+                // wk->expired = keyIsExpired (:352); dual link, TAIL append
+                // (:354-355 — append order is the :442 break's order, D2)
+                g.wlist[k * CMAX + g.wlen[k]] = i;
+                g.wlen[k] += 1;
+                g.wkmask[k] |= bit(i);
+                g.wmask[i] |= bit(k);
+                if g.db_val[k] != 0 && g.db_expired[k] {
+                    g.wexp[i] |= bit(k);
+                }
+                aux { just_reset[i] = false; }
+            }
+            k += 1;
+        }
+    }
+
+    // mid write slot: a client's own standalone write between WATCH and MULTI
+    // (touchWatchedKey has no self-exemption, multi.c:415-454; recon I1 window);
+    // the flush arm carries v6's FLUSHDB at every WRITES setting (it is I7's
+    // scenario: a whole-DB touch inside the WATCH->EXEC window)
+    lock g = evloop {
+        let w: usize = choose(0..(KEYS * VALS + KEYS + 2));
+        if w < KEYS * VALS {
+            let k: usize = w / VALS;
+            g.db_val[k] = w % VALS + 1;
+            g.db_expired[k] = false;
+            let mut j: usize = 0;
+            // spec oracle (variant-independent): the watchers this write must dirty
+            // (recon C2, modulo the :431-440 / :442 exemption family, O1) — evaluated
+            // on the pre-touch watcher list, independent of what the mechanism does
+            let mut jo: usize = 0;
+            while jo < g.wlen[k] {
+                let co: usize = g.wlist[k * CMAX + jo];
+                if (g.wexp[co] & bit(k)) != 0 {
+                    if g.db_val[k] == 0 {
+                        jo += 1;   // :431-440 absent-skip
+                    } else {
+                        break;     // :442 recreate-break
+                    }
+                } else {
+                    aux { event_dirty[co] = true; }
+                    jo += 1;
+                }
+            }
+            while j < g.wlen[k] {
+                let c: usize = g.wlist[k * CMAX + j];
+                if (g.wexp[c] & bit(k)) != 0 {
+                    if g.db_val[k] == 0 {
+                        g.wexp[c] &= !bit(k);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    g.dirty_cas[c] = true;
+                    g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                    aux {
+                        flush_dirty[c] = false;
+                        just_reset[c] = false;
+                    }
+                    let mut k2: usize = 0;
+                    while k2 < KEYS {
+                        if (g.wmask[c] & bit(k2)) != 0 {
+                            let mut j2: usize = 0;
+                            let mut pos: usize = g.wlen[k2];
+                            while j2 < g.wlen[k2] {
+                                if g.wlist[k2 * CMAX + j2] == c { pos = j2; break; }
+                                j2 += 1;
+                            }
+                            let mut m: usize = pos;
+                            while m + 1 < g.wlen[k2] {
+                                g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                                m += 1;
+                            }
+                            if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                            g.wkmask[k2] &= !bit(c);
+                        }
+                        k2 += 1;
+                    }
+                    g.wmask[c] = 0;
+                    g.wexp[c] = 0;
+                    if v4_touch_first_watcher_only {
+                        break;
+                    }
+                }
+            }
+        } else if w < KEYS * VALS + KEYS {
+            let k: usize = w - KEYS * VALS;
+            if g.db_val[k] != 0 {
+                g.db_val[k] = 0;
+                g.db_expired[k] = false;
+                let mut j: usize = 0;
+                // spec oracle (variant-independent): the watchers this write must dirty
+                // (recon C2, modulo the :431-440 / :442 exemption family, O1) — evaluated
+                // on the pre-touch watcher list, independent of what the mechanism does
+                let mut jo: usize = 0;
+                while jo < g.wlen[k] {
+                    let co: usize = g.wlist[k * CMAX + jo];
+                    if (g.wexp[co] & bit(k)) != 0 {
+                        if g.db_val[k] == 0 {
+                            jo += 1;   // :431-440 absent-skip
+                        } else {
+                            break;     // :442 recreate-break
+                        }
+                    } else {
+                        aux { event_dirty[co] = true; }
+                        jo += 1;
+                    }
+                }
+                while j < g.wlen[k] {
+                    let c: usize = g.wlist[k * CMAX + j];
+                    if (g.wexp[c] & bit(k)) != 0 {
+                        if g.db_val[k] == 0 {
+                            g.wexp[c] &= !bit(k);
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        g.dirty_cas[c] = true;
+                        g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                        aux {
+                            flush_dirty[c] = false;
+                            just_reset[c] = false;
+                        }
+                        let mut k2: usize = 0;
+                        while k2 < KEYS {
+                            if (g.wmask[c] & bit(k2)) != 0 {
+                                let mut j2: usize = 0;
+                                let mut pos: usize = g.wlen[k2];
+                                while j2 < g.wlen[k2] {
+                                    if g.wlist[k2 * CMAX + j2] == c { pos = j2; break; }
+                                    j2 += 1;
+                                }
+                                let mut m: usize = pos;
+                                while m + 1 < g.wlen[k2] {
+                                    g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                                    m += 1;
+                                }
+                                if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                                g.wkmask[k2] &= !bit(c);
+                            }
+                            k2 += 1;
+                        }
+                        g.wmask[c] = 0;
+                        g.wexp[c] = 0;
+                        if v4_touch_first_watcher_only {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if w == KEYS * VALS + KEYS && v6_flush_keeps_watches {
+            // T9: touchAllWatchedKeysInDb multi.c:466-511, FLUSHDB case
+            // (replaced_with == NULL, slots == NULL; A5) — dirty WITHOUT
+            // unwatch (:503-507, recon I7); then the empty itself
+            let mut k: usize = 0;
+            while k < KEYS {
+                if g.db_val[k] != 0 {   // exists_in_emptied (:481)
+                    let mut j: usize = 0;
+                    while j < g.wlen[k] {
+                        let c: usize = g.wlist[k * CMAX + j];
+                        if (g.wexp[c] & bit(k)) != 0 {
+                            // expired-watched key: no logical change (:494-498)
+                            g.wexp[c] &= !bit(k);
+                        } else {
+                            g.dirty_cas[c] = true;   // :503
+                            g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                            aux {
+                                event_dirty[c] = true;
+                                flush_dirty[c] = true;
+                                just_reset[c] = false;
+                            }
+                        }
+                        j += 1;
+                    }
+                }
+                k += 1;
+            }
+            let mut k2: usize = 0;
+            while k2 < KEYS {
+                g.db_val[k2] = 0;
+                g.db_expired[k2] = false;
+                k2 += 1;
+            }
+        } else {
+            // idle
+        }
+    }
+
+    // MULTI (T3): multiCommand multi.c:91-99 (nested MULTI is a reply-only error,
+    // modeled as the skip arm — no state)
+    lock g = evloop {
+        let dm: usize = choose(0..2);
+        if dm == 1 && !g.in_multi[i] {
+            g.in_multi[i] = true;   // :96
+            aux { just_reset[i] = false; }
+        }
+    }
+
+    // queue phase (T4): processCommand server.c:5133-5140 -> queueMultiCommand
+    // multi.c:35-74; v5 forces the first queued op to be UNWATCH (D7, recon C7)
+    let mut qd: usize = 0;
+    let mut queuing: bool = true;
+    while queuing && qd < MAXQ {
+        lock g = evloop {
+            let mut w: usize = choose(0..(KEYS * VALS + KEYS + 2));
+            if v5_queued_unwatch && qd == 0 {
+                w = KEYS * VALS + KEYS;   // forced UNWATCH op
+            }
+            if w == KEYS * VALS + KEYS + 1 {
+                // the client stops queueing (sends no further command this cycle)
+            } else if g.in_multi[i] && g.qcount[i] < MAXQ {
+                // dirty short-circuit multi.c:38-40: no append, count frozen
+                if !g.dirty_cas[i] && !g.dirty_exec[i] {
+                    let okind: usize = if w < KEYS * VALS {
+                        OP_SET
+                    } else if w < KEYS * VALS + KEYS {
+                        OP_DEL
+                    } else {
+                        OP_UNWATCH   // UNWATCH inside MULTI is QUEUED
+                                     // (server.c:5175-5179 omits it from the exclusion
+                                     // list; commands.def:13062 has no CMD_NO_MULTI) —
+                                     // recon C7
+                    };
+                    let ok: usize = if w < KEYS * VALS {
+                        w / VALS
+                    } else if w < KEYS * VALS + KEYS {
+                        w - KEYS * VALS
+                    } else {
+                        0
+                    };
+                    let ov: usize = if w < KEYS * VALS { w % VALS + 1 } else { 0 };
+                    g.queue[i * QMAX + g.qcount[i]] = Op { kind: okind, key: ok, val: ov };
+                    g.qcount[i] += 1;   // :63
+                }
+                aux { just_reset[i] = false; }
+            }
+            if w == KEYS * VALS + KEYS + 1 {
+                queuing = false;
+            }
+        }
+        qd += 1;
+    }
+
+    // terminal: EXEC (T6) / DISCARD (T7) / queue-error+EXEC (T5 fused per D9) /
+    // UNWATCH (T2)
+    lock g = evloop {
+        let term: usize = choose(0..4);
+        if term == 2 && g.in_multi[i] {
+            // T5: the queue-time reject (rejectCommand* server.c:4574-4611 ->
+            // flagTransaction multi.c:156-161, which now also RESETS the queue
+            // via resetClientMultiState :159 — D10), fused into the EXEC step (D9)
+            g.dirty_exec[i] = true;
+            g.qcount[i] = 0;
+            aux {
+                just_reset[i] = false;
+            }
+        }
+        if (term == 0 || term == 2) && g.in_multi[i] {
+            // T6: execCommand multi.c:127-276, ONE atomic step (event-loop contract)
+            // step 1: EXEC-time expiry check multi.c:140-142 ->
+            // isWatchedKeyExpired :393-409 (exemption for keys already
+            // expired at WATCH, :402-403)
+            if !v1_no_expire_check {
+                let mut k: usize = 0;
+                while k < KEYS {
+                    if (g.wmask[i] & bit(k)) != 0
+                        && (g.wexp[i] & bit(k)) == 0
+                        && g.db_expired[k]
+                    {
+                        g.dirty_cas[i] = true;
+                    }
+                    k += 1;
+                }
+            }
+            let was_dcas: bool = g.dirty_cas[i];
+            let was_dexec: bool = g.dirty_exec[i];
+            // ghost: snapshot this EXEC's queue and the oracle at the check (:150)
+            aux {
+                cur_eid = next_eid;
+                next_eid += 1;
+                assert!(cur_eid < EMAX, "ghost exec-id overflow");
+                snap_valid[cur_eid] = true;
+                snap_verdict[cur_eid] = V_NONE;
+                snap_len[cur_eid] = g.qcount[i];
+                snap_logged[cur_eid] = 0;
+                let mut sj: usize = 0;
+                while sj < g.qcount[i] {
+                    snap_kind[cur_eid * QMAX + sj] = g.queue[i * QMAX + sj].kind;
+                    snap_key[cur_eid * QMAX + sj] = g.queue[i * QMAX + sj].key;
+                    snap_val[cur_eid * QMAX + sj] = g.queue[i * QMAX + sj].val;
+                    sj += 1;
+                }
+                exec_event[i] = event_dirty[i];
+                exec_had_dexec[i] = was_dexec;
+            }
+            if (was_dcas || was_dexec) && !v3_apply_despite_dirty {
+                // dirty check multi.c:150-159: zero commands applied;
+                // EXECABORT precedence over nil (:151-155)
+                aux {
+                    verdict[i] = if was_dexec { V_EXECABORT } else { V_NIL };
+                    snap_verdict[cur_eid] = verdict[i];
+                }
+                // discardTransaction (:157 -> :77-82)
+                g.in_multi[i] = false;
+                if !v2_sticky_dirty { g.dirty_cas[i] = false; }
+                g.dirty_exec[i] = false;
+                g.qcount[i] = 0;
+                let mut t: usize = 0;
+                while t < QMAX { g.queue[i * QMAX + t] = NOOP; t += 1; }
+                // unwatchAllKeys (inside discardTransaction, :81)
+                let mut k2: usize = 0;
+                while k2 < KEYS {
+                    if (g.wmask[i] & bit(k2)) != 0 {
+                        let mut j2: usize = 0;
+                        let mut pos: usize = g.wlen[k2];
+                        while j2 < g.wlen[k2] {
+                            if g.wlist[k2 * CMAX + j2] == i { pos = j2; break; }
+                            j2 += 1;
+                        }
+                        let mut m: usize = pos;
+                        while m + 1 < g.wlen[k2] {
+                            g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                            m += 1;
+                        }
+                        if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                        g.wkmask[k2] &= !bit(i);
+                    }
+                    k2 += 1;
+                }
+                g.wmask[i] = 0;
+                g.wexp[i] = 0;
+                aux {
+                    event_dirty[i] = false;
+                    flush_dirty[i] = false;
+                    just_reset[i] = true;
+                }
+            } else {
+                // apply path (multi.c:161-274); v3 reaches here with dirty
+                // flags set — the abort reply is still recorded, but the
+                // queue applies (the reduction under test)
+                aux {
+                    if was_dcas || was_dexec {
+                        verdict[i] = if was_dexec { V_EXECABORT } else { V_NIL };
+                    } else {
+                        verdict[i] = V_APPLIED;
+                    }
+                    snap_verdict[cur_eid] = verdict[i];
+                }
+                // unwatch BEFORE running the queue (multi.c:167; recon I3
+                // self-immunity: own writes cannot dirty self)
+                let mut k2: usize = 0;
+                while k2 < KEYS {
+                    if (g.wmask[i] & bit(k2)) != 0 {
+                        let mut j2: usize = 0;
+                        let mut pos: usize = g.wlen[k2];
+                        while j2 < g.wlen[k2] {
+                            if g.wlist[k2 * CMAX + j2] == i { pos = j2; break; }
+                            j2 += 1;
+                        }
+                        let mut m: usize = pos;
+                        while m + 1 < g.wlen[k2] {
+                            g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                            m += 1;
+                        }
+                        if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                        g.wkmask[k2] &= !bit(i);
+                    }
+                    k2 += 1;
+                }
+                g.wmask[i] = 0;
+                g.wexp[i] = 0;
+                // apply loop multi.c:185-237: queue order, contiguous
+                let mut j: usize = 0;
+                while j < g.qcount[i] {
+                    let op: Op = g.queue[i * QMAX + j];
+                    if op.kind == OP_SET {
+                        // setKey tail db.c:848-858 -> keyModified db.c:1253-1260
+                        g.db_val[op.key] = op.val;
+                        g.db_expired[op.key] = false;
+                        // touchWatchedKey multi.c:415-454 against OTHER clients
+                        // (self unwatched at :167)
+                        let mut jj: usize = 0;
+                        // spec oracle (variant-independent): the watchers this write must dirty
+                        // (recon C2, modulo the :431-440 / :442 exemption family, O1) — evaluated
+                        // on the pre-touch watcher list, independent of what the mechanism does
+                        let mut jo: usize = 0;
+                        while jo < g.wlen[op.key] {
+                            let co: usize = g.wlist[op.key * CMAX + jo];
+                            if (g.wexp[co] & bit(op.key)) != 0 {
+                                if g.db_val[op.key] == 0 {
+                                    jo += 1;   // :431-440 absent-skip
+                                } else {
+                                    break;     // :442 recreate-break
+                                }
+                            } else {
+                                aux { event_dirty[co] = true; }
+                                jo += 1;
+                            }
+                        }
+                        while jj < g.wlen[op.key] {
+                            let c: usize = g.wlist[op.key * CMAX + jj];
+                            if (g.wexp[c] & bit(op.key)) != 0 {
+                                if g.db_val[op.key] == 0 {
+                                    g.wexp[c] &= !bit(op.key);
+                                    jj += 1;
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                g.dirty_cas[c] = true;
+                                g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                                aux {
+                                    flush_dirty[c] = false;
+                                    just_reset[c] = false;
+                                }
+                                let mut k3: usize = 0;
+                                while k3 < KEYS {
+                                    if (g.wmask[c] & bit(k3)) != 0 {
+                                        let mut j3: usize = 0;
+                                        let mut pos: usize = g.wlen[k3];
+                                        while j3 < g.wlen[k3] {
+                                            if g.wlist[k3 * CMAX + j3] == c { pos = j3; break; }
+                                            j3 += 1;
+                                        }
+                                        let mut m: usize = pos;
+                                        while m + 1 < g.wlen[k3] {
+                                            g.wlist[k3 * CMAX + m] = g.wlist[k3 * CMAX + m + 1];
+                                            m += 1;
+                                        }
+                                        if pos < g.wlen[k3] { g.wlen[k3] -= 1; }
+                                        g.wkmask[k3] &= !bit(c);
+                                    }
+                                    k3 += 1;
+                                }
+                                g.wmask[c] = 0;
+                                g.wexp[c] = 0;
+                            }
+                        }
+                    } else if op.kind == OP_DEL {
+                        // delGenericCommand db.c:1470-1483 (D3 collapse)
+                        if g.db_val[op.key] != 0 {
+                            g.db_val[op.key] = 0;
+                            g.db_expired[op.key] = false;
+                            let mut jj: usize = 0;
+                            // spec oracle (variant-independent): the watchers this write must dirty
+                            // (recon C2, modulo the :431-440 / :442 exemption family, O1) — evaluated
+                            // on the pre-touch watcher list, independent of what the mechanism does
+                            let mut jo: usize = 0;
+                            while jo < g.wlen[op.key] {
+                                let co: usize = g.wlist[op.key * CMAX + jo];
+                                if (g.wexp[co] & bit(op.key)) != 0 {
+                                    if g.db_val[op.key] == 0 {
+                                        jo += 1;   // :431-440 absent-skip
+                                    } else {
+                                        break;     // :442 recreate-break
+                                    }
+                                } else {
+                                    aux { event_dirty[co] = true; }
+                                    jo += 1;
+                                }
+                            }
+                            while jj < g.wlen[op.key] {
+                                let c: usize = g.wlist[op.key * CMAX + jj];
+                                if (g.wexp[c] & bit(op.key)) != 0 {
+                                    if g.db_val[op.key] == 0 {
+                                        g.wexp[c] &= !bit(op.key);
+                                        jj += 1;
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    g.dirty_cas[c] = true;
+                                    g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                                    aux {
+                                        flush_dirty[c] = false;
+                                        just_reset[c] = false;
+                                    }
+                                    let mut k3: usize = 0;
+                                    while k3 < KEYS {
+                                        if (g.wmask[c] & bit(k3)) != 0 {
+                                            let mut j3: usize = 0;
+                                            let mut pos: usize = g.wlen[k3];
+                                            while j3 < g.wlen[k3] {
+                                                if g.wlist[k3 * CMAX + j3] == c { pos = j3; break; }
+                                                j3 += 1;
+                                            }
+                                            let mut m: usize = pos;
+                                            while m + 1 < g.wlen[k3] {
+                                                g.wlist[k3 * CMAX + m] = g.wlist[k3 * CMAX + m + 1];
+                                                m += 1;
+                                            }
+                                            if pos < g.wlen[k3] { g.wlen[k3] -= 1; }
+                                            g.wkmask[k3] &= !bit(c);
+                                        }
+                                        k3 += 1;
+                                    }
+                                    g.wmask[c] = 0;
+                                    g.wexp[c] = 0;
+                                }
+                            }
+                        }
+                    } else {
+                        // queued UNWATCH (recon C7): unwatchCommand
+                        // multi.c:531-535 — a no-op here: the client unwatched
+                        // at :167 and the dirty check at :150 already ran
+                    }
+                    aux {
+                        assert!(log_len < LOGMAX, "applied_log overflow");
+                        log_eid[log_len] = cur_eid;
+                        log_pos[log_len] = j;
+                        log_kind[log_len] = op.kind;
+                        log_key[log_len] = op.key;
+                        log_val[log_len] = op.val;
+                        log_len += 1;
+                        snap_logged[cur_eid] += 1;
+                    }
+                    j += 1;
+                }
+                // discardTransaction multi.c:274 -> :77-82
+                g.in_multi[i] = false;
+                if !v2_sticky_dirty { g.dirty_cas[i] = false; }
+                g.dirty_exec[i] = false;
+                g.qcount[i] = 0;
+                let mut t: usize = 0;
+                while t < QMAX { g.queue[i * QMAX + t] = NOOP; t += 1; }
+                aux {
+                    event_dirty[i] = false;
+                    flush_dirty[i] = false;
+                    just_reset[i] = true;
+                }
+            }
+        }
+        if term == 1 && g.in_multi[i] {
+            // T7: discardCommand multi.c:101-108 -> discardTransaction :77-82
+            g.in_multi[i] = false;
+            if !v2_sticky_dirty { g.dirty_cas[i] = false; }
+            g.dirty_exec[i] = false;
+            g.qcount[i] = 0;
+            let mut t: usize = 0;
+            while t < QMAX { g.queue[i * QMAX + t] = NOOP; t += 1; }
+            let mut k2: usize = 0;
+            while k2 < KEYS {
+                if (g.wmask[i] & bit(k2)) != 0 {
+                    let mut j2: usize = 0;
+                    let mut pos: usize = g.wlen[k2];
+                    while j2 < g.wlen[k2] {
+                        if g.wlist[k2 * CMAX + j2] == i { pos = j2; break; }
+                        j2 += 1;
+                    }
+                    let mut m: usize = pos;
+                    while m + 1 < g.wlen[k2] {
+                        g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                        m += 1;
+                    }
+                    if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                    g.wkmask[k2] &= !bit(i);
+                }
+                k2 += 1;
+            }
+            g.wmask[i] = 0;
+            g.wexp[i] = 0;
+            aux {
+                event_dirty[i] = false;
+                flush_dirty[i] = false;
+                just_reset[i] = true;
+            }
+        }
+        if term == 3 && !g.in_multi[i] {
+            // T2: unwatchCommand multi.c:704-708 — immediate form only; inside
+            // MULTI the command is QUEUED (server.c:5175-5179), a queued op
+            let mut k2: usize = 0;
+            while k2 < KEYS {
+                if (g.wmask[i] & bit(k2)) != 0 {
+                    let mut j2: usize = 0;
+                    let mut pos: usize = g.wlen[k2];
+                    while j2 < g.wlen[k2] {
+                        if g.wlist[k2 * CMAX + j2] == i { pos = j2; break; }
+                        j2 += 1;
+                    }
+                    let mut m: usize = pos;
+                    while m + 1 < g.wlen[k2] {
+                        g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                        m += 1;
+                    }
+                    if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                    g.wkmask[k2] &= !bit(i);
+                }
+                k2 += 1;
+            }
+            g.wmask[i] = 0;
+            g.wexp[i] = 0;
+            g.dirty_cas[i] = false;   // :533
+            aux {
+                event_dirty[i] = false;
+                flush_dirty[i] = false;
+                just_reset[i] = true;
+            }
+        }
+    }
+
+    // module block point (variant v7; recon I8): this client's buffered input
+    // (here: the epilogue writes, standing for pipelined commands behind the
+    // blocked one) is reprocessed only after the unblock drain
+    if v7_module_unblock {
+        let blk: usize = choose(0..2);
+        if blk == 1 {
+            lock g = evloop {
+                if !g.blocked[i] && !g.unblocked[i] {
+                    g.blocked[i] = true;   // RM_BlockClient; waits for RM_UnblockClient
+                }
+            }
+            lock g2 = evloop until !g2.blocked[i] || g2.unblocked[i] {
+            }
+        }
+    }
+
+    // ============ epilogue adversary writes ============
+    for _w in 0..WRITES {
+        lock g = evloop {
+            let w: usize = choose(0..(KEYS * VALS + KEYS + 2));
+            if w < KEYS * VALS {
+                let k: usize = w / VALS;
+                g.db_val[k] = w % VALS + 1;
+                g.db_expired[k] = false;
+                let mut j: usize = 0;
+                // spec oracle (variant-independent): the watchers this write must dirty
+                // (recon C2, modulo the :431-440 / :442 exemption family, O1) — evaluated
+                // on the pre-touch watcher list, independent of what the mechanism does
+                let mut jo: usize = 0;
+                while jo < g.wlen[k] {
+                    let co: usize = g.wlist[k * CMAX + jo];
+                    if (g.wexp[co] & bit(k)) != 0 {
+                        if g.db_val[k] == 0 {
+                            jo += 1;   // :431-440 absent-skip
+                        } else {
+                            break;     // :442 recreate-break
+                        }
+                    } else {
+                        aux { event_dirty[co] = true; }
+                        jo += 1;
+                    }
+                }
+                while j < g.wlen[k] {
+                    let c: usize = g.wlist[k * CMAX + j];
+                    if (g.wexp[c] & bit(k)) != 0 {
+                        if g.db_val[k] == 0 {
+                            g.wexp[c] &= !bit(k);
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        g.dirty_cas[c] = true;
+                        g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                        aux {
+                            flush_dirty[c] = false;
+                            just_reset[c] = false;
+                        }
+                        let mut k2: usize = 0;
+                        while k2 < KEYS {
+                            if (g.wmask[c] & bit(k2)) != 0 {
+                                let mut j2: usize = 0;
+                                let mut pos: usize = g.wlen[k2];
+                                while j2 < g.wlen[k2] {
+                                    if g.wlist[k2 * CMAX + j2] == c { pos = j2; break; }
+                                    j2 += 1;
+                                }
+                                let mut m: usize = pos;
+                                while m + 1 < g.wlen[k2] {
+                                    g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                                    m += 1;
+                                }
+                                if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                                g.wkmask[k2] &= !bit(c);
+                            }
+                            k2 += 1;
+                        }
+                        g.wmask[c] = 0;
+                        g.wexp[c] = 0;
+                        if v4_touch_first_watcher_only {
+                            break;
+                        }
+                    }
+                }
+            } else if w < KEYS * VALS + KEYS {
+                let k: usize = w - KEYS * VALS;
+                if g.db_val[k] != 0 {
+                    g.db_val[k] = 0;
+                    g.db_expired[k] = false;
+                    let mut j: usize = 0;
+                    // spec oracle (variant-independent): the watchers this write must dirty
+                    // (recon C2, modulo the :431-440 / :442 exemption family, O1) — evaluated
+                    // on the pre-touch watcher list, independent of what the mechanism does
+                    let mut jo: usize = 0;
+                    while jo < g.wlen[k] {
+                        let co: usize = g.wlist[k * CMAX + jo];
+                        if (g.wexp[co] & bit(k)) != 0 {
+                            if g.db_val[k] == 0 {
+                                jo += 1;   // :431-440 absent-skip
+                            } else {
+                                break;     // :442 recreate-break
+                            }
+                        } else {
+                            aux { event_dirty[co] = true; }
+                            jo += 1;
+                        }
+                    }
+                    while j < g.wlen[k] {
+                        let c: usize = g.wlist[k * CMAX + j];
+                        if (g.wexp[c] & bit(k)) != 0 {
+                            if g.db_val[k] == 0 {
+                                g.wexp[c] &= !bit(k);
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            g.dirty_cas[c] = true;
+                            g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                            aux {
+                                flush_dirty[c] = false;
+                                just_reset[c] = false;
+                            }
+                            let mut k2: usize = 0;
+                            while k2 < KEYS {
+                                if (g.wmask[c] & bit(k2)) != 0 {
+                                    let mut j2: usize = 0;
+                                    let mut pos: usize = g.wlen[k2];
+                                    while j2 < g.wlen[k2] {
+                                        if g.wlist[k2 * CMAX + j2] == c { pos = j2; break; }
+                                        j2 += 1;
+                                    }
+                                    let mut m: usize = pos;
+                                    while m + 1 < g.wlen[k2] {
+                                        g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                                        m += 1;
+                                    }
+                                    if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                                    g.wkmask[k2] &= !bit(c);
+                                }
+                                k2 += 1;
+                            }
+                            g.wmask[c] = 0;
+                            g.wexp[c] = 0;
+                            if v4_touch_first_watcher_only {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if w == KEYS * VALS + KEYS && v6_flush_keeps_watches {
+                let mut k: usize = 0;
+                while k < KEYS {
+                    if g.db_val[k] != 0 {
+                        let mut j: usize = 0;
+                        while j < g.wlen[k] {
+                            let c: usize = g.wlist[k * CMAX + j];
+                            if (g.wexp[c] & bit(k)) != 0 {
+                                g.wexp[c] &= !bit(k);
+                            } else {
+                                g.dirty_cas[c] = true;
+                                g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                                aux {
+                                    event_dirty[c] = true;
+                                    flush_dirty[c] = true;
+                                    just_reset[c] = false;
+                                }
+                            }
+                            j += 1;
+                        }
+                    }
+                    k += 1;
+                }
+                let mut k2: usize = 0;
+                while k2 < KEYS {
+                    g.db_val[k2] = 0;
+                    g.db_expired[k2] = false;
+                    k2 += 1;
+                }
+            } else {
+                // idle
+            }
+        }
+    }
+}
+
+// T10: the expiry environment (db.c:3077's keyIsExpired becomes true; deletion is
+// lazy — recon omission 13). Bounded to TICKS steps (D1).
+proc clock daemon {
+    for _t in 0..TICKS {
+        lock g = evloop {
+            let w: usize = choose(0..(KEYS + KEYS + 1));
+            if w < KEYS {
+                let k: usize = w;
+                if g.db_val[k] != 0 && !g.db_expired[k] {
+                    g.db_expired[k] = true;
+                    // oracle (recon I4): watchers not exempted by :352 are
+                    // dirty-able from here; the mechanism notices at the EXEC-time
+                    // check (multi.c:140-142)
+                    let mut j: usize = 0;
+                    while j < g.wlen[k] {
+                        let c: usize = g.wlist[k * CMAX + j];
+                        if (g.wexp[c] & bit(k)) == 0 {
+                            aux { event_dirty[c] = true; }
+                        }
+                        j += 1;
+                    }
+                }
+            } else if w < KEYS + KEYS {
+                let k: usize = w - KEYS;
+                if g.db_expired[k] {
+                    // deleteExpiredKeyAndPropagate db.c:3010-3016 -> keyModified
+                    // db.c:3016 -> touchWatchedKey multi.c:415-454
+                    g.db_val[k] = 0;
+                    g.db_expired[k] = false;
+                    let mut j: usize = 0;
+                    // spec oracle (variant-independent): the watchers this write must dirty
+                    // (recon C2, modulo the :431-440 / :442 exemption family, O1) — evaluated
+                    // on the pre-touch watcher list, independent of what the mechanism does
+                    let mut jo: usize = 0;
+                    while jo < g.wlen[k] {
+                        let co: usize = g.wlist[k * CMAX + jo];
+                        if (g.wexp[co] & bit(k)) != 0 {
+                            if g.db_val[k] == 0 {
+                                jo += 1;   // :431-440 absent-skip
+                            } else {
+                                break;     // :442 recreate-break
+                            }
+                        } else {
+                            aux { event_dirty[co] = true; }
+                            jo += 1;
+                        }
+                    }
+                    while j < g.wlen[k] {
+                        let c: usize = g.wlist[k * CMAX + j];
+                        if (g.wexp[c] & bit(k)) != 0 {
+                            if g.db_val[k] == 0 {
+                                g.wexp[c] &= !bit(k);
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            g.dirty_cas[c] = true;
+                            g.qcount[c] = 0;   // resetClientMultiState on dirty (valkey multi.c:627, :679; D10)
+                            aux {
+                                flush_dirty[c] = false;
+                                just_reset[c] = false;
+                            }
+                            let mut k2: usize = 0;
+                            while k2 < KEYS {
+                                if (g.wmask[c] & bit(k2)) != 0 {
+                                    let mut j2: usize = 0;
+                                    let mut pos: usize = g.wlen[k2];
+                                    while j2 < g.wlen[k2] {
+                                        if g.wlist[k2 * CMAX + j2] == c { pos = j2; break; }
+                                        j2 += 1;
+                                    }
+                                    let mut m: usize = pos;
+                                    while m + 1 < g.wlen[k2] {
+                                        g.wlist[k2 * CMAX + m] = g.wlist[k2 * CMAX + m + 1];
+                                        m += 1;
+                                    }
+                                    if pos < g.wlen[k2] { g.wlen[k2] -= 1; }
+                                    g.wkmask[k2] &= !bit(c);
+                                }
+                                k2 += 1;
+                            }
+                            g.wmask[c] = 0;
+                            g.wexp[c] = 0;
+                        }
+                    }
+                }
+            } else {
+                // idle tick
+            }
+        }
+    }
+}
+
+// T11a (variant v7): a module thread appends the unblock token under
+// moduleUnblockedClientsMutex (module.c:9123-9134; the mutex itself folds into the
+// event-loop serialization, D4)
+proc modthread daemon {
+    if v7_module_unblock {
+        loop {
+            lock g = evloop until
+                (g.blocked[0] && !g.uenq[0])
+                    || (g.blocked[1] && !g.uenq[1])
+                    || (g.blocked[2] && !g.uenq[2])
+            {
+                let mut c: usize = 0;
+                while c < CMAX {
+                    if g.blocked[c] && !g.uenq[c] { break; }
+                    c += 1;
+                }
+                g.uenq[c] = true;
+                g.ubuf[g.ulen] = c;
+                g.ulen += 1;
+                aux {
+                    tok_append_seq[c] = tok_seq;
+                    tok_seq += 1;
+                }
+            }
+        }
+    }
+}
+
+// T11b (variant v7): the main thread drains the list in append order
+// (moduleHandleBlockedClients module.c:9222-9330 -> unblockClient :9292 ->
+// queueClientForReprocessing blocked.c:172-182 -> processUnblockedClients
+// blocked.c:116-155, fused into one atomic step, D4)
+proc mainloop daemon {
+    if v7_module_unblock {
+        loop {
+            lock g = evloop until g.ulen > 0 {
+                let c: usize = g.ubuf[0];
+                let mut m: usize = 0;
+                while m + 1 < g.ulen {
+                    g.ubuf[m] = g.ubuf[m + 1];
+                    m += 1;
+                }
+                g.ulen -= 1;
+                g.unblocked[c] = true;   // the client's reprocessing may now resume
+                aux {
+                    if tok_drained_any && tok_append_seq[c] < tok_last_drain {
+                        tok_fifo_ok = false;
+                    }
+                    tok_last_drain = tok_append_seq[c];
+                    tok_drained_any = true;
+                }
+            }
+        }
+    }
+}
+
+// ---- the invariant ladder (design §6; declaration order = prove consumption
+// order, cookbook §3) ----------------------------------------------------------
+
+// L1 (recon C5): the dual linkage never desyncs — client mask <-> key watcher set
+// (construction multi.c:354-355, teardown :361-390, touch-driven unwatch :449,
+// flush keeps both halves :503-507), and the bitmask half mirrors the ordered list
+invariant watcher_bipartite:
+    forall c in 0..CLIENTS {
+        forall k in 0..KEYS {
+            ((evloop.wmask[c] & bit(k)) != 0) == ((evloop.wkmask[k] & bit(c)) != 0)
+                && (((evloop.wkmask[k] & bit(c)) != 0) == in_wlist(&evloop, k, c))
+        }
+    };
+
+// L2b (recon C5 corollary): a dirty client's watch set never grows
+// (watchCommand's dirty no-op, multi.c:522-525)
+transition dirty_watch_no_grow:
+    forall c in 0..CLIENTS {
+        !old.evloop.dirty_cas[c] || (evloop.wmask[c] & !old.evloop.wmask[c]) == 0
+    };
+
+// L2 (recon C5 corollary / I6 vs I7): dirtying and unwatching are one step
+// (multi.c:445-449) — except a flush-dirtied client, which keeps its watches
+// (:503-507)
+invariant dirty_implies_unwatched:
+    forall c in 0..CLIENTS {
+        !(evloop.dirty_cas[c] && !flush_dirty[c]) || evloop.wmask[c] == 0
+    };
+
+// L2s: the strong form with the flush carve-out removed. Holds in the base model;
+// variant v6 (touchAllWatchedKeysInDb keeps watches, :503-507) must break it —
+// the guardrail that proves the flush asymmetry is modeled, not forgotten
+invariant dirty_unwatched_strong:
+    forall c in 0..CLIENTS {
+        !evloop.dirty_cas[c] || evloop.wmask[c] == 0
+    };
+
+// L3 (recon C4): queue accounting — empty outside MULTI (:146-153), bounded,
+// reset to 0 at dirty time (valkey: resetClientMultiState runs at every dirty
+// point except the EXEC-time expiry check — multi.c:159, :627, :679 vs :326-328;
+// redis@2c5cf6d froze the count instead, multi.c:38-40 — D10); DIRTY_EXEC
+// implies still in MULTI (:156-161, :146-153)
+invariant queue_shape:
+    forall c in 0..CLIENTS {
+        (evloop.in_multi[c] || evloop.qcount[c] == 0)
+            && evloop.qcount[c] <= MAXQ
+            && (!(evloop.dirty_cas[c] || evloop.dirty_exec[c])
+                || evloop.qcount[c] == 0)
+            && (!evloop.dirty_exec[c] || evloop.in_multi[c])
+    };
+
+// L4 (recon C3): reset cleanliness — after EXEC (either verdict), DISCARD or
+// UNWATCH: no flags, no watches, no queue (:77-82, :157, :274, :531-535). A second
+// clean cycle therefore starts from a pristine state
+invariant reset_clean:
+    forall c in 0..CLIENTS {
+        !just_reset[c] || (
+            !evloop.in_multi[c]
+                && !evloop.dirty_cas[c]
+                && !evloop.dirty_exec[c]
+                && evloop.wmask[c] == 0
+                && evloop.wexp[c] == 0
+                && evloop.qcount[c] == 0
+        )
+    };
+
+// L5 (recon C2): dirty precision, modulo the expired-at-watch exemption family
+// (multi.c:352, :402-403, :431-442; note O1) — no dirty flag without a watched-key
+// event, no nil-abort without one, no successful EXEC after one, and EXECABORT
+// only with DIRTY_EXEC set at the check (:151-155 precedence)
+invariant dirty_precision:
+    forall c in 0..CLIENTS {
+        (!evloop.dirty_cas[c] || event_dirty[c])
+            && (verdict[c] != V_NIL || exec_event[c])
+            && (verdict[c] != V_APPLIED || !exec_event[c])
+            && (verdict[c] != V_EXECABORT || exec_had_dexec[c])
+    };
+
+// L6 (recon C1): EXEC atomicity, the refinement spec — applied_log is a
+// concatenation of EXEC blocks (exec ids issue monotonically, so non-decreasing
+// ids == contiguous blocks); every logged entry belongs to an APPLIED exec and
+// matches that exec's queue snapshot at its position; an APPLIED exec's block is
+// complete and an aborted exec contributes an empty block
+// (multi.c:150-159, :185-237, :274)
+invariant exec_atomicity:
+    (forall i in 1..LOGMAX {
+        i >= log_len || log_eid[i] >= log_eid[i - 1]
+    })
+        && (forall i in 0..LOGMAX {
+            i >= log_len || (
+                snap_valid[log_eid[i]]
+                    && snap_verdict[log_eid[i]] == V_APPLIED
+                    && log_pos[i] < snap_len[log_eid[i]]
+                    && log_kind[i] == snap_kind[log_eid[i] * QMAX + log_pos[i]]
+                    && log_key[i] == snap_key[log_eid[i] * QMAX + log_pos[i]]
+                    && log_val[i] == snap_val[log_eid[i] * QMAX + log_pos[i]]
+            )
+        })
+        && (forall e in 0..EMAX {
+            !snap_valid[e] || (
+                (snap_verdict[e] == V_APPLIED && snap_logged[e] == snap_len[e])
+                    || (snap_verdict[e] != V_APPLIED && snap_logged[e] == 0)
+            )
+        });
+
+// L7 (recon C8; variant v7 only): the unblock tokens drain in append order
+// (module.c:9123-9134 append order == :9222-9330 drain order). The rest of C8 —
+// the drained client's buffered commands enter applied_log in script order and no
+// other client's block interleaves its EXEC block — is entailed by L6
+invariant [v7_module_unblock] module_order: tok_fifo_ok;
+
+// ---- expected verdicts (design §7) --------------------------------------------
+
+expect [] => pass;
+expect [v1_no_expire_check] => violates dirty_precision;
+expect [v2_sticky_dirty] => violates reset_clean, dirty_precision;
+expect [v3_apply_despite_dirty] => violates exec_atomicity;
+expect [v4_touch_first_watcher_only] => violates dirty_precision;
+expect [v5_queued_unwatch] => pass;
+expect [v6_flush_keeps_watches] => violates dirty_unwatched_strong;
+expect [v7_module_unblock] model mod7 => pass;

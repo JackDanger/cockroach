@@ -1,0 +1,785 @@
+// Redis blocking commands (two-key BLPOP, timeout arm, module arm), modeled in Danger.
+//
+// Target pin: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd (checkout valkey/).
+// Provenance: authored against redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+// (checkout redis/); drift check docs/recon/blocked-valkey-drift.md found all claims
+// C1-C6 still valid at the valkey pin. Citations below are valkey path:line unless
+// marked (redis@2c5cf6d line). Recon of record: docs/recon/blocked.md (RECON-COMPLETE).
+// Design of record:
+// docs/design/blocked.md (DESIGN-COMPLETE) — params §1, state §2, transitions §3,
+// invariant ladder §4, variants §5, sizing §6.
+//
+// Checked core:
+//   scan/block        blockingPopGenericCommand t_list.c:1167-1225 (scan 1176-1195,
+//                     pop 1200-1211, block 1223) -> blockForKeys blocked.c:474-528
+//                     (dual registration 487-506, tail insert 505, REEXECUTING timeout
+//                     preservation 481-485), blockClient + timeout table
+//                     blocked.c:107-119 -> timeout.c:109-116
+//   signal            pushGenericCommand t_list.c:464-492 -> dbAdd db.c:236 ->
+//                     signalKeyAsReadyLogic blocked.c:562-617 (type filter 566-575,
+//                     waiter lookup 581-588, ready dedup 589-601, queue 602-609);
+//                     the pre-existing-list push signal (redis@2c5cf6d line
+//                     t_list.c:516-521) is absent at the valkey pin — only fresh-create
+//                     via dbAdd signals (drift §2a)
+//   drain             handleClientsBlockedOnKeys blocked.c:423-464 (fresh-list swap
+//                     441-445, delete-before-serve 453) -> handleClientsBlockedOnKey
+//                     blocked.c:664-708 (waiter lookup 667, count bound 673, re-find
+//                     680-683, rotate-before-serve 688, shape re-validation 690-704)
+//   serve             unblockClientOnKey blocked.c:749-799 (releaseBlockedEntry 753 ->
+//                     619-658, all-keys release 762 -> 236 -> 530-545, teardown
+//                     282-288 -> timeout.c:119-127, command re-execution 763-792)
+//   timeout           handleBlockedClientsTimeout timeout.c:130-148 (deadline-ordered
+//                     walk, stale filter checkBlockedClientTimeout timeout.c:39-49) ->
+//                     unblockClientOnTimeout blocked.c:826-833 (null reply 829 ->
+//                     309-317, module guard 828 -> module.c:8578-)
+//   module arm        VM_BlockClientOnKeys -> one btype + one hand-off bit:
+//                     moduleUnblockClientByHandle module.c:9220-9234 (unblocked=1
+//                     under moduleUnblockedClientsMutex 9221-9233), the no-strand funnel
+//                     unblockClientFromModule module.c:8596-8629 (8627), late
+//                     replies neutralized by bc->client = NULL (module.c:8629)
+//
+// Redis is single-threaded: the model's concurrency is the scheduler's choice of the
+// next context — post-command drain (server.c:5188) vs beforeSleep
+// (blocked.c:1035-1057, timeout walk 1037 before serve 1049) — one scheduler proc whose
+// arms are atomic regions (a command, or one key's drain), plus the module worker
+// thread, the only true cross-thread writer (recon §2.4, §5.6).
+//
+// Omitted, with names (design §8 = recon §4 — each outside the checked core):
+//   1. WAIT/WAITAOF (blocked.c:710-737; WAITAOF folded into BLOCKED_WAIT at the
+//      valkey pin, server.h:1086-1090) — replication-offset surface, not key-shaped.
+//   2. POSTPONE/SHUTDOWN (blocked.c:255-263, 739-747) and the new BLOCKED_INUSE
+//      (blocked.c:844-1033, caller bgiteration.c:2457) — background-thread key
+//      exclusion new at the valkey pin; no POSTPONE_TRIM/LAZYFREE here
+//      (redis@2c5cf6d-only btypes).
+//   3. Cluster redirect (cluster.c:1388-, timeout.c:71-78, via the new
+//      unblockClientOnError blocked.c:837-842) — single-node model.
+//   4. unblock_on_nokey / XREADGROUP deletion wake (blocked.c:507-514, 581-588,
+//      633-651; db.c:359, 512, 1833).
+//   5. Stream PEL claim-timeout watcher — absent at the valkey pin (no
+//      handleClaimableStreamEntries; blockedBeforeSleep blocked.c:1035-1057);
+//      redis@2c5cf6d-only mechanism (t_stream.c:3595-3596, 6506- there), still
+//      just another signal source where it exists.
+//   6. BLOCKED_LIST_NONEMPTY / BLMOVEM EXACTLY — absent at the valkey pin;
+//      readyList has no wake_modules (server.h:1112-1115) and pushes to
+//      pre-existing lists never signal (t_list.c:464-492; only dbAdd fresh-create
+//      signals, db.c:236). The redis@2c5cf6d collapse is now true of the source.
+//   7. BLMOVE push-side re-signal mid-drain (blocked.c:435-439, 441-445) — the
+//      drain-swap is modeled (the scheduler re-fires the drain arm); BLMOVE is not.
+//   8. Module internals beyond the unblocked-bit contract: moduleTryServeClientBlockedOnKey,
+//      temp clients, reply callbacks, threaded ctx (module.c:8990-, 9332-).
+//   9. CLIENT_DENY_BLOCKING -> c->flag.deny_blocking (t_list.c:1217-1220) — removes
+//      the block transition.
+//  10. Reprocess queue (blocked.c:159-229) — the unblock reply is terminal here.
+//  11. Stats/slowlog/keyspace-notification side effects (blocked.c:130-157).
+//  12. Encodings, expires, defrag, memory tracking — LOOKUP_NOEFFECTS isolates them
+//      at serve time (blocked.c:690).
+//  13. Event-loop/read-write glue — no model-able interleaved state (AGENTS.md).
+//
+// Modeling decisions beyond the design, with reasons:
+//   D1. KEYS = POPPERS = 2 are fixed by the array sizing (both the smoke and full
+//       tiers keep them at 2, design §6.1-6.2); MAXLEN bounds are structural
+//       (k_len can never exceed MAXLEN by construction of the push arms).
+//   D2. Design §3's D1/D2/D3 are one transition, as the design's author note allows
+//       ("one transition with an internal choose; the count bound is structural"):
+//       one arm = one handleClientsBlockedOnKey call, atomic exactly as the C's
+//       per-key drain is (single-threaded, blocked.c:664-708). The outer
+//       "iterate again and again" loop with the fresh ready-list swap
+//       (blocked.c:435-445) is the scheduler re-firing the arm.
+//   D3. The re-block arm of the re-execution is present but unreachable for plain
+//       BLPOP: the shape check (blocked.c:690-704) and the reprocess
+//       (blocked.c:775) are one atomic stretch (valkey wraps it in an execution
+//       unit, blocked.c:774-790), so the re-scan always finds the signaled key
+//       non-empty. In C the re-block path is BLMOVE's (recon §3.3, §4.9), which
+//       is out of scope. Consequence (design §5's own escape hatch):
+//       the no_rotate and timeout_reset_on_reblock variants are inert in the base
+//       model — rotation is observable only through a shape-fail/mismatch skip with
+//       a second waiter behind, which needs a third popper or a mismatched btype.
+//       Rotation's observable arm is therefore checked by the
+//       [no_rotate, mismatched_waiter] pair against c4_no_lost_wakeup.
+//   D4. Both poppers are BLPOP (head direction); the design's per-popper direction
+//       flip (§1) is collapsed — with a single element per push, head/tail pop order
+//       is data order, not waiter order, and C3's content is waiter FIFO.
+//   D5. The module exact-once interlock is one atomic word with cas: the module
+//       thread's unblocked=1 store (module.c:9223) vs the core's blocked.c:828
+//       check + timeout reply. The C defense that makes a late module reply a
+//       no-op (bc->client = NULL, module.c:8629; reply drain skips it,
+//       module.c:9332-) is cited; reply callbacks themselves are environment
+//       (design §8.8).
+//   D6. The timeout comparison is strict (bstate->timeout < now, timeout.c:40),
+//       matching the radix walk's "stop at the first future deadline"
+//       (timeout.c:141). The timeout walk is folded INTO the tick arm: beforeSleep
+//       reads a fresh clock and fires every expired entry in one go (timeout.c:132,
+//       130-148 -> blocked.c:1037), and no command may run between time crossing
+//       a deadline and the walk — the design's "E1 may not fire while a T1 is
+//       enabled" scheduler constraint (design §4.9) would otherwise make the walk
+//       unreachable (the clock could never cross a deadline) and C5 vacuous.
+//   D7. `load now` never appears inside a `lock g = db` body: a load is an
+//       interleaving point, so it would split the atomic region and expose torn
+//       registration state (the first smoke run's counterexample showed exactly
+//       this). Every arm reads the clock before acquiring the lock; the scheduler
+//       is the only writer of `now`, so the value is exact.
+//
+// Engine commands:
+//   danger fast danger/redis_blocked.dg                                  syntax turns
+//   bash port/run-model.sh blocked -- --max-states 250000                smoke exhaust
+//   bash port/run-model.sh blocked --model full -- --max-states 300000   brief exhaust
+//   bash port/run-model.sh blocked --variant no_rotate -- --max-states 250000   (etc.)
+
+use std::sync::Mutex;
+
+// ---- params (design §1; KEYS/POPPERS fixed at 2 for both tiers, see D1) -----------------------
+
+param KEYS: usize = 2;         // k1, k2 — the two-key BLPOP case (recon C4)
+param POPPERS: usize = 2;      // A, B — same-key FIFO + two-waiter race (recon C2/C3)
+param PUSHER_ELEMS: u64 = 2;   // pusher element budget; ids 1.. give order-sensitive contents
+param MAXLEN: usize = 2;       // per-key list capacity
+param T_CAP: u64 = 3;          // monotonic clock cap (timeout.c:120)
+param DEADLINES: u64 = 2;      // per-popper timeout choice: 0 (=never) or d in 1..DEADLINES
+
+model { MAXLEN = 1; PUSHER_ELEMS = 1; T_CAP = 2; DEADLINES = 1;   // smoke (design §6.1)
+    constraint now <= T_CAP;
+    constraint KEYS <= 2; constraint POPPERS <= 2;   // let the prover read loop bounds
+    constraint MAXLEN <= 2; constraint PUSHER_ELEMS <= 2;
+    constraint T_CAP <= 3; constraint DEADLINES <= 2; }
+
+model full { MAXLEN = 2; PUSHER_ELEMS = 2; T_CAP = 3; DEADLINES = 2;   // brief (design §6.2)
+    constraint now <= T_CAP;
+    constraint KEYS <= 2; constraint POPPERS <= 2;
+    constraint MAXLEN <= 2; constraint PUSHER_ELEMS <= 2;
+    constraint T_CAP <= 3; constraint DEADLINES <= 2; }
+
+// ---- variants (design §5; expects at the bottom carry the verdicts and the D3 notes) ----------
+
+variant no_rotate;                // delete the rotate-before-serve (blocked.c:688)
+variant signal_lost;              // drop the ready signal on key creation (blocked.c:562-609)
+variant serve_no_revalidate;      // serve without the shape re-validation (blocked.c:690-704)
+                                  // and pop the signaled key without re-scanning
+variant double_unblock;           // release only the served key, skip the all-keys release
+                                  // (blocked.c:455-469)
+variant timeout_reset_on_reblock; // reset the deadline on re-block (inverts blocked.c:405-408)
+variant mismatched_waiter;        // popper 1 waits with btype BLOCKED_ZSET on a list key
+                                  // (blocked.c:653-661) — the documented C3 exception
+
+// ---- constants --------------------------------------------------------------------------------
+
+const PH_READY: u64 = 0;
+const PH_BLOCKED: u64 = 1;
+const PH_SERVED: u64 = 2;
+const PH_TIMEDOUT: u64 = 3;
+
+const MOD_IDLE: u64 = 0;        // no module client blocked
+const MOD_BLOCKED: u64 = 1;     // RM_BlockClientOnKeys in effect, no unblock yet
+const MOD_UNBLOCKED: u64 = 2;   // bc->unblocked = 1 (module.c:9126), reply path queued
+const MOD_TIMEDOUT: u64 = 3;    // timeout reply won the race (blocked.c:807-813)
+const MOD_DEADLINE: u64 = 1;    // the module client's absolute timeout
+
+// ---- state (design §2) ------------------------------------------------------------------------
+//
+// The whole keyspace + waiter registries + ready queue live under one lock: Redis is
+// single-threaded, so each scheduler arm (one command, or one key's drain) is one
+// atomic region — the lock body is exactly that region. The module thread touches
+// only mod_state, mirroring moduleUnblockedClientsMutex (module.c:9124) being the
+// one real lock in the subsystem (recon §2.4).
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Db {
+    k_len: [usize; 2],        // elements per key; 0 == key absent (empty lists are deleted,
+                            // t_list.c:1354 listElementsRemoved -> t_list.c:805 dbDelete)
+    elems: [u64; 4],        // k*2 + slot; FIFO order, slot 0 = head; values = element ids
+    wait: [usize; 4],         // k*2 + pos: db->blocking_keys FIFO (server.h:1279;
+                            // blocked.c:429 tail insert, 639 head serve); popper id+1, 0 = empty
+    nwait: [usize; 2],
+    ready: [bool; 2],       // db->ready_keys dedup entry (blocked.c:535-545, cleared 379)
+    ready_q: [usize; 2],      // server.ready_keys FIFO of key ids (server.h:2689; append 552)
+    nready: usize,
+    phase: [u64; 2],        // PH_READY | PH_BLOCKED | PH_SERVED | PH_TIMEDOUT
+    waitset: [u64; 2],      // bitmask of waited keys (c->bstate.keys, server.h:1386)
+    deadline: [u64; 2],     // 0 = no timeout; else absolute monotonic deadline
+    in_to: [bool; 2],       // CLIENT_IN_TO_TABLE (set timeout.c:102, cleared 109 /
+                            // on fire 130)
+    served_key: [usize; 2],   // reply witnesses (KEYS = none)
+    served_elem: [u64; 2],
+    block_seq: [u64; 2],    // FIFO witness: issue order of the (re-)block
+    seq_ctr: u64,
+    pusher_left: u64,       // pusher element budget
+}
+
+shared db: Mutex<Db> level 1 = Db {
+    k_len: [0; 2],
+    elems: [0; 4],
+    wait: [0; 4],
+    nwait: [0; 2],
+    ready: [false; 2],
+    ready_q: [0; 2],
+    nready: 0,
+    phase: [PH_READY; 2],
+    waitset: [0; 2],
+    deadline: [0; 2],
+    in_to: [false; 2],
+    served_key: [2; 2],
+    served_elem: [0; 2],
+    block_seq: [0; 2],
+    seq_ctr: 0,
+    pusher_left: PUSHER_ELEMS,
+};
+
+shared now: u64 = 0;            // monotonic clock (timeout.c:120, getMonotonicUs)
+shared mod_state: u64 = MOD_IDLE;  // the module arm's one bit pair, packed (see D5)
+
+// ghosts (never read by transitions)
+aux replies: [u64; 2] = [0; 2];        // one reply per unblock (C2)
+aux c3_violation: bool = false;        // an older matching waiter was rotated past (C3)
+aux c3_strict_violation: bool = false; // any older waiter was rotated past (C3 strict;
+                                       // set only under mismatched_waiter — the documented
+                                       // exception, blocked.c:653-661)
+aux mod_replies: u64 = 0;              // replies across the module thread boundary (C6)
+aux bad_signal: bool = false;        // a ready signal fired with no waiter (C4b, audit G5)
+aux mod_ever_blocked: bool = false;  // RM_BlockClientOnKeys happened (C6c, audit G4)
+aux ready_enq: [usize; 4] = [0; 4];  // ready-queue FIFO witnesses (L3b, audit G6):
+aux enq_n: usize = 0;                //   enqueue sequence (signal order)
+aux ready_deq: [usize; 4] = [0; 4];  //   dequeue sequence (drain order)
+aux deq_n: usize = 0;
+
+// ---- the scheduler: the single-threaded event loop's contexts (recon §2) -----------------------
+
+proc scheduler daemon {
+    loop {
+        choose {
+        push_new => {
+            lock g = db {
+                if g.pusher_left > 0 {
+                    let k: usize = choose(0..KEYS);
+                    if g.k_len[k] == 0 {
+                        // LPUSH on a missing key: dbAddByLink creates the list and signals
+                        // (t_list.c:490-500 -> db.c:470)
+                        let e: u64 = PUSHER_ELEMS - g.pusher_left + 1;
+                        g.elems[k * 2] = e;
+                        g.k_len[k] = 1;
+                        g.pusher_left -= 1;
+                        // signalKeyAsReadyLogic: a waiter for THIS key (blocking_keys
+                        // lookup, blocked.c:529-531) and not already queued (db->ready_keys
+                        // dedup, 535-545) -> append readyList (552). The signal_lost
+                        // variant drops the whole signal.
+                        if !signal_lost && g.nwait[k] > 0 && !g.ready[k] {
+                            aux {
+                                // over-signal witness: a signal is justified only
+                                // with a live waiter (dictFind NULL -> return,
+                                // blocked.c:529-531) — audit G5
+                                if g.nwait[k] == 0 { bad_signal = true; }
+                                ready_enq[enq_n] = k;
+                                enq_n += 1;
+                            }
+                            g.ready[k] = true;
+                            g.ready_q[g.nready] = k;
+                            g.nready += 1;
+                        }
+                    }
+                }
+            }
+        }
+        push_grow => {
+            lock g = db {
+                if g.pusher_left > 0 {
+                    let k: usize = choose(0..KEYS);
+                    if g.k_len[k] > 0 && g.k_len[k] < MAXLEN {
+                        // push to a pre-existing list (t_list.c:516-521): only
+                        // BLOCKED_LIST_NONEMPTY waiters are signaled (blocked.c:505-517) —
+                        // modeled away (omission 6), so no signal here
+                        let e: u64 = PUSHER_ELEMS - g.pusher_left + 1;
+                        let len: usize = g.k_len[k];
+                        g.elems[k * 2 + len] = e;
+                        g.k_len[k] += 1;
+                        g.pusher_left -= 1;
+                    }
+                }
+            }
+        }
+        blpop => {
+            let now_v: u64 = load now;   // D7: read the clock before the lock body
+            lock g = db {
+                let p: usize = choose(0..POPPERS);
+                if g.phase[p] == PH_READY {
+                    // blockingPopGenericCommand: scan argument keys in order, first
+                    // servable key wins (t_list.c:1316-1327, pop head 1345-1359)
+                    let mut got: bool = false;
+                    let mut sk: usize = 0;
+                    for k in 0..KEYS {
+                        if !got && g.k_len[k] > 0 {
+                            got = true;
+                            sk = k;
+                        }
+                    }
+                    if got {
+                        let e: u64 = g.elems[sk * 2];
+                        g.elems[sk * 2] = g.elems[sk * 2 + 1];
+                        g.elems[sk * 2 + 1] = 0;
+                        g.k_len[sk] -= 1;   // an empty list is deleted (len 0 == absent)
+                        g.phase[p] = PH_SERVED;
+                        g.served_key[p] = sk;
+                        g.served_elem[p] = e;
+                        aux { replies[p] += 1; }
+                    } else {
+                        // nothing servable -> blockForKeys on both keys (t_list.c:1371 ->
+                        // blocked.c:400-453): db-side tail insert (429) on every waited key
+                        let d: u64 = choose(0..(DEADLINES + 1));
+                        g.phase[p] = PH_BLOCKED;
+                        g.waitset[p] = (1 << KEYS) - 1;
+                        g.block_seq[p] = g.seq_ctr;
+                        g.seq_ctr += 1;
+                        if d == 0 {
+                            g.deadline[p] = 0;
+                            g.in_to[p] = false;
+                        } else {
+                            // absolute monotonic deadline; addClientToTimeoutTable
+                            // (blocked.c:86 -> timeout.c:96-105)
+                            g.deadline[p] = now_v + d;
+                            g.in_to[p] = true;
+                        }
+                        for k in 0..KEYS {
+                            let nw: usize = g.nwait[k];
+                            g.wait[k * 2 + nw] = p + 1;
+                            g.nwait[k] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        drain => {
+            let now_v: u64 = load now;   // D7: for the timeout_reset_on_reblock variant
+            lock g = db {
+                if g.nready > 0 {
+                    // one handleClientsBlockedOnKey call (blocked.c:621-679); the outer
+                    // fresh-list swap loop (blocked.c:364-389) is the scheduler re-firing
+                    let k: usize = g.ready_q[0];
+                    aux {   // drain-order witness (head-order listFirst drain,
+                        ready_deq[deq_n] = k;   // blocked.c:373-376) — audit G6
+                        deq_n += 1;
+                    }
+                    g.ready_q[0] = g.ready_q[1];
+                    g.nready -= 1;
+                    // delete the db->ready_keys dedup entry BEFORE serving, so a re-signal
+                    // mid-drain is legal (blocked.c:379)
+                    g.ready[k] = false;
+                    // bound work by the initial waiter count (blocked.c:631); the
+                    // literal bound is the POPPERS sizing (D1) so the prover can read it
+                    let mut count: usize = g.nwait[k];
+                    for _t in 0..2 {
+                        // re-find: a previous serve may have emptied the list
+                        // (blocked.c:634-637)
+                        if count > 0 && g.nwait[k] > 0 {
+                        count -= 1;
+                        let w1: usize = g.wait[k * 2];        // listFirst (blocked.c:638)
+                        let w: usize = w1 - 1;
+                        // rotate head to tail BEFORE touching the client (blocked.c:646);
+                        // identity on a single-element list
+                        if !no_rotate && g.nwait[k] >= 2 {
+                            g.wait[k * 2] = g.wait[k * 2 + 1];
+                            g.wait[k * 2 + 1] = w1;
+                        }
+                        // shape re-validation (blocked.c:649-661): the object must exist
+                        // (a non-empty list) and match the waiter's btype; the
+                        // mismatched_waiter variant tags popper 1 BLOCKED_ZSET (653-657).
+                        // The C walks the waiter list itself — membership, not a client
+                        // flag, gates the walk.
+                        let mm_w: bool = mismatched_waiter && w == 1;
+                        if (serve_no_revalidate || g.k_len[k] > 0)
+                            && (g.waitset[w] & (1 << k)) != 0
+                            && !mm_w
+                        {
+                            // FIFO witness (C3): an older waiter still in this key's list
+                            // was rotated past
+                            let mut older_match: bool = false;
+                            let mut older_any: bool = false;
+                            for pos in 0..POPPERS {
+                                let q1: usize = g.wait[k * 2 + pos];
+                                if q1 != 0 && q1 != w1 {
+                                    let q: usize = q1 - 1;
+                                    if g.block_seq[q] < g.block_seq[w] {
+                                        older_any = true;
+                                        if !(mismatched_waiter && q == 1) {
+                                            older_match = true;
+                                        }
+                                    }
+                                }
+                            }
+                            aux {
+                                if older_match { c3_violation = true; }
+                                if older_any { c3_strict_violation = true; }
+                            }
+                            // releaseBlockedEntry on the served key (blocked.c:730 ->
+                            // 566-599): unlink, drop the empty slot
+                            if g.wait[k * 2 + 1] == w1 {
+                                g.wait[k * 2 + 1] = 0;
+                                g.nwait[k] -= 1;
+                            } else if g.wait[k * 2] == w1 {
+                                g.wait[k * 2] = g.wait[k * 2 + 1];
+                                g.wait[k * 2 + 1] = 0;
+                                g.nwait[k] -= 1;
+                            }
+                            // all-keys release (blocked.c:741 -> 190 -> 455-469); the
+                            // double_unblock variant skips it, leaving a stale member
+                            if !double_unblock {
+                                for k2 in 0..KEYS {
+                                    if k2 != k && (g.waitset[w] & (1 << k2)) != 0 {
+                                        if g.wait[k2 * 2 + 1] == w1 {
+                                            g.wait[k2 * 2 + 1] = 0;
+                                            g.nwait[k2] -= 1;
+                                        } else if g.wait[k2 * 2] == w1 {
+                                            g.wait[k2 * 2] = g.wait[k2 * 2 + 1];
+                                            g.wait[k2 * 2 + 1] = 0;
+                                            g.nwait[k2] -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                            g.in_to[w] = false;   // timeout-table teardown
+                                                  // (blocked.c:215 -> timeout.c:107-115)
+                            // command re-execution (blocked.c:744-772)
+                            if serve_no_revalidate {
+                                // the variant: pop the SIGNALED key without re-scanning —
+                                // a stale (empty) slot yields element 0, the C1 violation
+                                let e: u64 = g.elems[k * 2];
+                                if g.k_len[k] > 0 {
+                                    g.elems[k * 2] = g.elems[k * 2 + 1];
+                                    g.elems[k * 2 + 1] = 0;
+                                    g.k_len[k] -= 1;
+                                }
+                                g.phase[w] = PH_SERVED;
+                                g.served_key[w] = k;
+                                g.served_elem[w] = e;
+                                aux { replies[w] += 1; }
+                            } else {
+                                // re-run the BLPOP scan in argument order
+                                // (t_list.c:1316-1327)
+                                let mut got: bool = false;
+                                let mut sk: usize = 0;
+                                for k3 in 0..KEYS {
+                                    if !got
+                                        && (g.waitset[w] & (1 << k3)) != 0
+                                        && g.k_len[k3] > 0
+                                    {
+                                        got = true;
+                                        sk = k3;
+                                    }
+                                }
+                                if got {
+                                    let e: u64 = g.elems[sk * 2];
+                                    g.elems[sk * 2] = g.elems[sk * 2 + 1];
+                                    g.elems[sk * 2 + 1] = 0;
+                                    g.k_len[sk] -= 1;
+                                    g.phase[w] = PH_SERVED;
+                                    g.served_key[w] = sk;
+                                    g.served_elem[w] = e;
+                                    aux { replies[w] += 1; }
+                                } else {
+                                    // re-block: tail re-append on every waited key
+                                    // (blocked.c:429), original deadline retained
+                                    // (CLIENT_REEXECUTING_COMMAND, blocked.c:405-408).
+                                    // Unreachable for plain BLPOP — the shape check
+                                    // guarantees k_len[k] > 0 and k is in the waitset;
+                                    // in C this arm is BLMOVE's (recon §4.9). Kept for
+                                    // fidelity (D3).
+                                    for k2 in 0..KEYS {
+                                        if (g.waitset[w] & (1 << k2)) != 0
+                                            && g.nwait[k2] < 2
+                                        {
+                                            let nw: usize = g.nwait[k2];
+                                            g.wait[k2 * 2 + nw] = w1;
+                                            g.nwait[k2] += 1;
+                                        }
+                                    }
+                                    g.block_seq[w] = g.seq_ctr;
+                                    g.seq_ctr += 1;
+                                    if timeout_reset_on_reblock && g.deadline[w] > 0 {
+                                        // the variant: reset instead of retain
+                                        g.deadline[w] = now_v + DEADLINES;
+                                    }
+                                }
+                            }
+                        }
+                        // else: the client stays blocked; the pre-serve rotation already
+                        // put it at the tail so the loop advances past it
+                        // (blocked.c:646, 653-663 fall-through)
+                        }
+                    }
+                }
+            }
+        }
+        tick => {
+            // beforeSleep's timeout phase, folded into the clock advance (D6):
+            // handleBlockedClientsTimeout reads a fresh clock and fires every expired
+            // entry (timeout.c:120, 118-137 -> blocked.c:828)
+            let now_v: u64 = load now;
+            if now_v < T_CAP {
+                lock g = db {
+                    for p in 0..POPPERS {
+                        // checkBlockedClientTimeout: an entry fires only while the
+                        // client is still blocked with that exact deadline — the
+                        // lazy-table stale filter (timeout.c:20-31; strict <, 23)
+                        if g.phase[p] == PH_BLOCKED
+                            && g.in_to[p]
+                            && g.deadline[p] < now_v + 1
+                        {
+                            // unblockClientOnTimeout: null reply (blocked.c:809 ->
+                            // 252-257), then unblockClient(1) releases every waited
+                            // key (812 -> 455-469)
+                            g.phase[p] = PH_TIMEDOUT;
+                            g.in_to[p] = false;               // timeout.c:130
+                            let w1: usize = p + 1;
+                            for k2 in 0..KEYS {
+                                if (g.waitset[p] & (1 << k2)) != 0 {
+                                    if g.wait[k2 * 2 + 1] == w1 {
+                                        g.wait[k2 * 2 + 1] = 0;
+                                        g.nwait[k2] -= 1;
+                                    } else if g.wait[k2 * 2] == w1 {
+                                        g.wait[k2 * 2] = g.wait[k2 * 2 + 1];
+                                        g.wait[k2 * 2 + 1] = 0;
+                                        g.nwait[k2] -= 1;
+                                    }
+                                }
+                            }
+                            aux { replies[p] += 1; }
+                        }
+                    }
+                    store now = now_v + 1;   // the walk's fresh read (timeout.c:120)
+                }
+            }
+        }
+        mod_block => {
+            // RM_BlockClientOnKeys: the module client blocks on keys (one-shot)
+            let r = cas mod_state: MOD_IDLE => MOD_BLOCKED;
+            match r {
+                Ok(_) => { aux { mod_ever_blocked = true; } }   // audit G4 witness
+                Err(_) => {}
+            }
+        }
+        mod_timeout => {
+            // T2: unblockClientOnTimeout for a BLOCKED_MODULE client
+            // (blocked.c:805-815). The cas failure arm IS the blocked.c:807 guard:
+            // isModuleClientUnblocked -> return ASAP (module.c:8595-8599).
+            let now_v: u64 = load now;
+            if now_v > MOD_DEADLINE {
+                let r = cas mod_state: MOD_BLOCKED => MOD_TIMEDOUT;
+                match r {
+                    Ok(_) => { aux { mod_replies += 1; } }   // timeout reply (blocked.c:809)
+                    Err(_) => {}
+                }
+            }
+        }
+        mod_core_unblock => {
+            // M2: a core-initiated unblock of a module client blocked on keys funnels
+            // through unblockClientFromModule, which queues the handle for the reply
+            // path iff it was not already queued (module.c:8644-8646 via
+            // blocked.c:193-195) — the no-strand funnel
+            let r = cas mod_state: MOD_BLOCKED => MOD_UNBLOCKED;
+            match r {
+                Ok(_) => { aux { mod_replies += 1; } }
+                Err(_) => {}
+            }
+        }
+        }
+    }
+}
+
+// ---- the module worker thread: the only true cross-thread writer (recon §2.4, §5.6) -----------
+
+proc module_thread daemon {
+    loop {
+        // wait for a module client blocked on keys (the mutex + pipe wakeup of
+        // module.c:9124-9134 collapsed into the until)
+        load mod_state until |v| v == MOD_BLOCKED;
+        // moduleUnblockClientByHandle: bc->unblocked = 1, queue for the reply path
+        // (module.c:9123-9137). If the core's timeout arm won first, the late unblock
+        // is a no-op for the client: bc->client was nulled (module.c:8647) and the
+        // reply drain skips it (module.c:9220-).
+        let r = cas mod_state: MOD_BLOCKED => MOD_UNBLOCKED;
+        match r {
+            Ok(_) => { aux { mod_replies += 1; } }
+            Err(_) => {}
+        }
+    }
+}
+
+// ---- the invariant ladder (design §4; declaration order = proof consumption order) -------------
+
+// L1: popper p is in keys[k].waiters iff p is BLOCKED with k in its waitset.
+// (registration blocked.c:415-430; all-keys release 455-469; O(1) unlink 580)
+invariant l1_waiter_membership:
+    forall k in 0..KEYS {
+        forall p in 0..POPPERS {
+            (db.wait[k * 2] == p + 1 || db.wait[k * 2 + 1] == p + 1)
+                == (db.phase[p] == PH_BLOCKED && (db.waitset[p] & (1 << k)) != 0)
+        }
+    };
+
+// L2: per-key waiter lists are compact sequences of distinct poppers, and nwait
+// agrees with the slots. (Tail insert blocked.c:429; rotation preserves the relative
+// order of the other waiters, 646. The strict block_seq order holds in the base
+// model; a shape-fail/mismatch rotation is the one documented reorder, so the
+// ordering content lives in c3_fifo_serve_order, not here.)
+invariant l2_waiter_fifo_shape:
+    forall k in 0..KEYS {
+        db.nwait[k] <= 2
+            && ((db.nwait[k] >= 1) == (db.wait[k * 2] != 0))
+            && ((db.nwait[k] == 2) == (db.wait[k * 2 + 1] != 0))
+            && (db.wait[k * 2 + 1] == 0 || db.wait[k * 2] != db.wait[k * 2 + 1])
+    };
+
+// L3: keys[k].ready iff k is queued in server.ready_keys, at most once.
+// (dedup blocked.c:535-545; delete-before-serve 379)
+invariant l3_ready_dedup:
+    db.nready <= 2
+        && !(db.nready == 2 && db.ready_q[0] == db.ready_q[1])
+        && forall k in 0..KEYS {
+            db.ready[k]
+                == ((db.nready >= 1 && db.ready_q[0] == k)
+                    || (db.nready == 2 && db.ready_q[1] == k))
+        };
+
+// L4: p is in the timeout table iff it is BLOCKED with a real deadline.
+// (add blocked.c:86 -> timeout.c:96-105; remove blocked.c:215 -> timeout.c:107-115;
+// clear-on-fire timeout.c:130)
+invariant l4_timeout_table_consistent:
+    forall p in 0..POPPERS {
+        db.in_to[p] == (db.phase[p] == PH_BLOCKED && db.deadline[p] > 0)
+    };
+
+// L3b (audit G6, ready-queue FIFO): drains dequeue in signal order — the dequeue
+// sequence is a prefix of the enqueue sequence (listAddNodeTail blocked.c:552;
+// head-order drain listFirst blocked.c:373-376; fresh-list swap 369-371;
+// server.h:2689). Witness capacity 4 covers the pusher-budget bound on signals (D1).
+invariant l3b_ready_fifo:
+    forall i in 0..4 { i >= deq_n || ready_deq[i] == ready_enq[i] };
+
+// C1 (recon C1, wake only on shape): a popper reaches SERVED only by popping a real
+// element from a real key — the serve re-validated the shape (blocked.c:649-665) and
+// the reprocess re-scanned (t_list.c:1316-1327). A wake that finds no shape leaves
+// the client blocked (blocked.c:646 rotation, no unlink). Element ids are 1-based;
+// 0 witnesses a pop from an empty key.
+invariant c1_wake_only_on_shape:
+    forall p in 0..POPPERS {
+        db.phase[p] != PH_SERVED
+            || (db.served_key[p] < KEYS
+                && db.served_elem[p] >= 1
+                && db.served_elem[p] <= PUSHER_ELEMS)
+    };
+
+// C2 (recon C2, consume exactly once): at most one reply per popper, and a popper
+// that left BLOCKED is in no waiter list — a later ready entry for the same key
+// cannot reach it (release blocked.c:566-599; all-keys 455-469; teardown 209-215;
+// dedup 535-545; de-queue before serve 379; timeout.c:130).
+invariant c2_consume_exactly_once:
+    forall p in 0..POPPERS {
+        replies[p] <= 1
+            && (db.phase[p] < PH_SERVED
+                || (db.wait[0] != p + 1
+                    && db.wait[1] != p + 1
+                    && db.wait[2] != p + 1
+                    && db.wait[3] != p + 1))
+    };
+
+// C3 (recon C3, FIFO with named nondeterminism): no serve ever rotated past an older
+// matching same-key waiter (tail insert blocked.c:429; head service with pre-serve
+// rotation 639/646; count bound 631). The strict form names the one documented
+// exception: a mismatched-btype waiter MAY be rotated past (blocked.c:653-661,
+// 329-345 comment) — c3_strict fails only under the mismatched_waiter variant.
+invariant c3_fifo_serve_order: !c3_violation;
+invariant c3_strict: !c3_strict_violation;
+
+// C4 (recon C4, no lost wakeup): a non-empty key with a matching waiter is always
+// queued for a drain (signal blocked.c:535-552; waiter presence 415-430; serve
+// 621-679; the scan-before-block dual t_list.c:1316-1327 covers the zero-waiter
+// signal drop 529-531).
+invariant c4_no_lost_wakeup:
+    forall k in 0..KEYS {
+        db.k_len[k] == 0
+            || db.ready[k]
+            || !(exists p in 0..POPPERS {
+                (db.wait[k * 2] == p + 1 || db.wait[k * 2 + 1] == p + 1)
+                    && !(mismatched_waiter && p == 1)
+            })
+    };
+
+// C4b (audit G5, no over-signaling): a ready signal fires only with a live waiter
+// — the blocking_keys lookup (dictFind NULL -> return, blocked.c:529-531) gates
+// signalKeyAsReadyLogic before the db->ready_keys dedup (535-545). The unclaimed
+// dual of c4_no_lost_wakeup: a stale ready entry must never be queued waiter-less.
+invariant c4b_signal_justified: !bad_signal;
+
+// C5 (recon C5, every block state exits at timeout): no reachable state has a
+// blocked popper whose deadline already passed — the timeout walk runs every
+// beforeSleep (timeout.c:118-137 -> blocked.c:828) and the tick arm may not advance
+// past an expired deadline (blocked.c:828 ordering; strict < at timeout.c:23).
+invariant c5_timeout_exit:
+    forall p in 0..POPPERS {
+        db.phase[p] != PH_BLOCKED || db.deadline[p] == 0 || now <= db.deadline[p]
+    };
+
+// C5b (audit G1, no early timeout): a popper reaches TIMEDOUT only once its
+// deadline is reached — the walk's comparison is strict against its fresh clock
+// read (c->bstate.timeout < now, timeout.c:23; fresh read timeout.c:120) and
+// stops at the first future deadline (timeout.c:129), so the nil reply
+// (blocked.c:809) never fires early; the walk runs before the serve in every
+// beforeSleep (blocked.c:828). The bound is `<=` against the SHARED clock, not
+// `<`: D6 folds the walk into the tick arm, where the fire precedes the
+// `store now` region boundary, so the firing step's intermediate state has
+// deadline == now (the fire condition `deadline < now_v + 1` is exactly strict
+// against the walk's fresh read). At every quiescent state deadline < now.
+invariant c5b_timeout_not_early:
+    forall p in 0..POPPERS {
+        db.phase[p] != PH_TIMEDOUT || db.deadline[p] == 0 || db.deadline[p] <= now
+    };
+
+// C6 (recon C6, module client cannot be stranded): the module client leaves BLOCKED
+// with exactly one reply across the thread boundary (module.c:8644-8646, 8595-8599,
+// 9123-9137; blocked.c:807; late replies neutralized by module.c:8651).
+invariant c6_module_no_strand:
+    mod_replies <= 1;
+    // review nit 10: the former second conjunct `mod_state <= MOD_TIMEDOUT` was
+    // vacuous (MOD_TIMEDOUT is the largest value the encoding admits) — dropped
+
+// C6a (audit G3, the reply materializes): leaving BLOCKED means exactly one reply
+// was delivered — the no-strand funnel queues the handle iff not already queued
+// (module.c:8644-8646 via blocked.c:193-195); late replies are neutralized by
+// bc->client = NULL (module.c:8647) and the reply drain (module.c:9220-).
+invariant c6a_module_reply_delivered:
+    mod_state < MOD_UNBLOCKED || mod_replies == 1;
+
+// C6b (audit G2, no early module timeout): the module timeout arm fires only past
+// the module client's deadline — the blocked.c:807 guard funnels through
+// isModuleClientUnblocked (module.c:8595-8599) under the same strict clock
+// comparison as C5b (timeout.c:23).
+invariant c6b_module_timeout_not_early:
+    mod_state != MOD_TIMEDOUT || now > MOD_DEADLINE;
+
+// C6c (audit G4, unblock needs a block): MOD_UNBLOCKED is reachable only after
+// RM_BlockClientOnKeys — moduleUnblockClientByHandle acts on a handle from a
+// currently blocked client (module.c:9123-9137; unblockClientFromModule
+// module.c:8613-8648).
+invariant c6c_module_unblock_needs_block:
+    mod_state != MOD_UNBLOCKED || mod_ever_blocked;
+
+// ---- expectations (design §5, adjusted per D3 where the base model makes a variant inert) ------
+
+expect [] => pass;
+expect [signal_lost] => violates c4_no_lost_wakeup;
+expect [serve_no_revalidate] => violates c1_wake_only_on_shape;
+expect [double_unblock] => violates l1_waiter_membership, c2_consume_exactly_once;
+    // skipping the all-keys release (blocked.c:455-469) leaves the served client in
+    // the other key's list: the stale membership breaks l1 first, the second serve
+    // from it breaks c2 — both are the same defect, named in declaration order
+expect [mismatched_waiter] => violates c3_strict;   // documents the allowed exception:
+    // c3_fifo_serve_order still passes — the nondeterminism set is exactly the
+    // documented one (blocked.c:653-661)
+expect [no_rotate, mismatched_waiter] => violates c4_no_lost_wakeup;
+    // without the rotation (blocked.c:646) the mismatched head is re-checked forever
+    // and the younger matching waiter behind it is never served
+expect [no_rotate] => pass;   // D3: with two plain BLOCKED_LIST waiters and no BLMOVE
+    // re-block, rotation is unobservable — the pre-rotation head is exactly where the
+    // unlink and any re-append land. Design §5's re-block mechanism is BLMOVE's
+    // (recon §4.9). The observable arm is the pair above.
+expect [timeout_reset_on_reblock] => pass;   // D3: the re-block arm is unreachable for
+    // plain BLPOP (the shape check at blocked.c:649 guarantees the re-scan finds the
+    // signaled key), so the reset never fires. Design §5's escape hatch ("or
+    // trivially passes — then drop the variant and note it") applied: kept as the
+    // REEXECUTING-deadline documentation hook (blocked.c:405-408).

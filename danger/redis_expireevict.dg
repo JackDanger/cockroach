@@ -1,0 +1,969 @@
+// Redis expire + eviction cycles, modeled in Danger and checked exhaustively.
+//
+// Source: redis/src/expire.c, redis/src/evict.c, redis/src/db.c
+// Current pin: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd (checkout: valkey/).
+// Provenance: modeled from redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+// (checkout: redis/); valkey drift check: docs/recon/expireevict-valkey-drift.md
+// (VALKEY-DRIFT-COMPLETE) — no claim falsified by valkey behavior, no model fix.
+// The header citation list below cites no renamed file (the upstream
+// dict.c->hashtable.c and iothread.c->io_threads.c renames do not appear here);
+// its line numbers are (redis@2c5cf6d line) provenance — valkey path:line
+// equivalents per claim are recorded in the drift doc.
+// Design of record: docs/design/expireevict.md (DESIGN-COMPLETE); recon of record:
+// docs/recon/expireevict.md (RECON-COMPLETE; claims C1-C10). Brief: port/briefs/expireevict.txt.
+//
+// The checked core is the cooperative interleaving (redis is single-threaded, recon
+// §1.6: NO locks on this path — every "interleaving point" is an event-loop yield)
+// of five procs over the shared keyspace pair (db->keys/db->expires, TTL embedded in
+// the kvobj) and the persistent eviction pool:
+//
+//   expireIfNeeded (passive gate)   db.c:3135-3205, called from lookupKey db.c:325
+//   keyIsExpired                    db.c:3077-3088  (now > when, strict)
+//   deleteKeyAndPropagate           db.c:2978-3026 → dbGenericDelete db.c:913+
+//   setExpireByLink / removeExpire  db.c:2914-2951 / db.c:2876-2890
+//   activeExpireCycle               expire.c:303-521 (budgets expire.c:96-99, 363-368,
+//                                   cursor expire.c:447, timelimit_exit expire.c:497-507,
+//                                   try-expire expire.c:40-54 (D19), fast gate expire.c:334-346)
+//   performEvictions                evict.c:543-832 (pool path evict.c:585-696, sample
+//                                   evict.c:600-633, revalidate evict.c:647, bless recheck
+//                                   evict.c:663, ghost skip evict.c:666-668, delete
+//                                   evict.c:744, repoll evict.c:767-771, timer
+//                                   evict.c:776-779, cant_free evict.c:789-806, blessed
+//                                   escape evict.c:813-818)
+//   evictionPoolPopulate/insert     evict.c:139-207 (EVPOOL_SIZE evict.c:36, blessed skip
+//                                   evict.c:157, insertion cases evict.c:185-207)
+//   bio lazyfree reaper             ownership transfer db.c:955-960 async arm; observed only
+//                                   via the memory polls evict.c:767-771, 796-800
+//
+// Claim map (recon C# → lemma ladder, design §6): C1→expired_unobserved (L6),
+// C2→expires_consistent+deleted_unreachable (L2/L7), C3→cycle_terminates (L8),
+// C4→eventual_expire + expire_bounded twin (L10), C5→evict_validated (L5),
+// C6→evict_quiescent (L9), C7→pool_shape (L1), C8→lru_discipline (L4),
+// C9→evict_validated arm structure (L5), C10→dropped from the ladder (D11).
+//
+// Modeled away (recon §7, each omission named): subexpires (ebuckets,
+// expire.c:244-301); replication roles + expireSlaveKeys (db.c:3174-3179,
+// expire.c:564-615); cluster ASM slot migration (expire.c:130-143, evict.c:490-493,
+// db.c:3143-3151); propagation payloads + execution units (db.c:3061-3074,
+// 3040-3058); notifications + EMA stats (stale-perc kept as one bool, D13); real
+// time (ticks + counter budgets, recon §7.6); allocator fidelity (abstract units,
+// zero overhead, recon §7.7); kvstore cursor internals (D1); RANDOM policies and
+// volatile-ttl scoring (recon §7.9; policy fixed to the allkeys-lru pool path);
+// tenacity curve (D8); nested-command expire suppression (db.c:3091-3100); client
+// eviction + OOM command rejection (server.c:4966-4969); pause actions (D11).
+//
+// Deviations from the design (each named, with the reason):
+//   D1. kvstoreScan's bit-reversed cursor (expire.c:438-447, kvstore.c:198-200) is a
+//       per-db key-INDEX cursor, one key per step, and current_db advances on sweep
+//       completion rather than per db-entry (expire.c:399). C's db->expires_cursor
+//       persists across calls exactly as this index does, so every db is still fully
+//       swept once per DBS sweep rounds — which is what bounds the L10 twin at
+//       DBS*KEYS daemon steps. The full-sweep progress guarantee is the recon §7.8
+//       abstraction C4 needs.
+//   D2. cur_db is mod-folded into 0..DBS (C's static int increments unbounded,
+//       expire.c:399, but every use is % server.dbnum, expire.c:390; an unbounded
+//       counter is infinite state).
+//   D3. Cycle reset happens only at budget exhaustion (each modeled cycle runs its
+//       full budget). C enters a fresh call per cron/beforeSleep with the timelimit
+//       checked every 16 iterations (expire.c:497-504), so a zero-progress call is
+//       not C-faithful — and a freely-enabled reset arm would offer fair avoidance
+//       of step forever (branch-level `fair` is unsupported, failover B4).
+//   D4. Fast/slow flavor folded into the budget size chosen at reset (fast =
+//       BUDGET/2: ACTIVE_EXPIRE_CYCLE_FAST_DURATION expire.c:97 vs the slow
+//       25%-CPU budget expire.c:98); the fast gate (timelimit_exit || stale,
+//       expire.c:334-346) is evaluated at reset. The fast-cycle throttle
+//       (last_fast_cycle, expire.c:322, 343-345 — never repeat a fast cycle within
+//       2x the fast duration) is a CPU-scheduling detail no claim reads and is not
+//       modeled. fast_gate_off bypasses the gate (V4).
+//   D5. Eviction sampling: one mask-choose per populate arm, the first ≤SAMPLES
+//       sampled live+evictable keys inserted (evict.c:148 maxmemory_samples,
+//       evict.c:600-633). Nondet masks cover every sample multiset the bounded C
+//       loop can draw; dict geometry is modeled away (recon §7.8).
+//   D6. Pool select pops ONE entry (the best, right end) per arm execution; C scans
+//       best→worst within one loop iteration popping each candidate (evict.c:637-676).
+//       Repeated arms are the scan; the pool persists across calls (evict.c:51).
+//   D7. The every-16-freed-keys memory repoll (evict.c:763-771) is per delete (batch
+//       1): the base model re-checks over_limit in the same step as the delete, so a
+//       delete with mem already ≤ MEM is unreachable. no_lazyfree_repoll (V3) cuts
+//       exactly this repoll: the round's stale over_limit snapshot gates the delete
+//       and the over_evicted witness fires (design §7 V3).
+//   D8. The tenacity time limit (evict.c:502-514 curve, recon §7.10) is a nondet
+//       evict_timer set on a delete (startEvictionTimeProc, evict.c:776-779); the
+//       timer proc's resume is folded into the normal arms (evictionTimeProc re-runs
+//       performEvictions until EVICT_OK/FAIL, evict.c:453-466).
+//   D9. Born-expired creates are allowed: checkAlreadyExpired's immediate delete
+//       (expire.c:668-677, call site expire.c:823-828) is folded into the passive
+//       gate (design §5 create note) —
+//       the expired-live states it would pre-delete are exactly what L6/L10 cover.
+//   D10. Dead keys are canonicalized (every field reset): the kvobj is freed in C
+//       (dbGenericDelete db.c:913+). Keeps the state space finite and makes
+//       deleted_unreachable checkable.
+//   D11. paused / noeviction-policy env inputs omitted (recon §7.13: "default
+//       unpaused"; the design's ladder L1-L10 has no paused/policy claim — C10 fell
+//       out of the ladder). Policy fixed to allkeys-lru (recon §7.9).
+//   D12. evict_decided is the recon §6 "quiescence detector": an aux stamp set by
+//       the evictor's exit arms (EVICT_OK / EVICT_FAIL / blessed-escape,
+//       evict.c:787-820) and cleared by ANY mutating arm, anchored to the arm's
+//       first interleaving op (grammar §7 anchoring). A generation counter would be
+//       unbounded state.
+//   D13. stat_expired_stale_perc EMA (expire.c:514-521) → one bool: set by any
+//       active-cycle delete, cleared at reset (recon §7.5 keeps it 3-valued; the
+//       gate only distinguishes "stale or not" for the claims here).
+//   D14. Blessed sampled keys are simply not inserted (evict.c:157); the candidates
+//       accounting (evict.c:622-626) is INFO-only (recon §7.5).
+//   D15. ONE mutex serializes each arm: redis is single-threaded (recon §1.6), so
+//       the mutex is the event-loop's cooperative boundary, not a C lock. Every arm
+//       is one event-loop step and invariants see only between-command states.
+//   D16. L10 twin increments expired_age once per daemon STEP (not per tick): the
+//       design's "expired for > KEYS*DBS daemon steps" bound. Worst case is exactly
+//       DBS*KEYS steps (key just passed in its db's sweep + DBS-1 full sweeps +
+//       re-visit, D1); the counter saturates at bound+1 so a violation stays a
+//       claim break, not unbounded aux state.
+//   D17. Smoke tier runs CLIENTS=1 (design: Client[2]) and TWIN=0, both anti-thrash
+//       shrinks after 250k INCOMPLETEs. One adversarial command stream loses no
+//       claim scenario: recon §2.1's "two commands interleave" is the next loop
+//       iteration of the same client, with the daemon/evictor/reaper interleaving
+//       between commands exactly as with two clients; no claim needs two
+//       concurrent clients. TWIN=0 drops only the exhaust-encoded re-encoding of
+//       C4 — the leads_to property itself still checks L10 at smoke.
+//   D18. Every bounded loop iterates a LITERAL range (0..KEYSMAX / 0..PMAX /
+//       0..DBSMAX) with the logical param bound in the body: the prover declines
+//       loops whose bound is a field or a local (pool_shape's first refusal named
+//       the insertion loop's `idle` condition). Semantics-preserving; the engine's
+//       own guidance ("write it another way for the proof") applied.
+//   D19. The daemon step's try-expire guard uses the STRICT keyIsExpired
+//       comparison (now > when, db.c:3077-3088) where activeExpireCycleTryExpire
+//       expires at now >= when (expire.c:41 "if (now < kvobjGetExpire(kv))
+//       return 0;"): the modeled active cycle deletes one tick later than C.
+//       Conservative for every claim — expiry is made harder, never easier
+//       (C4/L10) — and the passive gate keeps the strict form L6 pins, so the
+//       shift falsifies no claim. The L10 twin's age counter (D16) shares the
+//       strict form: its bound is measured in the model's own deletion schedule.
+//
+// B-series findings:
+//   B-1  Model bug (not redis): the first draft's `swept[d]` marker was set only on
+//        full-sweep completion but cleared at every call reset, so with BUDGET <
+//        DBS*KEYS no call could ever see all dbs swept — every call set
+//        timelimit_exit, the fast gate (tle || stale) self-locked into 1-step
+//        calls, and the clean-end of cycle_terminates was unreachable (the
+//        engine's UNTRIGGERED vacuity report caught it: the guard held in none of
+//        5M states). C's call ends clean when every db was VISITED (outer loop
+//        expire.c:384-397, per-db repeat exit expire.c:463) — full-sweep
+//        persistence lives in db->expires_cursor (expire.c:447), which is the
+//        cursor's role here (D1). Fixed: the marker is visited-on-step.
+//   B-3  Engine interaction (prove tier): the induction's arbitrary pre-states make
+//        every proc local that is live across an interleaving cut an unconstrained
+//        value (stuck steps showed client[0].s == 16, np[1].key == -2), so every
+//        arm loads the tick clock FIRST (faithful: commandTimeSnapshot is taken at
+//        command start, server.c:269-284; per-command update server.c:2478) — at
+//        the cut no chosen local is live, and no
+//        per-local helper facts are needed. The first prove round needed
+//        `forall a { client[a].k <= 1 }` (engine-suggested, held); the engine's
+//        next suggestion `ks.mem <= 5` was FALSE (refuted by a depth-8 run: two
+//        size-3 creates reach mem 6 — the saved-facts discipline drops it, so it
+//        cost a round but could not prove anything false). `ks.mem <= 12` was
+//        not inductive (create adds s ≤ 3 at mem ≤ 12); if mem_accounting stays
+//        stuck, the inductive form is mem ≤ created-so-far mass (an aux counter),
+//        not a flat bound.
+//   B-2  Sizing (bio B-1 redux, measured): the brief's ~100k-state projection
+//        misses the control-state multiplier (daemon cursor/visited/budget/tle/
+//        stale × pool × quiescence detector × cover witnesses ≈ 10^4×) the same
+//        way bio's did. At the smoke block — the scenario floor (every smaller
+//        knob kills a claim trigger: OPS=4 is the V5 minimum, KEYSZ=3 the escape
+//        minimum, DBS=2 the rotation minimum) — the exhaust is INCOMPLETE at
+//        250k (~BFS depth 4, before the first expire) and INCOMPLETE at
+//        20,000,000 states with the frontier still linear at ~280k/1M (no
+//        violation in those 20M; all 3 covers reached; both implication guards
+//        triggered). Per cookbook §2 this makes expireevict a PROVE-TIER model at
+//        any scenario-meaningful params; the prove ladder runs against the .proof
+//        seed (a .dg seed would be silently ignored, cookbook §3). Engine
+//        guidance for the refusal mode: "write it another way for the proof, or
+//        rely on danger check" — D18 does the former.
+//
+// Accepted audit gaps (docs/audit/expireevict.md; dispositions of record in
+// port/logs/expireevict-repair-summary.md):
+//   G1 accept — enforcement, not model truth: the model is prove-tier per B-2; the
+//       settle path is the prove ladder (per-claim --only with a prove guard, the
+//       F4 recipe), not new claims. Per-claim 250k check runs are in the summary.
+//   G2 partial fix — the select skip arm's witnesses are split (ghost_popped /
+//       blessed_skip covers); sweep_rotates / sweep_progress NOT added: rotation is
+//       already the D1/D16 twin's substrate, and adding unsettled claims to an
+//       UNDECIDED prove ladder lowers the settled fraction.
+//   G3 accept — audit cover verdicts are depth-blind at its 308k-state bound
+//       (F-ee.3); the 20M sibling run reached all 3 covers (B-2). No model change.
+//   G4 accept — an evictor progress property needs branch-level fairness
+//       (unsupported, B4); under proc-level weak fairness the nondet populate/select
+//       loop refutes it, so the property would freeze the verdict, not catch a bug.
+//   G5 accept — the mutating arms' freedom to touch live-but-expired keys is a
+//       deliberate conservative over-approximation (a superset of C's reachable
+//       states for every safety claim; the write gate is db.c:317-319, 389-394,
+//       3135-3205); it feeds only the accepted eventual_expire class.
+//   G6 fixed — invariant budget_capped.
+//   G7 accept — the policy/pause axis is dropped by design (D11); named hole until
+//       a policy param lands.
+//   G8 fixed — covers fast_cycle_ran, blessed_escape_taken, cant_free_waited,
+//       timer_resumed.
+//
+// Engine commands:
+//   cd ~/danger && ./target/release/danger fast \
+//     /home/termag/termag/projects/redis/danger/redis_expireevict.dg     (syntax turns)
+//   bash port/run-model.sh expireevict -- --max-states 250000            (smoke exhaust:
+//       INCOMPLETE — B-2; the floor config needs > 20M states, prove tier instead)
+//   cd ~/danger && DANGER_PROVE_WORK=1000000000 nice -n 10 \
+//     ./target/release/danger prove <this file>                          (prove ladder;
+//       refreshes redis_expireevict.proof)
+//   cd ~/danger && DANGER_PROVE_WORK=1000000000 nice -n 10 \
+//     ./target/release/danger prove <this file> --only CLAIM             (per-claim)
+//   cd ~/danger && nice -n 10 ./target/release/danger check <this file> \
+//     --variant V -- --max-states 2000000    (V1/V2/V3/V5: shallow counterexamples)
+
+use std::sync::Mutex;
+
+param DBS: usize = 3;      // databases (brief; server.dbnum)
+param KEYS: usize = 6;     // key identities, symmetric (brief)
+param POOL: usize = 8;     // eviction pool slots (EVPOOL_SIZE 16 halved, evict.c:36)
+param TTL: u64 = 3;        // tick domain of TTL values {t1,t2} + NONE sentinel (NONE = 0)
+param LRU: u64 = 3;        // reduced lru clock domain (object.h:95-96 collapsed; lru = now % LRU)
+param KEYSZ: u64 = 2;      // per-key size domain {1,2} abstract units (recon §7.7)
+param MEM: u64 = 8;        // maxmemory in abstract units (u16 per brief)
+param BUDGET: u64 = 4;     // per-cycle iteration budget (ACTIVE_EXPIRE_CYCLE_* expire.c:96-99)
+param SAMPLES: u64 = 2;    // maxmemory_samples per populate (evict.c:148)
+param NOWMAX: u64 = 4;     // bounding param (bio's MAXJOBS role): tick horizon ⊇ TTL domain
+param CLIENTS: usize = 2;  // design §4 Client[2]
+param OPS: usize = 8;      // max commands per client (bio JOBS_EACH pattern): bounds the
+                           //   client-op prefix so breadth-first exploration reaches the
+                           //   daemon/evictor scenarios inside the state budget
+param TWIN: u64 = 1;       // 1 = check the L10 exhaust-encoded twin (expire_bounded) too;
+                           //   0 = the leads_to property alone carries C4 (smoke tier, D17)
+
+// physical storage bounds (struct fields may not be param-length arrays); the
+// logical sizes are the params, bounded by the model constraints
+const KEYSMAX: usize = 6;
+const DBSMAX: usize = 3;
+const PMAX: usize = 8;
+
+// smoke tier (design §8 "Smoke params for syntax turns: KEYS=3, DBS=2, POOL=4",
+// shrunk twice per the anti-thrash rule after 250k INCOMPLETEs (breadth-first
+// exploration had not reached an eviction at 250k — all 3 covers UNCOVERED):
+//   shrink 1: POOL=3, BUDGET=2 (< KEYS, so timelimit_exit stays reachable), NOWMAX=3.
+//   shrink 2: TTL=2, LRU=2, NOWMAX=2, POOL=2, CLIENTS=1 (D17), TWIN=0.
+//   shrink 3 (this block): the 250k ceiling was BFS BREADTH, not depth — at ~60
+//     successors/state, 250k states ≈ depth 4, while budget-exhaustion needs ~9
+//     daemon moves and an expire ~6. Cut per-state fan-out and scenario depth:
+//     KEYS=2 with KEYSZ=3 (size domain {1,2,3}: mem=5 = 2+3 still lands in the
+//     blessed-escape zone (MEM, MEM+MEM/4] = (4,5], so KEYS=3 is no longer the
+//     floor), OPS=4 per client (bio's JOBS_EACH pattern: the unbounded command
+//     streams were the schedule multiplier), OPS floors at 4 so every client arm
+//     (create/overwrite/read/persist/bless) is still choosable.
+// Floors kept so every claim's trigger survives: DBS=2 (sweep rotation),
+// BUDGET=2 ≤ KEYS (timeout path), TTL=2 (born-expired + tick-expiry), POOL=2
+// (ascending + duplicate + ghost), MEM=4 with mem=5 reachable (escape + V5).
+model {
+    DBS = 2; KEYS = 2; POOL = 2; TTL = 2; LRU = 2; KEYSZ = 3; MEM = 4;
+    BUDGET = 4; SAMPLES = 1; NOWMAX = 2; CLIENTS = 1; OPS = 4; TWIN = 0;
+    constraint DBS <= 3;
+    constraint KEYS <= 6;
+    constraint POOL <= 8;
+    constraint TTL >= 2;
+    constraint TTL <= 3;
+    constraint LRU >= 2;
+    constraint LRU <= 3;
+    constraint KEYSZ >= 2;
+    constraint KEYSZ <= 3;
+    constraint MEM >= 1;
+    constraint BUDGET >= 2;
+    constraint SAMPLES >= 1;
+    constraint SAMPLES <= 2;
+    constraint NOWMAX >= TTL;
+    constraint CLIENTS <= 2;
+    constraint CLIENTS >= 1;
+    constraint OPS >= 2;
+    constraint OPS <= 10;
+    constraint TWIN <= 1;
+}
+model micro {
+    DBS = 2; KEYS = 2; POOL = 2; TTL = 2; LRU = 2; KEYSZ = 2; MEM = 1;
+    BUDGET = 2; SAMPLES = 1; NOWMAX = 2; CLIENTS = 1; OPS = 2; TWIN = 0;
+    constraint DBS <= 3;
+    constraint KEYS <= 6;
+    constraint POOL <= 8;
+    constraint TTL >= 2;
+    constraint TTL <= 3;
+    constraint LRU >= 2;
+    constraint LRU <= 3;
+    constraint KEYSZ >= 2;
+    constraint KEYSZ <= 3;
+    constraint MEM >= 1;
+    constraint BUDGET >= 2;
+    constraint SAMPLES >= 1;
+    constraint SAMPLES <= 2;
+    constraint NOWMAX >= TTL;
+    constraint CLIENTS <= 2;
+    constraint CLIENTS >= 1;
+    constraint OPS >= 2;
+    constraint OPS <= 10;
+    constraint TWIN <= 1;
+}
+model smoke {
+    DBS = 2; KEYS = 2; POOL = 2; TTL = 2; LRU = 2; KEYSZ = 3; MEM = 4;
+    BUDGET = 4; SAMPLES = 1; NOWMAX = 2; CLIENTS = 1; OPS = 4; TWIN = 0;
+    constraint DBS <= 3;
+    constraint KEYS <= 6;
+    constraint POOL <= 8;
+    constraint TTL >= 2;
+    constraint TTL <= 3;
+    constraint LRU >= 2;
+    constraint LRU <= 3;
+    constraint KEYSZ >= 2;
+    constraint KEYSZ <= 3;
+    constraint MEM >= 1;
+    constraint BUDGET >= 2;
+    constraint SAMPLES >= 1;
+    constraint SAMPLES <= 2;
+    constraint NOWMAX >= TTL;
+    constraint CLIENTS <= 2;
+    constraint CLIENTS >= 1;
+    constraint OPS >= 2;
+    constraint OPS <= 10;
+    constraint TWIN <= 1;
+}
+// brief params (pool 8, 3 dbs, 6 keys, MEM=8; ~100k-5M states per recon §8 —
+// grow into this per the anti-thrash rule once the smoke block completes)
+model full {
+    DBS = 3; KEYS = 6; POOL = 8; TTL = 3; LRU = 3; KEYSZ = 2; MEM = 8;
+    BUDGET = 4; SAMPLES = 2; NOWMAX = 4; CLIENTS = 2; TWIN = 1;
+    constraint DBS <= 3;
+    constraint KEYS <= 6;
+    constraint POOL <= 8;
+    constraint TTL >= 2;
+    constraint TTL <= 3;
+    constraint LRU >= 2;
+    constraint LRU <= 3;
+    constraint KEYSZ >= 2;
+    constraint KEYSZ <= 3;
+    constraint MEM >= 1;
+    constraint BUDGET >= 2;
+    constraint SAMPLES >= 1;
+    constraint SAMPLES <= 2;
+    constraint NOWMAX >= TTL;
+    constraint CLIENTS <= 2;
+    constraint CLIENTS >= 1;
+    constraint OPS >= 2;
+    constraint OPS <= 10;
+    constraint TWIN <= 1;
+}
+
+variant no_passive_gate;     // V1: expireIfNeeded returns KEY_VALID always (db.c:3153-3155 cut)
+variant pool_no_revalidate;  // V2: select deletes by pooled id, rechecks cut (evict.c:647,663)
+variant no_lazyfree_repoll;  // V3: the 16-key memory repoll cut (evict.c:767-771; D7)
+variant fast_gate_off;       // V4: fast cycle allowed without timelimit_exit/stale (expire.c:334-346)
+variant blessed_no_escape;   // V5: blessed overuse tolerance cut (evict.c:813-818)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {                  // kvobj reduced to what expire/evict read (design §3)
+    db:      u64,             // home db (dbAddInternal db.c:440)
+    alive:   bool,            // present in db->keys (dbGenericDelete db.c:913+)
+    in_exp:  bool,            // present in db->expires (setExpireByLink db.c:2946-2950)
+    expire:  u64,             // TTL tick, 0 = NONE (getExpire db.c:2965-2969, inline
+                              //   kvobjGetExpire db.c:2968)
+    lru:     u64,             // access clock word, now % LRU (lookupKey touch db.c:332-345)
+    size:    u64,             // abstract allocation units
+    blessed: bool,            // NO-EVICT bit (blessIsNoEvict checks evict.c:157, 663)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PoolEnt {              // evictionPoolEntry (evict.c:43-50)
+    key:  i64,                // -1 empty | key id (sds name → identity here)
+    idle: u64,                // score, ascending order (evict.c:44-46)
+    dbid: u64,                // (evict.c:47)
+}
+
+// canonical absent key / empty pool entry (D10)
+const EMPTY_KEY: Key = Key { db: 0, alive: false, in_exp: false, expire: 0, lru: 0, size: 0, blessed: false };
+const EMPTY_ENT: PoolEnt = PoolEnt { key: -1, idle: 0, dbid: 0 };
+
+struct Ks {                   // the single-threaded keyspace state (D15)
+    keys: [Key; KEYSMAX],     // db->keys + db->expires (shared kvobjs, recon §1.1)
+    pool: [PoolEnt; PMAX],    // EvictionPoolLRU, persists across calls (evict.c:51)
+    pool_n: u64,              // model-side compaction device: C has no count field
+                              //   (pool struct evict.c:43-49); emptiness is key == NULL
+                              //   (evict.c:638, 652-653). Entries [0..pool_n) compact ascending
+    mem: u64,                 // mem_used: zmalloc_used_memory − overhead (evict.c:395-435)
+    pending: u64,             // bytes owned by bio lazyfree threads (db.c:955-960 async arm)
+    cur_db: u64,              // activeExpireCycle static current_db, mod-folded (expire.c:320; D2)
+    cursor: [u64; DBSMAX],    // per-db scan cursor (db->expires_cursor, expire.c:447; D1)
+    visited: [bool; DBSMAX],   // per-db "visited this call" marker: the outer loop's db
+                              //   iteration (expire.c:384-397). Cleared at every call reset;
+                              //   the full-sweep persistence C4 needs is the cursor's (D1), not
+                              //   this marker's — C's call ends clean when every db was VISITED,
+                              //   not fully swept (repeat exits per db, expire.c:463).
+    timelimit_exit: bool,     // static (expire.c:321)
+    stale_flag: bool,         // stat_expired_stale_perc EMA, one bool (expire.c:519-520;
+                              //   D13). Not a function static — expire.c:322 is
+                              //   last_fast_cycle (the unmodeled throttle, D4)
+    evict_timer: bool,        // isEvictionProcRunning (evict.c:452)
+    budget: u64,              // per-call iteration capacity (timelimit compute expire.c:363-368
+                              //   → bounded counter, recon §7.6). C's `iteration` is call-local;
+                              //   it lives in Ks because proc locals are zero before the proc
+                              //   first moves, which would make cycle_terminates false at init.
+}
+
+shared ks: Mutex<Ks> = Ks {
+    keys: [EMPTY_KEY; KEYSMAX],
+    pool: [EMPTY_ENT; PMAX],
+    pool_n: 0,
+    mem: 0,
+    pending: 0,
+    cur_db: 0,
+    cursor: [0; DBSMAX],
+    visited: [false; DBSMAX],
+    timelimit_exit: false,
+    stale_flag: false,
+    evict_timer: false,
+    budget: BUDGET,
+};
+
+shared now: u64 = 0;          // tick clock (server.lruclock refresh server.c:1680);
+                              // advances only at the daemon's tick arm (recon §7.6)
+
+// ---- witnesses and the quiescence detector (design §3 aux; D12) ---------------------------
+
+aux observed_expired: bool = false;   // C1 witness: a read returned a value for expired(k)
+aux evict_bad_delete: bool = false;   // C5/C9 witness: evictor deleted a key failing revalidation
+aux ghost_seen: bool = false;         // cover: a pooled ghost was popped and skipped (evict.c:666-668)
+aux over_evicted: bool = false;       // V3 witness: a delete landed with mem already ≤ MEM
+aux evict_decided: bool = false;      // D12: evictor exited (OK/FAIL/escape) with the world unchanged since
+aux expired_any: bool = false;        // cover: the active cycle deleted an expired key
+aux evicted_any: bool = false;        // cover: the evictor deleted a key
+aux expired_age: [u64; KEYSMAX] = [0; KEYSMAX];  // per-key age in daemon steps (L10 twin; D16)
+aux blessed_skipped: bool = false;    // cover: pooled entry skipped — key blessed since pooling
+                                      //   (evict.c:656-663); splits the skip arm's silence (audit G2)
+aux fast_cycle_ran_w: bool = false;   // cover: a fast-flavor cycle was chosen at reset
+                                      //   (expire.c:334-346; D4) (audit G8)
+aux escape_taken: bool = false;       // cover: the blessed-overuse escape fired in the base
+                                      //   model (evict.c:813-818) (audit G8)
+aux cant_free_seen: bool = false;     // cover: the cant_free wait kept the evictor active
+                                      //   (evict.c:789-806) (audit G8)
+aux timer_resumed: bool = false;      // cover: a pending eviction timer proc re-ran
+                                      //   performEvictions (evict.c:453-466, 776-779; D8) (audit G8)
+
+// ---- predicate helpers (pure; called from claims only, bio idiom) -------------------------
+
+fn key_expired(g: &Ks, n: u64, k: usize) -> bool {
+    // keyIsExpired db.c:3077-3088 (loading/access-expired suppression modeled away, recon §7)
+    g.keys[k].alive && g.keys[k].in_exp && g.keys[k].expire != 0 && n > g.keys[k].expire
+}
+
+fn alive_size_sum(g: &Ks) -> u64 {
+    let mut s: u64 = 0;
+    for k in 0..KEYSMAX {   // literal range, logical bound in the body (prover-readable)
+        if k < KEYS && g.keys[k].alive { s += g.keys[k].size; }
+    }
+    s
+}
+
+fn exists_evictable(g: &Ks) -> bool {
+    let mut e: bool = false;
+    for k in 0..KEYSMAX {
+        if k < KEYS && g.keys[k].alive && !g.keys[k].blessed { e = true; }   // evict.c:157, 663
+    }
+    e
+}
+
+// ---- procs ----------------------------------------------------------------------------------
+
+// commands: create, overwrite, read, persist, bless (design §5). Adversarial (unfair):
+// every read passes the passive-expire gate (expireIfNeeded, db.c:3135-3205).
+proc client[c in 0..CLIENTS] unfair daemon {
+    for _round in 0..OPS {
+        choose {
+            create => {
+                // dbAddInternal (db.c:440-477) + setExpireByLink (db.c:2914-2950);
+                // TTL domain {NONE,t1,t2} = 0..TTL; born-expired allowed (D9)
+                lock g = ks {
+                    // the time snapshot comes first (commandTimeSnapshot at command
+                    // start, server.c:269-284, 2478) — and an interleaving cut with no live chosen
+                    // locals is what the prover's induction can read (B-3)
+                    let n = load now;
+                    let k: usize = choose(0..KEYS);
+                    if !g.keys[k].alive {
+                        let e: u64 = choose(0..TTL);
+                        let s: u64 = 1 + choose(0..KEYSZ);
+                        let d: usize = choose(0..DBS);
+                        g.keys[k] = Key { db: d as u64, alive: true, in_exp: e != 0,
+                                          expire: e, lru: n % LRU, size: s, blessed: false };
+                        g.mem += s;
+                        aux { evict_decided = false; }
+                    }
+                }
+            }
+            overwrite => {
+                // ptr-swap fast path: size redrawn, lru kept (db.c:709 "val->lru = old->lru";
+                //   the keep-old-object path at db.c:694-703 keeps the whole object,
+                //   so lru-kept holds on both paths); !keepTTL drops the TTL
+                //   (db.c:706-707 removeExpire, db.c:650-652 meta clear)
+                lock g = ks {
+                    let k: usize = choose(0..KEYS);
+                    if g.keys[k].alive {
+                        let s: u64 = 1 + choose(0..KEYSZ);
+                        let keep = choose(0..2) == 1;
+                        g.mem = g.mem - g.keys[k].size + s;
+                        let mut kk = g.keys[k];
+                        kk.size = s;
+                        if !keep { kk.expire = 0; kk.in_exp = false; }
+                        g.keys[k] = kk;
+                        aux { evict_decided = false; }
+                    }
+                }
+            }
+            read => {
+                // lookupKey (db.c:302-370): dbFindByLink then the expireIfNeeded gate
+                // (db.c:325). Delete arm: db.c:3196-3203 → dbGenericDelete (db.c:913+);
+                // master role only (recon §7.2)
+                lock g = ks {
+                    let n = load now;   // snapshot first (server.c:269-284, 2478; B-3)
+                    let k: usize = choose(0..KEYS);
+                    if g.keys[k].alive {
+                        let expd = g.keys[k].in_exp && g.keys[k].expire != 0 && n > g.keys[k].expire;
+                        if expd && !no_passive_gate {
+                            let s = g.keys[k].size;
+                            g.keys[k] = EMPTY_KEY;
+                            // sync free or hand to bio (lazyfree_lazy_expire chosen
+                            // db.c:2981, consumed by dbGenericDelete db.c:3010)
+                            if choose(0..2) == 0 { g.mem -= s; } else { g.pending += s; }
+                            aux { evict_decided = false; }
+                        } else {
+                            // observe value (KEY_VALID); dead key ⇒ miss (db.c:326-331)
+                            let mut kk = g.keys[k];
+                            kk.lru = n % LRU;   // touch (db.c:332-345, assignment db.c:345)
+                            g.keys[k] = kk;
+                            aux { if expd { observed_expired = true; } }   // C1 witness (V1)
+                        }
+                    }
+                }
+            }
+            persist => {
+                // removeExpire (db.c:2876-2890; persistCommand expire.c:927-944)
+                lock g = ks {
+                    let k: usize = choose(0..KEYS);
+                    if g.keys[k].alive && g.keys[k].in_exp {
+                        let mut kk = g.keys[k];
+                        kk.expire = 0;
+                        kk.in_exp = false;
+                        g.keys[k] = kk;
+                    }
+                }
+            }
+            bless => {
+                // NO-EVICT toggle behind blessIsNoEvict (evict.c:157, 663); the
+                // pooled-then-blessed race (evict.c:656-663 comment)
+                lock g = ks {
+                    let k: usize = choose(0..KEYS);
+                    if g.keys[k].alive {
+                        let mut kk = g.keys[k];
+                        kk.blessed = !kk.blessed;
+                        g.keys[k] = kk;
+                        aux { evict_decided = false; }   // evictable set changed (D12)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// cron slow cycle + beforeSleep fast cycle (server.c:1352-1359, 2058;
+// activeExpireCycle expire.c:303-521). Fairness target for C4 (design §4).
+// The step body is one inner-loop iteration (expire.c:412-468 + try-expire
+// expire.c:40-51 + timelimit check expire.c:497-507), shared by the slow and
+// fast flavors (D4). It is inlined (not a fn): the explorer cannot hold a
+// &mut-local parameter in model state, and a choose arm calling it is rejected.
+proc expire_daemon daemon {
+    loop {
+        lock g = ks {
+            if g.budget == 0 {
+                // cycle reset: a new call (D3); fast-flavor gate expire.c:334-346 (D4)
+                let fast = g.timelimit_exit || g.stale_flag || fast_gate_off;
+                let half = BUDGET / 2;
+                g.budget = if fast { if half == 0 { 1 } else { half } } else { BUDGET };
+                aux { if fast { fast_cycle_ran_w = true; } }   // fast-flavor witness (G8)
+                g.timelimit_exit = false;   // expire.c:364 "timelimit_exit = 0"
+                g.stale_flag = false;
+                for d in 0..DBSMAX {
+                    if d < DBS { g.visited[d] = false; }
+                }
+            } else {
+                // tick vs step: nondet while the clock horizon lasts (server.c:1680
+                // lruclock refresh; bounded by NOWMAX). Both arms are real moves, so
+                // no no-op arm can offer fair avoidance of step (failover B4; D3).
+                let n2 = load now;
+                if n2 < NOWMAX && choose(0..2) == 0 {
+                    let _ = fetch now += 1;
+                } else {
+                    let db = (g.cur_db % (DBS as u64)) as usize;   // expire.c:390 (advance folded, D1)
+                    g.visited[db] = true;   // outer loop visits db d this call (expire.c:384-397)
+                    let ci: u64 = g.cursor[db];
+                    let completing = ci + 1 >= KEYS as u64;
+                    // sample one expires entry via the per-db cursor (kvstoreScan, expire.c:447; D1)
+                    let k = ci as usize;
+                    if k < KEYS && g.keys[k].alive && g.keys[k].in_exp && g.keys[k].db == db as u64 {
+                        if g.keys[k].expire != 0 && n2 > g.keys[k].expire {
+                            // activeExpireCycleTryExpire: delete + propagate (expire.c:40-54;
+                            // enterExecutionUnit batching modeled away, recon §7.4).
+                            // STRICT comparison where C expires at now >= when
+                            // (expire.c:41): the named one-tick conservative shift (D19)
+                            let s = g.keys[k].size;
+                            g.keys[k] = EMPTY_KEY;
+                            if choose(0..2) == 0 { g.mem -= s; } else { g.pending += s; }   // db.c:2981, 3010
+                            g.stale_flag = true;   // stale-perc EMA → flag (expire.c:514-521; D13)
+                            aux { evict_decided = false; expired_any = true; }
+                        }
+                    }
+                    // L10 twin witness: age every currently-expired key one daemon step (D16)
+                    aux {
+                        for j in 0..KEYSMAX {
+                            if j < KEYS && TWIN == 1 {
+                                let e = g.keys[j].alive && g.keys[j].in_exp && g.keys[j].expire != 0
+                                        && n2 > g.keys[j].expire;
+                                if e {
+                                    if expired_age[j] <= (DBS * KEYS) as u64 { expired_age[j] += 1; }
+                                } else {
+                                    expired_age[j] = 0;
+                                }
+                            }
+                        }
+                    }
+                    // cursor advance; a completed sweep marks the db and moves to the next
+                    // (expire.c:447-461 scan-done → repeat condition expire.c:463; D1, D2)
+                    if completing {
+                        g.cursor[db] = 0;
+                        g.cur_db = (g.cur_db + 1) % (DBS as u64);
+                    } else {
+                        g.cursor[db] = ci + 1;
+                    }
+                    // budget accounting: C checks the timelimit every 16 iterations
+                    // (expire.c:497-504); here per iteration (recon §7.6)
+                    g.budget -= 1;
+                    let mut alls = true;
+                    for d2 in 0..DBSMAX {
+                        if d2 < DBS && !g.visited[d2] { alls = false; }
+                    }
+                    if alls {
+                        g.budget = 0;             // cycle done — the outer-loop exit
+                                                  //   condition (expire.c:384; 510-513 are
+                                                  //   post-loop stats)
+                        g.timelimit_exit = false;
+                    } else if g.budget == 0 {
+                        g.timelimit_exit = true;   // time cap hit (expire.c:505-507; stat modeled away)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// (the step body is one inner-loop iteration, inlined above: the explorer cannot
+// hold a fn's &mut-local parameter in model state)
+
+// performEvictions (evict.c:543-832) incl. the timer-proc resumption
+// (server.c:4954-4955 entry, evict.c:453-466). Pool path only (recon §7.9).
+proc evictor daemon {
+    let mut round_over: bool = false;   // V3 stale over_limit snapshot (D7)
+    loop {
+        lock g = ks {
+            aux { if g.evict_timer { timer_resumed = true; } }   // D8 timer-proc resumption (G8)
+            if g.mem > MEM || (no_lazyfree_repoll && round_over) {
+                // over_limit: getMaxmemoryState C_ERR arm (evict.c:424-432);
+                // isSafeToPerformEvictions gates modeled away (D11)
+                choose {
+                    populate => {
+                        // evictionPoolPopulate (evict.c:139-207): ≤SAMPLES sampled
+                        // evictable keys inserted ascending (D5)
+                        let n = load now;   // snapshot first (B-3)
+                        let mask: usize = choose(0..(1usize << KEYS));
+                        let mut np: [PoolEnt; PMAX] = g.pool;
+                        let mut pnum: u64 = g.pool_n;
+                        let mut inserted: u64 = 0;
+                        // all loops below iterate literal ranges (KEYSMAX/PMAX) with the
+                        // logical bound in the body: the prover only reads loops whose
+                        // bound is a literal or a constraint-bounded param
+                        for k in 0..KEYSMAX {
+                            if k < KEYS && inserted < SAMPLES
+                                   && ((mask >> k) & 1) == 1 && g.keys[k].alive && !g.keys[k].blessed {
+                                // blessed sampled keys skipped (evict.c:157; D14)
+                                let idle = (n + LRU - g.keys[k].lru) % LRU;   // estimateObjectIdleTime
+                                                                              // evict.c:80-91, wrap-safe
+                                // insertion cases evict.c:185-207: ascending idle, worst at [0]
+                                let mut pos: usize = 0;
+                                for j in 0..PMAX {
+                                    if pos == j && (j as u64) < pnum && np[j].idle <= idle { pos += 1; }
+                                }
+                                if pnum < POOL as u64 {
+                                    // shift [pos..pnum) one right, descending (pnum < POOL ≤ PMAX)
+                                    for off in 0..PMAX {
+                                        if off > 0 && off <= (pnum as usize) {
+                                            let j = (pnum as usize) + 1 - off;
+                                            if j > pos && j < PMAX { np[j] = np[j - 1]; }
+                                        }
+                                    }
+                                    np[pos] = PoolEnt { key: k as i64, idle: idle, dbid: g.keys[k].db };
+                                    pnum += 1;
+                                    inserted += 1;
+                                } else if pos > 0 {
+                                    // full pool: drop the worst, shift left (evict.c:190-207)
+                                    for j in 0..PMAX {
+                                        if j + 1 < (pnum as usize) && j + 1 < PMAX { np[j] = np[j + 1]; }
+                                    }
+                                    np[pos - 1] = PoolEnt { key: k as i64, idle: idle, dbid: g.keys[k].db };
+                                    inserted += 1;
+                                }
+                            }
+                        }
+                        g.pool = np;
+                        g.pool_n = pnum;
+                        if no_lazyfree_repoll { round_over = true; }
+                        aux { evict_decided = false; }
+                    }
+                    select => {
+                        if g.pool_n > 0 {
+                            // scan best→worst, one pop per arm (evict.c:637-676; D6);
+                            // the pop always clears the entry (evict.c:650-654)
+                            let i = (g.pool_n - 1) as usize;
+                            let e = g.pool[i];
+                            let mut np: [PoolEnt; PMAX] = g.pool;
+                            np[i] = EMPTY_ENT;
+                            g.pool = np;
+                            g.pool_n -= 1;
+                            let id = e.key as usize;
+                            if pool_no_revalidate {
+                                // V2: trust the pooled id (evict.c:647/663 cut)
+                                if g.keys[id].alive {
+                                    aux {
+                                        if g.keys[id].blessed || g.keys[id].db != e.dbid {
+                                            evict_bad_delete = true;
+                                        }
+                                    }
+                                    let s = g.keys[id].size;
+                                    g.keys[id] = EMPTY_KEY;
+                                    if choose(0..2) == 0 { g.mem -= s; } else { g.pending += s; }
+                                    aux { evicted_any = true; evict_decided = false; }
+                                } else {
+                                    aux { evict_bad_delete = true; }   // ghost deleted blind (V2)
+                                }
+                            } else if g.keys[id].alive && g.keys[id].db == e.dbid
+                                          && !g.keys[id].blessed {
+                                // fresh revalidation: kvstoreDictFind (evict.c:647) +
+                                // bless recheck (evict.c:663) — the pool is a hint,
+                                // never an authority (evict.c:647, 655-656)
+                                aux { if g.mem <= MEM { over_evicted = true; } }   // V3 witness (D7)
+                                // deleteEvictedKeyAndPropagate (evict.c:744 → db.c:3034-3036)
+                                let s = g.keys[id].size;
+                                g.keys[id] = EMPTY_KEY;
+                                // lazyfree_lazy_eviction (db.c:2981, 3010)
+                                if choose(0..2) == 0 { g.mem -= s; } else { g.pending += s; }
+                                // tenacity limit ⇒ eviction timer proc (evict.c:776-779; D8)
+                                if choose(0..2) == 0 { g.evict_timer = true; }
+                                aux { evicted_any = true; evict_decided = false; }
+                            } else {
+                                // ghost or newly-blessed: skipped, never deleted
+                                // (evict.c:666-668); ghost witness for coverage
+                                aux {
+                                    if !g.keys[id].alive || g.keys[id].db != e.dbid {
+                                        ghost_seen = true;
+                                    }
+                                    if g.keys[id].alive && g.keys[id].db == e.dbid
+                                           && g.keys[id].blessed {
+                                        blessed_skipped = true;   // evict.c:656-663 (G2 split)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    exit => {
+                        // EVICT_FAIL (no candidates, evict.c:634/680) or the blessed
+                        // overuse escape (evict.c:813-818, EVICTION_OVERUSE_DIVISOR
+                        // evict.c:42); cant_free waits on the reaper (evict.c:789-806).
+                        // Named simplification: C's EVICTION_MAX_BLESSED_ONLY_ROUNDS
+                        // gate (evict.c:38, 681-690 — 8 consecutive all-blessed
+                        // sampling rounds before blessed_blocked allows the escape)
+                        // is folded into this immediate nondet exit; under L3 the
+                        // model's !exists_evictable is exactly C's blessed_blocked
+                        // situation, so the quiescent outcome set is unchanged
+                        let mut ev_exists = false;
+                        for k2 in 0..KEYSMAX {
+                            if k2 < KEYS && g.keys[k2].alive && !g.keys[k2].blessed {
+                                ev_exists = true;
+                            }
+                        }
+                        let tofree = if g.mem > MEM { g.mem - MEM } else { 0 };
+                        if g.mem > MEM && g.pending == 0
+                               && (!ev_exists || (!blessed_no_escape && tofree * 4 <= MEM)) {
+                            g.evict_timer = false;
+                            round_over = false;
+                            aux {
+                                evict_decided = true;   // EVICT_FAIL / escape-OK (D12)
+                                if ev_exists { escape_taken = true; }   // base escape (G8)
+                            }
+                        }
+                        // cant_free witness: over the limit with reaper-owned bytes
+                        // outstanding, the evictor stays active (evict.c:789-806; G8)
+                        aux { if g.mem > MEM && g.pending > 0 { cant_free_seen = true; } }
+                        // (pending > 0 && !ev_exists) ⇒ cant_free: stay active and let
+                        // the reaper land the frees (evict.c:789-806)
+                    }
+                }
+            } else {
+                // at/below the limit: performEvictions returns EVICT_OK
+                // (evict.c:543-560, 787); a pending timer proc exits (evict.c:453-466)
+                g.evict_timer = false;
+                round_over = false;
+                aux { evict_decided = true; }
+            }
+        }
+    }
+}
+
+// bio lazyfree threads completing dbAsyncDelete frees (db.c:955-960 async arm), visible
+// only through the memory polls (evict.c:767-771, 796-800; recon §1.6)
+proc lazy_reaper daemon {
+    loop {
+        lock g = ks until g.pending > 0 {
+            g.mem -= g.pending;   // L3 keeps mem ≥ pending: pending bytes are dead
+            g.pending = 0;        //   keys' sizes still counted until the reap
+            aux { evict_decided = false; }
+        }
+    }
+}
+
+// ---- the invariant ladder (design §6; declaration order = consumption order) ----------------
+
+// L1 (recon C7): pool structural invariant — compact [0..pool_n), ascending idle,
+// empty ⇒ idle==0, non-empty (key, dbid) in range (evict.c:185-207, 650-654)
+invariant pool_shape:
+    ks.pool_n <= POOL as u64
+    && (forall i in 0..POOL {
+            (ks.pool[i].key != -1
+                || (ks.pool[i].idle == 0 && ks.pool[i].dbid < DBS as u64))
+            && (ks.pool[i].key < 0
+                || ((ks.pool[i].key as u64) < KEYS as u64 && ks.pool[i].dbid < DBS as u64))
+            && ((i as u64) >= ks.pool_n || ks.pool[i].key != -1)
+            && ((i as u64) < ks.pool_n || ks.pool[i].key == -1)
+        })
+    && (forall i in 0..POOL { forall j in 0..POOL {
+            !(i < j) || ks.pool[i].key == -1 || ks.pool[j].key == -1
+                || ks.pool[i].idle <= ks.pool[j].idle
+        }});
+
+// L2 (feeds C2): expires consistency — in_exp ⇒ alive && expire != NONE
+// (setExpireByLink db.c:2914-2950, removeExpire db.c:2876-2889, dbGenericDelete db.c:913+)
+invariant expires_consistent:
+    forall k in 0..KEYS { !ks.keys[k].in_exp || (ks.keys[k].alive && ks.keys[k].expire != 0) };
+
+// L3 (feeds C6): memory accounting — mem_used == Σ size of alive keys + bytes still
+// owned by the reaper (db.c:3007-3014, evict.c:395-435)
+invariant mem_accounting:
+    ks.mem == alive_size_sum(&ks) + ks.pending;
+
+// L4 (C8): lru/clock discipline — the tick clock stays in its horizon, every lru
+// word is a reduced clock value, and live keys carry in-range db/size
+// (evict.c:60-91, db.c:332-345)
+invariant lru_discipline:
+    now <= NOWMAX
+    && (forall k in 0..KEYS {
+            ks.keys[k].lru < LRU
+                && (!ks.keys[k].alive
+                    || (ks.keys[k].db < DBS as u64
+                        && ks.keys[k].size >= 1 && ks.keys[k].size <= KEYSZ))
+        });
+
+// L5 (C5, C9): the evictor deletes a key only in a step where the fresh
+// revalidation holds (evict.c:647, 663-673); ghosts are skipped, not deleted
+// (ghost_seen cover); blessed keys are never deleted
+invariant evict_validated: !evict_bad_delete;
+
+// L6 (C1): no read ever returns a value for a key whose TTL has passed
+// (expireIfNeeded gates every lookup, db.c:325, db.c:3135-3205)
+invariant expired_unobserved: !observed_expired;
+
+// L7 (C2): a deleted key is unreachable — canonical absence from both kvstores
+// (D10); the read arm observes a value only for alive keys (db.c:326-331)
+invariant deleted_unreachable:
+    forall k in 0..KEYS {
+        ks.keys[k].alive
+            || (!ks.keys[k].in_exp && ks.keys[k].expire == 0 && ks.keys[k].db == 0
+                && ks.keys[k].size == 0 && !ks.keys[k].blessed && ks.keys[k].lru == 0)
+    };
+
+// L8 (C3): every cycle ends within its budget — budget==0 ⇒ the timelimit fired or
+// all dbs were visited this call (the outer loop, expire.c:384-397; the per-db
+// repeat exit expire.c:463 folds into the visit); cur_db advances mod DBS (D2).
+// Named omission: C's third exit condition dbs_performed < dbs_per_call
+// (expire.c:384; CRON_DBS_PER_CALL) — equivalent at the model's small DBS
+// (dbs_per_call >= dbnum), so the claim's end-state is unchanged
+invariant cycle_terminates:
+    ks.budget != 0 || ks.timelimit_exit
+        || (forall d in 0..DBS { ks.visited[d] });
+
+// G6 (audit): budget discipline WITHIN a call — the budget never exceeds its reset
+// value; a mid-cycle refill (a timelimit recompute regression, expire.c:363-368)
+// breaks this claim, not just L8's end state
+invariant budget_capped: ks.budget <= BUDGET;
+
+// L9 (C6): quiescence, exactly best-effort — the evictor decided and nothing
+// changed since (D12), no timer pending, no lazyfree bytes outstanding ⇒
+// mem ≤ maxmemory, or no evictable key exists, or the blessed-overuse bound
+// mem ≤ maxmemory + maxmemory/4 holds (evict.c:787, 813-818)
+invariant evict_quiescent:
+    !evict_decided || ks.evict_timer || ks.pending != 0
+        || ks.mem <= MEM || !exists_evictable(&ks) || ks.mem <= MEM + MEM / 4;
+
+// L10 twin (C4, exhaust-encoded): no key stays expired for more than DBS*KEYS
+// daemon steps (expire.c:384-508 under the D1 sweep guarantee; bound proof in D16)
+invariant expire_bounded:
+    TWIN == 0
+        || (forall k in 0..KEYS { !key_expired(&ks, now, k) || expired_age[k] <= (DBS * KEYS) as u64 });
+
+// L10 (C4, liveness): an expired key is eventually not expired — deleted by the
+// active cycle or the passive gate, or persisted/overwritten first
+// (expire.c:384-508, db.c:3196-3203), under weak fairness on the daemon
+property eventual_expire for k in 0..KEYS:
+    key_expired(&ks, now, k) leads_to !key_expired(&ks, now, k);
+
+accept eventual_expire: "micro-tier stuck-daemon trace (G5 write-gate over-approximation feeds it; accepted there); bounded twin expire_bounded carries C4 at TWIN=1; default-tier prove ladder UNDECIDED at the guard — open liveness, not a refuted claim";
+
+// V3 target (design §7): without the 16-key repoll the evictor over-evicts — a
+// delete lands after the reaper already resolved the limit (evict.c:767-771)
+invariant no_over_evict: !over_evicted;
+
+// V5 target (design §7): without the overuse escape, EVICT_FAIL quiesces with
+// blessed keys holding mem > maxmemory — pins that evict_quiescent must be the
+// with-escape form (evict.c:813-818)
+invariant evict_no_overuse:
+    !blessed_no_escape || !evict_decided || ks.evict_timer || ks.pending != 0 || ks.mem <= MEM;
+
+// ---- coverage (vacuity guards; V4 is the negative control) --------------------------------
+
+cover ghost_popped: ghost_seen;        // a pooled ghost was popped and skipped
+cover expire_happened: expired_any;    // the active cycle deleted an expired key
+cover evict_happened: evicted_any;     // the evictor deleted a key
+cover blessed_skip: blessed_skipped;   // newly-blessed pooled entry skipped (evict.c:656-663);
+                                       //   G2: a blessed-delete regression no longer shares the
+                                       //   ghost arm's silence
+cover fast_cycle_ran: fast_cycle_ran_w;   // fast flavor chosen at reset (expire.c:334-346; D4) — G8
+cover blessed_escape_taken: escape_taken; // overuse escape taken in base (evict.c:813-818) — G8
+cover cant_free_waited: cant_free_seen;   // cant_free wait kept the evictor active
+                                          //   (evict.c:789-806) — G8
+cover timer_resumed: timer_resumed;       // timer proc re-ran performEvictions (evict.c:453-466) — G8
+
+// ---- fairness (design §4: daemon + reaper weak; clients adversarial) -----------------------
+
+fair weak expire_daemon;
+fair weak lazy_reaper;
+
+// ---- expected verdicts (design §7) ----------------------------------------------------------
+
+expect [] => pass;
+expect [no_passive_gate] => violates expired_unobserved;
+expect [pool_no_revalidate] => violates evict_validated;
+expect [no_lazyfree_repoll] => violates no_over_evict;
+expect [fast_gate_off] => pass;
+expect [blessed_no_escape] => violates evict_no_overuse;

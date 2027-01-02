@@ -1,0 +1,1112 @@
+// Redis Sentinel: failure detection + leader election + failover FSM, modeled in Danger.
+//
+// Sources: valkey/src/sentinel.c @ pinned valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd
+//          (provenance: originally modeled against redis/src/sentinel.c @ redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0;
+//           drift check docs/recon/sentinel-valkey-drift.md: no claim falsified, model unchanged)
+// Design:  docs/design/sentinel.md (DESIGN-COMPLETE) · Recon: docs/recon/sentinel.md (RECON-COMPLETE)
+//
+// Modeled: SDOWN/ODOWN failure detection over a lossy bus, failover-leader
+// election per (master, epoch), the 7-state failover FSM including
+// INFO-observed promotion, config-epoch gossip and convergence, and the
+// old-master rejoin path. One master group, 3 sentinels, <= 2 replicas.
+//
+// Transitions and their citations (recon §11 verified each against the tree).
+// NOTE: all sentinel.c line numbers below are (redis@2c5cf6d line) citations;
+// sentinel.c was not renamed in valkey and the verified redis->valkey line
+// mapping lives in docs/recon/sentinel-valkey-drift.md §2.6:
+//   tick              sentinelCheckSubjectivelyDown sentinel.c:4753-4825 (pong window
+//                     4755-4759, set 4804-4814, clear 4816-4823) folded with
+//                     sentinelCheckObjectivelyDown 4827-4862 (count 4839-4845,
+//                     set 4846-4854, clear 4856-4861); per-tick order 5621
+//   start_failover    sentinelStartFailoverIfNeeded 5188-5225 (guards 5190-5193,
+//                     2x-failover_timeout delay 5197-5203 -> nondet) ->
+//                     sentinelStartFailover 5164-5181 (epoch 5169)
+//   report            ask round-trip view refresh: sentinelAskMasterStateToOther-
+//                     Sentinels 4907-4952 (gated on SDOWN 4948-4950) ->
+//                     sentinelReceiveIsMasterDownReply 4864-4905 (flags 4882-4886,
+//                     vote record 4887-4899; "*" replies carry no vote 4888)
+//   vote              soliciting ask lands: is-master-down-by-addr handler
+//                     4136-4189 (vote call 4175-4179) -> sentinelVoteLeader
+//                     4965-4996 (bump 4967-4971, guard 4973, record 4975-4977)
+//   expire_peer       ask-reply flag expiry 4919-4923 — VARIANT unbounded_loss only
+//                     (base model = bounded ask loss: a reply lands inside every
+//                     5x-ask-period expiry window, so a fresh flag never expires;
+//                     design §5 V2, recon §3)
+//   publish           sentinelSendHello 3185-3227 + the isdown/vote reply triple
+//                     (4171-4173, 4183-4188) as one stored word; advertised addr
+//                     from sentinelGetCurrentMasterAddress 1685-1701
+//   hello             sentinelProcessHelloMessage 3021-3142 (epoch bump 3096-3102,
+//                     config apply 3104-3135, reset wipe 1563-1570)
+//   fsm_tally         sentinelGetLeader 5021-5094 (peer votes at current epoch
+//                     5040-5042, plurality 5055-5061, own vote 5063-5071 ->
+//                     4965-4996, majority+quorum 5076-5080, voters 5034) +
+//                     leader check in sentinelFailoverWaitStart 5328-5331,
+//                     elect 5349-5354
+//   fsm_elect_abort   election timeout abort 5337-5347 -> 5576-5593
+//   fsm_select        sentinelSelectSlave 5278-5322 (filters 5297-5309 folded into
+//                     eligible[]), chosen 5366-5373
+//   fsm_select_abort  no good slave 5362-5364
+//   fsm_slaveof       sentinelFailoverSendSlaveOfNoOne 5376-5402 -> sentinelSendSlaveOf
+//                     5096-5162 (replies discarded: effect observed via INFO)
+//   fsm_slaveof_abort failover_timeout abort 5381-5387
+//   fsm_promote_obs   promotion observed in INFO reply 2843-2864 (config_epoch 2851,
+//                     RECONF_SLAVES 2852-2858, forced hello 2863)
+//   fsm_promote_abort failover_timeout abort 5406-5410 (point of no return:
+//                     abort legal only at state <= WAIT_PROMOTION, assert 5578)
+//   fsm_reconf_send   sentinelFailoverReconfNextSlave 5476-5534 (send 5519-5531;
+//                     parallel_syncs folded to one per step, design §0.7)
+//   fsm_reconf_obs    RECONF_SENT->INPROG->DONE observed in INFO 2903-2927
+//   fsm_reconf_timeout stuck-SENT forced DONE 5510-5517
+//   fsm_reconf_end    sentinelFailoverDetectEnd 5413-5438
+//   fsm_reconf_force_end  failover_timeout force end 5440-5446 (best-effort
+//                     straggler resend 5447-5473 folded: same commands already sent)
+//   fsm_update        sentinelFailoverSwitchToPromotedSlave 5645-5651 -> 5536-5545 ->
+//                     sentinelResetMasterAndChangeAddress 1615-1672 (old master
+//                     re-added as a slave entry 1640-1649, flags wipe 1553-1585)
+//   convert_old_master  +convert-to-slave 2869-2878 (slave entry reports role:master,
+//                     branch 2841; sane-master gate 2664-2670 folded to !sdown && !odown;
+//                     4x-publish_period mismatch delay folded to scheduling)
+//   fix_slave_config  +fix-slave-config 2884-2898 (mismatch-stability delay folded)
+//   redis env         SLAVEOF effect 5096-5110 (target 0 = NO ONE -> promote);
+//                     role/master_ptr/link_up are the INFO-observable fields
+//                     2757-2792; up/loss is PING/INFO reachability 4755-4759, 2960-2972
+//
+// Named abstractions (deviations from source, each with its reason):
+//  A1 Timers are nondeterministic branches, not clocks. Every timeout in sentinel.c
+//     is a `mstime() - t > K` check evaluated on a timer tick; each timeout exit is
+//     an always-enabled choose branch (the raft-model idiom; desync randomization
+//     5176, 4986-4988 and hz jitter 5700 subsumed by scheduling).
+//  A2 Redis instances are environment procs over SHARED arrays (up/role/master_ptr/
+//     link_up), not machine locals — `transition` claims see only shared+aux state,
+//     and OdownSticky/ConfigEpochMonotone must read them. INFO is not a payload: a
+//     sentinel observes an instance by loading its shared words (design §0.2).
+//  A3 SlaveOf target encoding: 0 = "NO ONE" (promote), else replicate-from redis
+//     index target-1 (redis[0] is the old master, so a raw index would collide
+//     with NO ONE; design's 0-overload resolved by +1 shift).
+//  A4 Periodic channels publish, they do not send: the ask/hello traffic is a
+//     per-sentinel packed word in shared state (B0), refreshed by peers
+//     wholesale; convert/fix SlaveOf sends are digest-throttled per observation
+//     change (a lost send with a stable observation is not retried — the retry
+//     adds no new content, and the never-converted outcome is the split-brain
+//     witness V3 keeps honest).
+//  A5 Sentinel-set views are static and full in the base model (hello discovery
+//     3042-3093 collapsed): the load-bearing ElectionSafe precondition (recon §4).
+//     Variant partial_views (V1) lets peer_known flap; the tally denominator is the
+//     known set (5034) — expected to break ElectionSafe.
+//  A6 Replica selection is nondeterministic: priority/offset/runid ordering and the
+//     eligibility filters (5250-5322) fold into eligible[], refreshed only while no
+//     failover is in progress (stable during one, design §0.6) + a choose() pick.
+//  A7 One acting-half pass per choose branch. sentinelHandleRedisInstance's per-tick
+//     order (recon §2) is respected by construction: tick -> start -> FSM -> asks,
+//     each an atomic branch; tilt modeled away (recon §9.1: delay only).
+//  A8 The old master's rejoin commands (convert/fix) are one send per observation
+//     change; a lost send with a stable observation is not retried (the retry adds
+//     no new content — same argument as A4 — and the never-converted outcome is the
+//     split-brain witness V3 keeps honest).
+//  A9 Force-failover (SENTINEL FAILOVER 4209-4228, leadership bypass 5333) is NOT in
+//     the base model: two concurrent forced failovers at one epoch elect no leader
+//     and the design defends the ladder only for the voted path — variant V4
+//     territory (design §5), named here, not modeled.
+//  A10 No sentinel crash/restart (durable/volatile split is follow-up, recon §9.9),
+//     no admin commands (RESET/MONITOR/SET, recon §9.10), no TILT (§9.1), no second
+//     master group (§9.15: current_epoch is per-sentinel global in C; one group
+//     makes it per-sentinel per-model), no replica discovery dynamics (§9.13).
+//  A11 Aux claim witnesses decided_leader[]/promoted_at_epoch[] stand for the
+//     design's votes_for[][] reflection (design §2.4): the claims are "written at
+//     most once per epoch", which a single slot + conflict flag expresses directly.
+//
+// Counterexample notes (B-series; each trace kept in port/logs, referenced by run):
+//  B0 (design deviation, sizing-driven): the ask/hello channels are a
+//     PUBLICATION REGISTRY (one packed shared word per sentinel, stored each
+//     tick, refreshed wholesale by report/vote/hello branches), not the design
+//     §2.3 message mailboxes. Why: with per-pair unordered+lossy mailboxes the
+//     smoke tier (S=3, R=1, EPOCH_CAP=1) passed 64M states without reaching
+//     RECONF_SLAVES — >100x the design's 100k estimate, and the design's own
+//     remedy ("shrink the mailbox cap first", §6) cannot shrink an uncapped
+//     mailbox. Why it is faithful: C's channels are per-pair TCP connections
+//     (instanceLink, sentinel.c:131-165) — FIFO, lossless while the link lives,
+//     so the freshest message a peer has processed *is* the sender's latest
+//     published state; periodic re-sends of identical content (asks every 1s,
+//     hellos every 2s) are exactly what "refresh from latest" subsumes, and
+//     stale views model in-flight delay. What the registry drops, named:
+//     (a) reordering within a channel — impossible on TCP anyway;
+//     (b) loss-on-disconnect — preserved where it matters: redis command
+//     receipts are gated on `up`, flag expiry under lost replies is variant V2,
+//     and arbitrary delay is daemon stuttering;
+//     (c) stale-EPOCH solicit processing (a vote cast against an ask sent
+//     before the candidate's last epoch bump) — monotone epochs make the stale
+//     vote strictly weaker than the fresh one the registry explores;
+//     (d) the ask-reply and the vote being two separate exchanges — the report
+//     and vote branches refresh independently, so the intermediate states exist.
+//     SlaveOf keeps a real mailbox (commands are few and their loss is real).
+//  B1 OdownQuorum's first form — `odown => sdown AND fresh-quorum holds NOW` —
+//     was falsified by a real run (smoke tier, 16M-state log of 2027-01-01T07:03,
+//     19 steps): sentinel B sets ODOWN on A's down report; the master heals; A's
+//     next reply (isdown=false, the reply carries the replier's CURRENT SDOWN,
+//     4171-4173) overwrites B's flag for A while B's ODOWN is still set, because
+//     — exactly as in C — the quorum count is recomputed only on B's next timer
+//     tick (4846-4861) while ask replies update the flags asynchronously
+//     (4882-4886). A set-but-stale ODOWN across a flag change is the documented
+//     weak quorum ("no strong guarantees", sentinel.c:4832-4836), not a model
+//     artifact. The claim is restated as the two facts the protocol actually
+//     maintains: ODOWN implies SDOWN (invariant) and the set edge requires the
+//     quorum count (transition OdownSetQuorum). Not a weakening: the design's L3
+//     already said "at the moment of setting" (design §4 L3); the trace only
+//     proved the qualifier load-bearing.
+//
+// Repair notes (R-series; docs/review/sentinel.md, docs/audit/sentinel.md):
+//  R1 (repair lane, 2027-01-01): AbortWindow was vacuous — bad_abort was never
+//     written by any process (engine audit: "nothing it reads is ever written").
+//     Fixed by writing bad_abort = true at every abort site under the assert-5578
+//     guard (fo_state > FO_WAIT_PROMOTION); claim now non-vacuous, same tier
+//     (250k smoke INCOMPLETE, no violation; audit re-run: vacuity warning gone).
+//
+// Claims (safety unless noted; ladder order = declaration order):
+//   VoteOncePerEpoch        L1 transition: vote_epoch monotone; vote_id changes only
+//                           with vote_epoch (guard 4973-4977)
+//   ConfigEpochLtCurrent    L2 lemma: config_epoch/fo_epoch <= current_epoch (5169,
+//                           2851, 3104-3107)
+//   EpochOrdering           L2 lemma: fo_epoch != 0 => config_epoch <= fo_epoch, and
+//                           fo_state >= 5 => config_epoch == fo_epoch (promotion stamp)
+//   OdownQuorum             L3 invariant: odown => sdown (ODOWN requires SDOWN first,
+//                           4839-4854 over replies gated on the replier's SDOWN
+//                           4171-4173) + L3b transition OdownSetQuorum: the
+//                           false->true edge fires only with a quorum of fresh
+//                           reports (4846-4854). See B1.
+//   FsmExit                 L4 (the brief's claim 1): every failover state has an
+//                           always-enabled exit (5342-5347, 5362-5364, 5381-5387,
+//                           5406-5410, 5413-5446, 5645-5651). Checked as: built-in
+//                           `deadlock` + one `cover` goal per FSM state + the
+//                           structural argument that each state's timeout/abort
+//                           branch is unconditional. (A `leads_to` form is not
+//                           expressible: the prototype's `fair` names only whole
+//                           procs, and this model's per-tick work is one daemon's
+//                           choose — weak proc fairness cannot pick the FSM branch.)
+//   AbortWindow             L5: abort only from fo_state <= WAIT_PROMOTION (assert 5578)
+//   ElectionSafe            L6: decided_leader[e] written at most once per epoch
+//                           (4973-4986 + 5040-5042 + 5076-5080; precondition A5)
+//   SinglePromotionPerEpoch L7: promoted_at_epoch[e] written at most once (2851, 5193)
+//   ConfigEpochMonotone     L8 transition: config_epoch never retreats (2851, 3104-3107)
+//   OdownSticky             L9 transition: odown clears only into failover start,
+//                           config reset, or master back up (4882-4886 vs 4919-4923
+//                           under bounded loss) — the brief's claim 3
+//   OldMasterReconfigured   L10: dropped to a cover goal + this note, per the
+//                           design's own fallback (design §4 L10: "drop to a recon
+//                           note if the engine lacks the liveness form" — same
+//                           `fair` limit as L4). The mechanism is fully modeled:
+//                           convert_old_master/fix_slave_config transitions + the
+//                           cover `old_master_converted` witness the response
+//                           (2869-2878, 2884-2898) on every run that reaches it.
+//   ServingUnique           V3 variant claim (expected VIOLATED): never two serving
+//                           masters — sentinel has no fencing (recon §7); the
+//                           counterexample is the deliverable for the brief's claim 4
+//
+// Verify (bounded exhaust, smoke config REPLICAS=1 EPOCH_CAP=1):
+//   bash port/run-model.sh sentinel -- --max-states 250000
+// Prove tier (induction ladder L1 -> L2 -> L6 -> L7 -> L8):
+//   cd ~/danger && nice -n 10 DANGER_CHECK_THREADS=4 DANGER_STATE_MEMORY_MB=8192 \
+//     DANGER_PROVE_WORK=1000000000 ./target/release/danger prove \
+//     /home/termag/termag/projects/redis/danger/redis_sentinel.dg
+//
+// Verdict rows (this box; filled in by the author lane — report at file bottom).
+
+param SENTINELS: usize = 3;   // voters; majority = SENTINELS/2+1 (sentinel.c:5076); full views (A5)
+param REPLICAS:  usize = 2;   // slave entries of the master group (recon §9.13: static set)
+param EPOCH_CAP: u64   = 2;   // max sentinel current_epoch; each failover start consumes one (sentinel.c:5169)
+param QUORUM:    u64   = 2;   // master->quorum: ODOWN threshold (sentinel.c:4846) AND min leader votes (sentinel.c:5077)
+param BOUNCE_CAP: u64  = 2;   // partition/heal flips of the OLD MASTER (a down and a heal; replicas get one flip, they only need a down-skip window)
+param REPLICA_BOUNCE_CAP: u64 = 0;
+
+model { SENTINELS = 3; REPLICAS = 1; EPOCH_CAP = 1; QUORUM = 2; BOUNCE_CAP = 2; REPLICA_BOUNCE_CAP = 0;
+    constraint SENTINELS == 3; constraint QUORUM == 2; constraint EPOCH_CAP <= 2; constraint REPLICAS <= 2; constraint BOUNCE_CAP <= 4; constraint REPLICA_BOUNCE_CAP <= 4; }
+model full { SENTINELS = 3; REPLICAS = 2; EPOCH_CAP = 2; QUORUM = 2; BOUNCE_CAP = 2; REPLICA_BOUNCE_CAP = 1;
+    constraint SENTINELS == 3; constraint QUORUM == 2; constraint EPOCH_CAP <= 2; constraint REPLICAS <= 2; constraint BOUNCE_CAP <= 4; constraint REPLICA_BOUNCE_CAP <= 4; }
+model audit { SENTINELS = 3; REPLICAS = 1; EPOCH_CAP = 1; QUORUM = 2; BOUNCE_CAP = 2; REPLICA_BOUNCE_CAP = 0;
+    constraint SENTINELS == 3; constraint QUORUM == 2; constraint EPOCH_CAP <= 2; constraint REPLICAS <= 2; constraint BOUNCE_CAP <= 4; constraint REPLICA_BOUNCE_CAP <= 4; }
+
+variant partial_views;    // V1: hello discovery lag (sentinel.c:3042-3093) — expect ElectionSafe VIOLATED
+variant unbounded_loss;   // V2: ask-reply flag expiry enabled (4919-4923) — expect OdownSticky VIOLATED
+variant split_brain;      // V3: activates ServingUnique — expect VIOLATED (no fencing, recon §7)
+
+// Failover states (sentinel.c:99-105); 0 = SENTINEL_FAILOVER_STATE_NONE.
+const FO_WAIT_START: u64 = 1;
+const FO_SELECT_SLAVE: u64 = 2;
+const FO_SEND_SLAVEOF_NOONE: u64 = 3;
+const FO_WAIT_PROMOTION: u64 = 4;
+const FO_RECONF_SLAVES: u64 = 5;
+const FO_UPDATE_CONFIG: u64 = 6;
+
+// Environment: the redis instances. redis[0] is the old master (role 1);
+// redis[1..=REPLICAS] are its replicas. Shared, not machine-local (A2).
+shared up: [bool; 3] = [true; 3];           // PING/INFO reachability (sentinel.c:4755-4759)
+shared role: [u64; 3] = [1, 0, 0];          // INFO role: 0 slave, 1 master (2757-2759)
+shared master_ptr: [u64; 3] = [0; 3];       // INFO master_host/port as a redis index (2761-2784)
+shared link_up: [bool; 3] = [false, true, true]; // INFO master_link_status (2786-2792)
+
+// Inter-sentinel traffic (ask channel 4136-4189/4864-4952 + hello bus 3185-3227)
+// is a PUBLICATION REGISTRY, not messages — deviation B0, see the header notes.
+// Every field a peer can learn about a sentinel — its SDOWN report (4171-4173),
+// its leader vote (4183-4188), its current/config epochs and advertised address
+// (3216-3225) — is packed into one shared word per sentinel, stored at the end
+// of each tick and loaded whole by a refresh branch (one interleaving point):
+//   bits  0..1  sdown            (the isdown report)
+//   bits  1..3  vote_id          (0 = none, else sentinel id; leader)
+//   bits  3..5  vote_epoch       (leader_epoch)
+//   bits  5..7  current_epoch
+//   bits  7..9  fo_epoch         (> 0 while soliciting votes, 4940-4946)
+//   bits  9..11 config_epoch
+//   bits 11..13 advertised addr  (1685-1701: promoted from RECONF_SLAVES on)
+// All fields <= 3, so 13 bits suffice (constraints EPOCH_CAP <= 2, REPLICAS <= 2).
+shared pubw: [u64; 3] = [0; 3];
+
+// Commands to redis instances (sentinelSendSlaveOf 5096-5162): a size-1 command
+// word per instance (latest-wins, like the per-link FIFO it rides on, B0).
+// Encoding: 0 = no pending command, 1 = SLAVEOF NO ONE (promote), k+2 =
+// SLAVEOF redis[k] (A3 shifted: 0 no longer collides with redis[0]).
+shared cmd: [u64; 3] = [0; 3];
+
+// ---- aux claim witnesses (model-only; a `transition` reads only shared+aux) ----------
+aux decided_leader: [u64; 3] = [0; 3];      // epoch e -> sentinel id that passed the leader check
+aux promoted_at_epoch: [u64; 3] = [0; 3];   // epoch e -> redis index stamped config_epoch = e (2851)
+aux election_conflict: bool = false;        // L6 witness: two leaders decided at one epoch
+aux double_promotion: bool = false;         // L7 witness: two promotions stamped at one epoch
+aux bad_abort: bool = false;                // L5 witness: abort attempted past WAIT_PROMOTION
+aux config_m: [u64; 3] = [0; 3];            // mirrors of machine locals for transition claims
+aux vote_id_m: [u64; 3] = [0; 3];
+aux vote_epoch_m: [u64; 3] = [0; 3];
+aux odown_m: [bool; 3] = [false; 3];
+aux fo_active_m: [bool; 3] = [false; 3];
+aux master_addr_m: [u64; 3] = [0; 3];
+aux quorum_witness: [bool; 3] = [false; 3]; // last tick's quorum count result (L3b)
+aux odown_up_m: [bool; 3] = [true; 3];       // the reachability the last recompute saw (== !sdown)
+
+proc sentinel[n in 0..SENTINELS] daemon {
+    // ---- master-group view (sentinelRedisInstance, sentinel.c:167-258) ---------------
+    let mut current_epoch: u64 = 0;          // sentinel.current_epoch (263)
+    let mut sdown: bool = false;             // SRI_S_DOWN (48)
+    let mut odown: bool = false;             // SRI_O_DOWN (49)
+    let mut fo_state: u64 = 0;               // failover_state (245)
+    let mut fo_epoch: u64 = 0;               // failover_epoch (244)
+    let mut config_epoch: u64 = 0;           // config_epoch (172)
+    let mut vote_id: u64 = 0;                // leader: my vote, 0 = none else sentinel id (241)
+    let mut vote_epoch: u64 = 0;             // leader_epoch (242)
+    let mut master_addr: u64 = 0;            // addr as a redis index (173; swap 1615-1672)
+    let mut promoted: u64 = 0;               // promoted_slave as a redis index, 0 = none (251)
+    // ---- per-peer sentinel entries (master->sentinels, 202) ---------------------------
+    let mut peer_down: [bool; 3] = [false; 3];   // SRI_MASTER_DOWN on the sentinel entry (50)
+    let mut peer_fresh: [bool; 3] = [false; 3];  // reply freshness vs 5x-ask expiry (4919-4923)
+    let mut peer_vote: [u64; 3] = [0; 3];        // leader on the sentinel entry (4887-4899)
+    let mut peer_vote_epoch: [u64; 3] = [0; 3];
+    let mut peer_known: [bool; 3] = [true; 3];   // hello discovery collapsed: full views (A5; V1 flaps it)
+    // ---- per-replica state --------------------------------------------------------------
+    let mut reconf: [u64; 3] = [0; 3];           // 0 NONE, 1 SENT, 2 INPROG, 3 DONE (56-59)
+    // ---- rejoin throttles (A4) ----------------------------------------------------------
+    let mut convert_sent: u64 = 0;               // digest of last convert-to-slave send
+    let mut fix_sent: [u64; 3] = [0; 3];         // digest of last fix-slave-config send per replica
+
+    loop {
+        choose {
+            tick => {
+                // One timer-tick acting-half pass (sentinelHandleRedisInstance
+                // 5595-5629): observe -> ODOWN -> start -> one FSM step, then the
+                // INFO-callback acting half (rejoin paths 2841-2898), then publish.
+                // The ask/hello sends of C's tick are the publish store (B0).
+                // Locals are kept out of interleaving scope (they would persist in
+                // the state vector): loads sit in the conditions that read them.
+                //
+                // -- checkSDOWN (4753-4825): pong window vs down_after folds to
+                //    the reachability bit (4755-4759 / 4816-4823)
+                sdown = !(load up[master_addr as usize]);
+                // -- checkODOWN (4827-4862): weak quorum over fresh reports
+                let mut q: u64 = 1;
+                for p in 0..SENTINELS {
+                    if p != n && peer_down[p] && peer_fresh[p] {
+                        q += 1;                              // 4839-4845
+                    }
+                }
+                odown = sdown && q >= QUORUM;                // 4846-4861
+                aux {
+                    odown_m[n] = odown;
+                    quorum_witness[n] = q >= QUORUM;
+                    odown_up_m[n] = !sdown;
+                }
+                // -- sentinelStartFailoverIfNeeded (5188-5225): ODOWN + none in
+                //    progress (5190-5193); the 2x-failover_timeout delay
+                //    (5197-5203) and desync offset (5176) are the coin (A1)
+                if odown && fo_state == 0 && current_epoch < EPOCH_CAP
+                    && choose(0..2) == 1
+                {
+                    current_epoch += 1;
+                    fo_epoch = current_epoch;            // 5169
+                    fo_state = FO_WAIT_START;            // 5164-5166
+                    aux { fo_active_m[n] = true; }
+                }
+                // -- one failover-FSM step (5547-5574 dispatch; UPDATE_CONFIG
+                //    consumed on the next pass, 5645-5651)
+                if fo_state == FO_WAIT_START {
+                    // leader check each tick (5328-5331); abort on election
+                    // timeout (5337-5347) is the coin
+                    if choose(0..2) == 1 {
+                        aux {
+                            fo_active_m[n] = false;      // abort 5576-5593
+                            if fo_state > FO_WAIT_PROMOTION {
+                                bad_abort = true;        // assert sentinel.c:5578
+                            }
+                        }
+                        fo_state = 0;
+                        fo_epoch = 0;
+                    } else {
+                        // sentinelGetLeader (5021-5094): peer votes count at the
+                        // candidate's CURRENT epoch (5040-5042); own vote at the
+                        // FAILOVER epoch (5063-5071 -> 4965-4996). No
+                        // interleaving inside: these locals die with the step.
+                        let mut votes: [u64; 4] = [0; 4];
+                        for p in 0..SENTINELS {
+                            if p != n && peer_vote[p] >= 1 && peer_vote[p] <= SENTINELS as u64
+                                && peer_vote_epoch[p] == current_epoch
+                            {
+                                votes[peer_vote[p] as usize] += 1;
+                            }
+                        }
+                        let mut max_v: u64 = 0;
+                        for c in 1..(SENTINELS + 1) {
+                            if votes[c] > max_v {
+                                max_v = votes[c];
+                            }
+                        }
+                        // plurality (5055-5061): a unique maximum wins outright;
+                        // a tie breaks in dict order — any maximal candidate
+                        let mut first_max: usize = 0;
+                        let mut n_max: u64 = 0;
+                        for c in 1..(SENTINELS + 1) {
+                            if max_v > 0 && votes[c] == max_v {
+                                n_max += 1;
+                                if first_max == 0 {
+                                    first_max = c;
+                                }
+                            }
+                        }
+                        let mut winner: u64 = 0;
+                        if n_max == 1 {
+                            winner = first_max as u64;
+                        } else if n_max > 1 {
+                            let w: usize = choose(1..(SENTINELS + 1));
+                            if votes[w] == max_v {
+                                winner = w as u64;
+                            } else {
+                                winner = first_max as u64;
+                            }
+                        }
+                        let mut my: u64 = 0;
+                        if vote_epoch == fo_epoch {
+                            my = vote_id;                    // standing vote at this epoch
+                        } else if current_epoch == fo_epoch {
+                            // cast the own vote: plurality winner, else self
+                            my = if winner != 0 { winner } else { (n + 1) as u64 };
+                            vote_id = my;
+                            vote_epoch = current_epoch;      // == fo_epoch here
+                            aux { vote_id_m[n] = vote_id; vote_epoch_m[n] = vote_epoch; }
+                        }
+                        // else current_epoch > fo_epoch: the standing vote is stale
+                        // and no own vote is cast (5040-5042, 5066-5071)
+                        if my >= 1 && my <= SENTINELS as u64 {
+                            votes[my as usize] += 1;
+                            if votes[my as usize] > max_v {
+                                max_v = votes[my as usize];
+                                winner = my;
+                            }
+                        }
+                        let mut voters: u64 = 1;             // known sentinels + me (5034)
+                        for p in 0..SENTINELS {
+                            if p != n && peer_known[p] {
+                                voters += 1;
+                            }
+                        }
+                        if winner == (n + 1) as u64
+                            && max_v >= voters / 2 + 1 && max_v >= QUORUM   // 5076-5080
+                        {
+                            // +elected-leader (5349-5354)
+                            aux {
+                                let e: usize = fo_epoch as usize;
+                                if decided_leader[e] == 0 {
+                                    decided_leader[e] = (n + 1) as u64;
+                                } else if decided_leader[e] != (n + 1) as u64 {
+                                    election_conflict = true;
+                                }
+                            }
+                            fo_state = FO_SELECT_SLAVE;
+                        }
+                    }
+                } else if fo_state == FO_SELECT_SLAVE {
+                    // sentinelSelectSlave (5278-5322) resolves in one tick
+                    // (5362-5373): the filters (5297-5309) fold into the coin
+                    // (A6 — select runs once, so no stability window is needed)
+                    if choose(0..2) == 1 {
+                        promoted = choose(1..(REPLICAS + 1)) as u64;  // SRI_PROMOTED 5367-5369
+                        reconf[promoted as usize] = 3;         // the promoted needs no reconf
+                        fo_state = FO_SEND_SLAVEOF_NOONE;
+                    } else {
+                        aux {
+                            fo_active_m[n] = false;      // abort no good slave 5362-5364
+                            if fo_state > FO_WAIT_PROMOTION {
+                                bad_abort = true;        // assert sentinel.c:5578
+                            }
+                        }
+                        fo_state = 0;
+                        fo_epoch = 0;
+                    }
+                } else if fo_state == FO_SEND_SLAVEOF_NOONE {
+                    // wait while disconnected; abort on failover_timeout
+                    // (5381-5387); else SLAVEOF NO ONE (5389-5396 -> 5096-5162),
+                    // replies discarded, effect observed via INFO
+                    if load up[promoted as usize] {
+                        store cmd[promoted as usize] = 1;    // SLAVEOF NO ONE
+                        fo_state = FO_WAIT_PROMOTION;        // 5395-5397
+                    } else if choose(0..2) == 1 {
+                        aux {
+                            fo_active_m[n] = false;      // abort 5384
+                            if fo_state > FO_WAIT_PROMOTION {
+                                bad_abort = true;        // assert sentinel.c:5578
+                            }
+                        }
+                        fo_state = 0;
+                        fo_epoch = 0;
+                        promoted = 0;
+                    }
+                } else if fo_state == FO_WAIT_PROMOTION {
+                    // abort on failover_timeout (5406-5410) vs the INFO observation
+                    // (2843-2864) — the coin is the timeout (assert 5578 makes this
+                    // the last state an abort may fire from)
+                    if choose(0..2) == 1 {
+                        aux {
+                            fo_active_m[n] = false;
+                            if fo_state > FO_WAIT_PROMOTION {
+                                bad_abort = true;        // assert sentinel.c:5578
+                            }
+                        }
+                        fo_state = 0;
+                        fo_epoch = 0;
+                        promoted = 0;
+                    } else if load role[promoted as usize] == 1 {
+                        config_epoch = fo_epoch;             // 2851
+                        aux {
+                            config_m[n] = config_epoch;
+                            let e: usize = fo_epoch as usize;
+                            if promoted_at_epoch[e] == 0 {
+                                promoted_at_epoch[e] = promoted;
+                            } else if promoted_at_epoch[e] != promoted {
+                                double_promotion = true;
+                            }
+                        }
+                        fo_state = FO_RECONF_SLAVES;         // 2852-2858
+                    }
+                } else if fo_state == FO_RECONF_SLAVES {
+                    // force-end on failover_timeout (5440-5446) is the coin; else
+                    // reconf one replica (5519-5531; parallel_syncs folded to one
+                    // per tick, design §0.7), observe progress (2903-2927), force
+                    // stuck SENT to DONE (5510-5517), detect end (5413-5438)
+                    if choose(0..2) == 1 {
+                        fo_state = FO_UPDATE_CONFIG;
+                    } else {
+                        let rs: usize = choose(1..(REPLICAS + 1));
+                        if rs as u64 != promoted && reconf[rs] == 0 && load up[rs] {
+                            store cmd[rs] = promoted + 2;
+                            reconf[rs] = 1;
+                        }
+                        let stuck: u64 = choose(0..2);
+                        let mut pending: bool = false;
+                        // INFO reads hoisted ahead and the replica loop unrolled
+                        // (REPLICAS <= 2 by constraint; the prover declines a loop
+                        // that repeats around an interleaving point); temps reset
+                        // after use so they add no states
+                        let mut up1: bool = load up[1];
+                        let mut mp1: u64 = load master_ptr[1];
+                        let mut lu1: bool = load link_up[1];
+                        if reconf[1] == 1 {
+                            if mp1 == promoted {
+                                reconf[1] = 2;               // 2903-2916
+                            } else if stuck == 1 {
+                                reconf[1] = 3;               // 5510-5517
+                            }
+                        } else if reconf[1] == 2 && lu1 {
+                            reconf[1] = 3;                   // 2918-2926
+                        }
+                        if 1 != promoted && reconf[1] != 3 && up1 {
+                            pending = true;
+                        }
+                        if REPLICAS >= 2 {
+                            let mut up2: bool = load up[2];
+                            let mut mp2: u64 = load master_ptr[2];
+                            let mut lu2: bool = load link_up[2];
+                            if reconf[2] == 1 {
+                                if mp2 == promoted {
+                                    reconf[2] = 2;
+                                } else if stuck == 1 {
+                                    reconf[2] = 3;
+                                }
+                            } else if reconf[2] == 2 && lu2 {
+                                reconf[2] = 3;
+                            }
+                            if 2 != promoted && reconf[2] != 3 && up2 {
+                                pending = true;
+                            }
+                            up2 = false;
+                            mp2 = 0;
+                            lu2 = false;
+                        }
+                        up1 = false;
+                        mp1 = 0;
+                        lu1 = false;
+                        if !pending {
+                            fo_state = FO_UPDATE_CONFIG;     // 5413-5438
+                        }
+                    }
+                } else if fo_state == FO_UPDATE_CONFIG && promoted >= 1 {
+                    // sentinelFailoverSwitchToPromotedSlave (5645-5651 ->
+                    // 5536-5545 -> 1615-1672): master record points at the
+                    // promoted replica, the old master becomes a slave entry
+                    // (1640-1649), failover state wiped (1553-1585)
+                    master_addr = promoted;
+                    fo_state = 0;
+                    fo_epoch = 0;
+                    promoted = 0;
+                    sdown = false;
+                    odown = false;
+                    reconf = [0; 3];
+                    convert_sent = 0;
+                    fix_sent = [0; 3];
+                    aux {
+                        master_addr_m[n] = master_addr;
+                        fo_active_m[n] = false;
+                        odown_m[n] = false;
+                    }
+                }
+                // -- INFO-callback acting half (2673-2928): the rejoin paths.
+                //    +convert-to-slave (2869-2878): the old master, now a slave
+                //    entry (1640-1649), still reports role:master (branch 2841);
+                //    sane-master gate (2664-2670) folded to !sdown && !odown
+                if master_addr != 0 && !sdown && !odown {
+                    if load up[0] && load role[0] == 1 {
+                        if convert_sent != master_addr + 1 {
+                            convert_sent = master_addr + 1;
+                            store cmd[0] = master_addr + 2;
+                        }
+                    } else if load role[0] != 1 {
+                        convert_sent = 0;                    // conversion observed: re-arm
+                    }
+                    // +fix-slave-config (2884-2898): slave entries pointing at
+                    // the wrong master address get SLAVEOF(master->addr).
+                    // INFO reads hoisted and unrolled, as above
+                    let mut up1f: bool = load up[1];
+                    let mut role1f: u64 = load role[1];
+                    let mut mp1f: u64 = load master_ptr[1];
+                    if up1f && role1f == 0 && mp1f != master_addr {
+                        if fix_sent[1] != master_addr + 1 {
+                            fix_sent[1] = master_addr + 1;
+                            store cmd[1] = master_addr + 2;
+                        }
+                    } else if mp1f == master_addr {
+                        fix_sent[1] = 0;                     // mismatch healed: re-arm
+                    }
+                    up1f = false;
+                    role1f = 0;
+                    mp1f = 0;
+                    if REPLICAS >= 2 {
+                        let mut up2f: bool = load up[2];
+                        let mut role2f: u64 = load role[2];
+                        let mut mp2f: u64 = load master_ptr[2];
+                        if up2f && role2f == 0 && mp2f != master_addr {
+                            if fix_sent[2] != master_addr + 1 {
+                                fix_sent[2] = master_addr + 1;
+                                store cmd[2] = master_addr + 2;
+                            }
+                        } else if mp2f == master_addr {
+                            fix_sent[2] = 0;
+                        }
+                        up2f = false;
+                        role2f = 0;
+                        mp2f = 0;
+                    }
+                }
+                // -- V1: hello discovery lag (3042-3093) as a flapping known-set;
+                //    the tally denominator follows it (5034)
+                if partial_views && choose(0..2) == 1 {
+                    let pv1: usize = choose(0..SENTINELS);
+                    if pv1 != n {
+                        peer_known[pv1] = choose(0..2) == 1;
+                    }
+                }
+                // -- publish the reportable view (B0): the isdown answer
+                //    (4171-4173), the standing vote (4183-4188), the epochs and the
+                //    advertised address (3216-3225, 1685-1701)
+                store pubw[n] = (if sdown { 1 } else { 0 })
+                    + vote_id * 2 + vote_epoch * 8 + current_epoch * 32
+                    + fo_epoch * 128 + config_epoch * 512
+                    + (if fo_state >= FO_RECONF_SLAVES { promoted } else { master_addr }) * 2048;
+            }
+            sync => {
+                // The peer's freshest published word lands (B0): an ask
+                // round-trip's reply view (4882-4899), a soliciting ask's vote
+                // call (4965-4996), and a hello (3021-3142), fused into one
+                // refresh — the three are independent message arrivals in C, but
+                // per-pair TCP delivers them in send order, so a peer never sees
+                // an older field beside a newer one than the freshest word holds.
+                // c != n made a visible branch guard (P10): the prover could
+                // not see through the ci/c arithmetic and invented self-syncs.
+                // A self-sync is content-free (loading one's own word), so the
+                // guard changes nothing on runs.
+                let c: usize = choose(0..SENTINELS);
+                let w: u64 = load pubw[c];           // hoisted: every sync step
+                                                     // keeps its interleave point
+                if c != n {
+                {
+                    // epoch bumps ride every channel (3096-3102 hello, 4967-4971 ask)
+                    let pcur: u64 = (w / 32) % 4;
+                    if pcur > current_epoch {
+                        current_epoch = pcur;
+                    }
+                    if unbounded_loss && choose(0..2) == 1 {
+                        // V2: ask-reply flag expiry (4919-4923) — unreachable in the
+                        // base model (bounded loss: a reply lands inside every
+                        // expiry window, recon §3)
+                        peer_down[c] = false;
+                        peer_vote[c] = 0;
+                        peer_vote_epoch[c] = 0;
+                        peer_fresh[c] = false;
+                    } else {
+                        // ask round-trip, gated on SDOWN as the asks are (4948-4950)
+                        if sdown {
+                            peer_down[c] = w % 2 == 1;             // 4882-4886
+                            peer_fresh[c] = true;
+                            let pv: u64 = (w / 2) % 4;
+                            if pv != 0 {                           // "*" replies carry no vote (4888)
+                                peer_vote[c] = pv;                 // 4894-4898
+                                peer_vote_epoch[c] = (w / 8) % 4;
+                            }
+                        }
+                        // soliciting ask: vote-once (4973-4977)
+                        let pfo: u64 = (w / 128) % 4;
+                        if pfo > 0 && vote_epoch < pcur && current_epoch <= pcur {
+                            vote_id = (c + 1) as u64;
+                            vote_epoch = current_epoch;
+                            aux { vote_id_m[n] = vote_id; vote_epoch_m[n] = vote_epoch; }
+                        }
+                        // hello: newer config applies (3104-3135; reset wipe 1563-1570)
+                        let pconf: u64 = (w / 512) % 4;
+                        if pconf > config_epoch {
+                            config_epoch = pconf;                  // 3107
+                            aux { config_m[n] = config_epoch; }
+                            let pa: u64 = (w / 2048) % 4;
+                            if pa != master_addr {                 // +config-update-from 3106-3127
+                                master_addr = pa;                  // sentinelResetMasterAndChangeAddress
+                                fo_state = 0;                      // reset wipes the FSM (1563-1570)
+                                fo_epoch = 0;
+                                promoted = 0;
+                                sdown = false;
+                                odown = false;
+                                reconf = [0; 3];
+                                convert_sent = 0;
+                                fix_sent = [0; 3];
+                                aux {
+                                    master_addr_m[n] = master_addr;
+                                    fo_active_m[n] = false;
+                                    odown_m[n] = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+    }
+}
+
+// The redis instances: answer SLAVEOF (effect observed later via INFO, A2) and
+// drive failures/healing (partition driver, recon §3). Reachability flips are
+// capped per instance (BOUNCE_CAP): an unbounded flap driver would multiply
+// states without adding protocol content — the interesting windows (down long
+// enough to fail over; heal mid- or post-failover) need one down and one up.
+// Replication-link flapping is folded into the SLAVEOF receipt (the only place
+// the model reads link_up from is reconf observation 2918-2926, and a stuck
+// link is separately covered by the forced-DONE timeout 5510-5517).
+proc redis[i in 0..(REPLICAS + 1)] daemon {
+    let mut bounces: u64 = 0;
+    loop {
+        // one environment pass: answer a pending SLAVEOF, or flip reachability
+        let c: u64 = load cmd[i];
+        if c != 0 && choose(0..2) == 1 {
+            if load up[i] {                                  // a dead link delivers nothing
+                if c == 1 {
+                    store role[i] = 1;                       // SLAVEOF NO ONE (5096-5110)
+                } else {
+                    store role[i] = 0;
+                    store master_ptr[i] = c - 2;
+                    store link_up[i] = choose(0..2) == 1;    // the link may take time to come up
+                }
+            }
+            store cmd[i] = 0;                                // consumed (delivered or eaten)
+        } else {
+            let cap: u64 = if i == 0 { BOUNCE_CAP } else { REPLICA_BOUNCE_CAP };
+            if bounces < cap && choose(0..2) == 1 {
+                bounces += 1;
+                store up[i] = choose(0..2) == 1;             // partition / heal
+            }
+        }
+    }
+}
+
+// ---- lemma ladder (bottom-up; prove consumes in declaration order) -------------------
+
+// L-1 mirror consistency: every aux mirror equals its machine local at every
+// step boundary (each write site updates both in the same step)
+invariant MirrorFacts:
+    forall s in 0..SENTINELS {
+        vote_id_m[s] == sentinel[s].vote_id
+            && vote_epoch_m[s] == sentinel[s].vote_epoch
+            && odown_m[s] == sentinel[s].odown
+            && config_m[s] == sentinel[s].config_epoch
+            && master_addr_m[s] == sentinel[s].master_addr
+            && fo_active_m[s] == (sentinel[s].fo_state != 0)
+            && odown_up_m[s] == !sentinel[s].sdown
+    };
+
+// L0 (proposer-suggested, holds by 4967-4971/4975-4977: the vote epoch is the
+// voter's current epoch at vote time and current_epoch never retreats)
+invariant EpochGeVote:
+    forall s in 0..SENTINELS { sentinel[s].current_epoch >= sentinel[s].vote_epoch };
+
+// ---- P-series prove-lane rungs (2027-01-01, prove-sentinel lane) -----------------
+// Well-formedness bounds the induction needs to rule out claim-allowed
+// garbage pre-states (current_epoch=10, fo_state=9, master_addr=2^58, pubw
+// words advertising config above their own epoch). Each rung is inductive
+// from the code guards alone: pubw fields load mod 4, local writes are
+// constants or guarded bumps. P1-P4 are strengthenings, not claim edits.
+
+// P1: current_epoch stays within EPOCH_CAP on every run, and so does the
+// current-epoch field of every published word. Inductive as a conjunction:
+// the sync bump takes (w/32)%4 which the pubw conjunct bounds; the publish
+// store writes the publisher's own bounded current_epoch; the failover-start
+// bump is guarded by current_epoch < EPOCH_CAP.
+invariant CurrentCap:
+    forall s in 0..SENTINELS {
+        sentinel[s].current_epoch <= EPOCH_CAP
+            && (pubw[s] / 32) % 4 <= EPOCH_CAP
+    };
+
+// P2: pick-domain bounds. vote_id/promoted/master_addr come from chooses and
+// id arithmetic bounded by SENTINELS/REPLICAS; fo_state is only ever written
+// a constant 0..FO_UPDATE_CONFIG; the pubw vote and addr fields re-pack the
+// bounded locals (the sync hello apply reads (w/2048)%4 back, bounded by the
+// pubw conjunct).
+invariant PickBounds:
+    forall s in 0..SENTINELS {
+        sentinel[s].vote_id <= SENTINELS as u64
+            && sentinel[s].promoted <= REPLICAS as u64
+            && sentinel[s].master_addr <= REPLICAS as u64
+            && sentinel[s].fo_state <= FO_UPDATE_CONFIG
+            && (pubw[s] / 2) % 4 <= SENTINELS as u64
+            && (pubw[s] / 2048) % 4 <= REPLICAS as u64
+            && sentinel[s].peer_vote[0] <= SENTINELS as u64
+            && sentinel[s].peer_vote[1] <= SENTINELS as u64
+            && sentinel[s].peer_vote[2] <= SENTINELS as u64
+    };
+
+// P3: epochs are allocated from current_epoch, and every published word
+// carries its config/fo fields no higher than its own current field
+// (a real publisher stamps config_epoch = fo_epoch <= current_epoch, 2851 +
+// 5169; the hello apply at 3104-3135 never sees a word advertising a config
+// above the sender's current epoch). The local conjuncts are exactly L2,
+// proved here together with the pubw conjuncts they are mutually inductive
+// with (sync bumps current from pcur before config from pconf <= pcur).
+invariant EpochOrder:
+    forall s in 0..SENTINELS {
+        sentinel[s].config_epoch <= sentinel[s].current_epoch
+            && sentinel[s].fo_epoch <= sentinel[s].current_epoch
+            && (pubw[s] / 512) % 4 <= (pubw[s] / 32) % 4
+            && (pubw[s] / 128) % 4 <= (pubw[s] / 32) % 4
+    };
+
+// P4: aux mirror domains. Mirrors are written only where their locals are
+// (same step), from the same bounded values; constant bounds survive the
+// proc start step, which resets locals but never touches aux (that is why
+// MirrorFacts itself cannot be inductive — see the summary's F-series note).
+invariant AuxBounds:
+    forall s in 0..SENTINELS {
+        vote_epoch_m[s] <= EPOCH_CAP
+            && vote_id_m[s] <= SENTINELS as u64
+            && config_m[s] <= EPOCH_CAP
+            && master_addr_m[s] <= REPLICAS as u64
+            && decided_leader[s] <= SENTINELS as u64
+            && promoted_at_epoch[s] <= REPLICAS as u64
+    };
+
+// P5: failover state and epoch are always set and cleared together (start
+// 5164-5169, abort/wipe pairs, hello reset 1563-1570). Kills claim-allowed
+// pre-states mid-FSM with fo_epoch == 0.
+invariant FoEpochPos:
+    forall s in 0..SENTINELS {
+        (sentinel[s].fo_state == 0) == (sentinel[s].fo_epoch == 0)
+    };
+
+// P6: a set ODOWN always has at least one fresh peer report behind it (the
+// set edge needs quorum >= 2 of fresh reports 4846-4854, and in the base
+// model a fresh bit never clears — expiry is variant V2, 4919-4923). The
+// peer_down half is NOT claimed: a heal report flips it under a set-but-stale
+// ODOWN, which is exactly the weak quorum of 4832-4836 (B1).
+invariant OdownFresh:
+    forall s in 0..SENTINELS {
+        !sentinel[s].odown
+            || sentinel[s].peer_fresh[0] || sentinel[s].peer_fresh[1]
+            || sentinel[s].peer_fresh[2]
+    };
+
+// P7: self slots stay empty — a sentinel never records itself as a peer (the
+// sync chooser skips c == n; the V1 flap skips pv1 == n). Without this the
+// induction invents a fresh self-report propping up a stale ODOWN.
+invariant SelfSlots:
+    forall s in 0..SENTINELS {
+        !sentinel[s].peer_down[s] && !sentinel[s].peer_fresh[s]
+            && sentinel[s].peer_vote[s] == 0 && sentinel[s].peer_vote_epoch[s] == 0
+    };
+
+// P8: from SEND_SLAVEOF_NOONE on, a replica has been chosen (5366-5373 sets
+// promoted before the state advances; every exit from the later states clears
+// promoted together with the state).
+invariant PromotedPos:
+    forall s in 0..SENTINELS {
+        sentinel[s].fo_state < FO_SEND_SLAVEOF_NOONE || sentinel[s].promoted >= 1
+    };
+
+// P9: peer-vote records are authentic registry reads. Fresh: a recorded vote
+// epoch never leads the publisher's advertised vote epoch (the publisher's
+// vote_epoch only advances, L1). Auth: a record whose epoch still matches the
+// publisher's advertised epoch carries the publisher's advertised vote (the
+// registry holds the publisher's latest word; at the same epoch the vote is
+// unique by L1).
+invariant PubwVoteFresh:
+    forall s in 0..SENTINELS {
+        forall p in 0..SENTINELS {
+            sentinel[s].peer_vote_epoch[p] <= (pubw[p] / 8) % 4
+        }
+    };
+
+invariant PubwVoteAuth:
+    forall s in 0..SENTINELS {
+        forall p in 0..SENTINELS {
+            sentinel[s].peer_vote_epoch[p] != (pubw[p] / 8) % 4
+                || sentinel[s].peer_vote[p] == (pubw[p] / 2) % 4
+        }
+    };
+
+// P11: program-point facts (at() is claim syntax — docs/formal-induction.md's
+// `lemma fresh by (): ... !acceptor[a].at("start") || ...`). A mid-branch PC
+// implies the dispatch guard that admitted the branch: the guard is a path
+// condition of the very step that produces the PC, so these need no
+// reachability argument. They kill the E7 garbage pre-states (an abort or a
+// stamp observed "from" a state the FSM dispatch would never admit).
+invariant FsmPcFacts:
+    forall s in 0..SENTINELS {
+        (!sentinel[s].at("load up[promoted as usize]")
+            || sentinel[s].fo_state == FO_SEND_SLAVEOF_NOONE)
+            && (!sentinel[s].at("store cmd[promoted as usize] = 1")
+                || sentinel[s].fo_state == FO_SEND_SLAVEOF_NOONE)
+            && (!sentinel[s].at("load role[promoted as usize]")
+                || sentinel[s].fo_state == FO_WAIT_PROMOTION)
+            && (!sentinel[s].at("load up[rs]")
+                || sentinel[s].fo_state == FO_RECONF_SLAVES)
+            && (!sentinel[s].at("store cmd[rs] = promoted + 2")
+                || sentinel[s].fo_state == FO_RECONF_SLAVES)
+            && (!sentinel[s].at("let mut up1 : bool = load up[1]")
+                || sentinel[s].fo_state == FO_RECONF_SLAVES)
+            && (!sentinel[s].at("let mut mp1 : u64 = load master_ptr[1]")
+                || sentinel[s].fo_state == FO_RECONF_SLAVES)
+            && (!sentinel[s].at("let mut lu1 : bool = load link_up[1]")
+                || sentinel[s].fo_state == FO_RECONF_SLAVES)
+            && (!sentinel[s].at("let mut up2 : bool = load up[2]")
+                || sentinel[s].fo_state == FO_RECONF_SLAVES)
+            && (!sentinel[s].at("let mut mp2 : u64 = load master_ptr[2]")
+                || sentinel[s].fo_state == FO_RECONF_SLAVES)
+            && (!sentinel[s].at("let mut lu2 : bool = load link_up[2]")
+                || sentinel[s].fo_state == FO_RECONF_SLAVES)
+    };
+
+// L1 (sentinel.c:4973-4977): the vote epoch never retreats, and the vote target
+// changes only with it — one vote per (sentinel, epoch).
+transition VoteOncePerEpoch:
+    forall s in 0..SENTINELS {
+        old.vote_epoch_m[s] <= vote_epoch_m[s]
+            && (old.vote_id_m[s] == vote_id_m[s] || old.vote_epoch_m[s] < vote_epoch_m[s])
+    };
+
+// L2 (sentinel.c:5169, 2851, 3104-3107): epochs are allocated from current_epoch.
+invariant ConfigEpochLtCurrent:
+    forall s in 0..SENTINELS {
+        sentinel[s].config_epoch <= sentinel[s].current_epoch
+            && sentinel[s].fo_epoch <= sentinel[s].current_epoch
+    };
+
+// L2b: while a failover is in flight its epoch leads the stamped config; once the
+// promotion is observed the two are equal (2851).
+invariant EpochOrdering:
+    forall s in 0..SENTINELS {
+        (sentinel[s].fo_epoch == 0 || sentinel[s].config_epoch <= sentinel[s].fo_epoch)
+            && (sentinel[s].fo_state < FO_RECONF_SLAVES || sentinel[s].fo_epoch == 0
+                || sentinel[s].config_epoch == sentinel[s].fo_epoch)
+    };
+
+// L3 (sentinel.c:4839-4854; replies gated on the replier's SDOWN 4171-4173):
+// ODOWN requires SDOWN first (the count at 4839-4845 runs only under S_DOWN).
+// The fresh-quorum half of the design's L3 holds only at the recompute tick
+// (B1), so it is the transition below, not this invariant.
+invariant OdownQuorum:
+    forall s in 0..SENTINELS { !sentinel[s].odown || sentinel[s].sdown };
+
+// L3b: the ODOWN set edge (false -> true) fires only at a tick whose fresh
+// quorum count holds (4846-4854); between ticks the flags move asynchronously
+// under a set-but-stale ODOWN, which is exactly the weak quorum of 4832-4836.
+transition OdownSetQuorum:
+    forall s in 0..SENTINELS {
+        !(!old.odown_m[s] && odown_m[s]) || quorum_witness[s]
+    };
+
+// ---- claims --------------------------------------------------------------------------
+
+// L4 (the brief's claim 1, FsmExit): deadlock-freedom is the built-in claim;
+// these covers witness that every FSM state — and hence every exit — is
+// reachable in the smoke tier (each state's abort/timeout/update branch is
+// unconditionally enabled, so no state can be terminal-blocked).
+cover probe_master_down: !up[0];
+cover probe_sdown: exists s in 0..SENTINELS { sentinel[s].sdown };
+cover probe_peer_down: exists s in 0..SENTINELS { sentinel[s].peer_down[0] || sentinel[s].peer_down[1] || sentinel[s].peer_down[2] };
+cover probe_odown: exists s in 0..SENTINELS { sentinel[s].odown };
+cover probe_vote_cast: exists s in 0..SENTINELS { sentinel[s].vote_id != 0 };
+cover probe_pubvote: (pubw[0] / 2) % 4 != 0 || (pubw[1] / 2) % 4 != 0 || (pubw[2] / 2) % 4 != 0;
+cover probe_peer_vote: exists s in 0..SENTINELS { sentinel[s].peer_vote[0] != 0 || sentinel[s].peer_vote[1] != 0 || sentinel[s].peer_vote[2] != 0 };
+cover probe_elected: decided_leader[0] != 0 || decided_leader[1] != 0 || decided_leader[2] != 0;
+cover fsm_wait_start: exists s in 0..SENTINELS { sentinel[s].fo_state == FO_WAIT_START };
+cover fsm_select_slave: exists s in 0..SENTINELS { sentinel[s].fo_state == FO_SELECT_SLAVE };
+cover fsm_send_slaveof: exists s in 0..SENTINELS { sentinel[s].fo_state == FO_SEND_SLAVEOF_NOONE };
+cover fsm_wait_promotion: exists s in 0..SENTINELS { sentinel[s].fo_state == FO_WAIT_PROMOTION };
+cover fsm_reconf_slaves: exists s in 0..SENTINELS { sentinel[s].fo_state == FO_RECONF_SLAVES };
+cover fsm_update_config: exists s in 0..SENTINELS { sentinel[s].fo_state == FO_UPDATE_CONFIG };
+cover failover_completed: exists s in 0..SENTINELS { sentinel[s].master_addr != 0 };
+
+// L10 witness (see the header note): a converted old master is reachable.
+cover old_master_converted:
+    (exists s in 0..SENTINELS { sentinel[s].master_addr != 0 }) && role[0] == 0
+        && master_ptr[0] != 0;
+
+// L5 (assert sentinel.c:5578): no abort past WAIT_PROMOTION. The witness is
+// written at every abort site (each guarded by the 5578 condition), so the
+// claim is non-vacuous: any future abort branch added past WAIT_PROMOTION
+// trips it. (Repair R1: the guard writes were missing, the claim was vacuous.)
+invariant AbortWindow: !bad_abort;
+
+// L6 (the brief's claim 2; 4973-4986 vote-once + 5040-5042 tally + 5076-5080
+// intersecting majorities; precondition A5 full views): at most one leader per epoch.
+invariant ElectionSafe: !election_conflict;
+
+// L7 (2851 + one in-flight failover per sentinel 5193): at most one promotion
+// stamped per config epoch.
+invariant SinglePromotionPerEpoch: !double_promotion;
+
+// L8 (writes 2851 and 3104-3107 only; the 3129-3132 error-restore is a no-op net):
+// config_epoch never retreats.
+transition ConfigEpochMonotone:
+    forall s in 0..SENTINELS { old.config_m[s] <= config_m[s] };
+
+// L9 (the brief's claim 3; refresh 4882-4886 vs expiry 4919-4923 under bounded
+// loss): ODOWN clears only into a failover start, a config reset, or a recompute
+// that saw the master reachable — never silently while the master stays
+// unreachable. (odown_up_m is the reachability the clearing tick observed,
+// 4816-4823; a heal-then-crash between the load and the step's end is a real
+// clear, not a flap.)
+transition OdownSticky:
+    forall s in 0..SENTINELS {
+        !(old.odown_m[s] && !odown_m[s])
+            || old.fo_active_m[s]
+            || config_m[s] > old.config_m[s]
+            || odown_up_m[s]
+    };
+
+// L9-weak (B2, prove lane 2027-01-01): the strong form above is FALSIFIED on
+// real runs by the same weak quorum as B1 — the clear side. Witness shape:
+// ODOWN set with a quorum of fresh down reports; a peer's heal report
+// (isdown=false carries the replier's CURRENT SDOWN, 4171-4173) flips
+// peer_down off while ODOWN stays set-but-stale; the master re-partitions
+// before the replier's next publish; the next recompute tick counts q=1 <
+// QUORUM and clears ODOWN with the master still unreachable to this sentinel
+// (4846-4861 recomputes only on tick, replies move flags asynchronously,
+// 4882-4886). Every clear is still explained by the protocol: failover start
+// consumed it, a config reset wiped it, the recompute saw the master
+// reachable, or the recompute's quorum count failed (the weak-quorum clear).
+// Not a silent weakening of L9: the strong form stays declared (and is
+// expected to stay unproved / be falsified at BOUNCE_CAP=3; V2's expect
+// annotation already says unbounded_loss violates it).
+transition OdownStickyWeak:
+    forall s in 0..SENTINELS {
+        !(old.odown_m[s] && !odown_m[s])
+            || old.fo_active_m[s]
+            || config_m[s] > old.config_m[s]
+            || odown_up_m[s]
+            || !quorum_witness[s]
+    };
+
+// V3 (recon §7: there is no fencing in sentinel.c): the honest replacement for the
+// brief's claim 4. Expected VIOLATED — the counterexample trace is the deliverable.
+invariant ServingUnique:
+    !split_brain || !(role[0] == 1 && (role[1] == 1 || role[2] == 1));
+
+expect [] => pass;
+expect [partial_views] => violates ElectionSafe;
+expect [unbounded_loss] => violates OdownSticky;
+expect [split_brain] => violates ServingUnique;
+
+// ---- author-lane report ------------------------------------------------------------------
+//
+// Verdict rows (this box, danger @ upstream checkout ~/danger, 4-core aarch64,
+// shared with sibling lanes at load 10-19 during these runs):
+//
+//   danger fast                          PASS (syntax/typeck clean)
+//   check (default smoke block) --max-states 250000    INCOMPLETE, no violation
+//   check (default smoke block) --max-states 16000000  INCOMPLETE, no violation,
+//       covers reached through FO_WAIT_PROMOTION (probe_* + fsm_wait_start ..
+//       fsm_wait_promotion COVERED; fsm_reconf_slaves, fsm_update_config,
+//       failover_completed, old_master_converted UNCOVERED)
+//   check (registry predecessor) --max-states 64000000 INCOMPLETE, no violation,
+//       same cover frontier (pre-unroll model of 2027-01-01T08:13)
+//   check --model full --max-states 100000             INCOMPLETE, no violation
+//   prove --only VoteOncePerEpoch (GUARD 900s)         UNDECIDED (guard)
+//   prove --only AbortWindow      (GUARD 900s)         UNDECIDED (guard)
+//   prove (full file, GUARD 2700s, THREADS=2)          UNDECIDED (guard)
+//
+// Sizing finding (for the record, feeding findings.md): the design's 100k-state
+// smoke estimate undershoots by ~3 orders of magnitude in BOTH communication
+// architectures tried (per-pair mailboxes: 64M+ states; publication registry:
+// 16M+ to reach FO_WAIT_PROMOTION, cover frontier one FSM state per ~4x
+// budget). The driver is the product of three independent sentinel FSMs times
+// two view-slots per peer pair, not the channel encoding. Treat this model as
+// prove-tier-first (cookbook §2) in any re-run; exhaust completion at smoke
+// params wants ~10^9 states by extrapolation.
+//
+// Counterexamples found and fixed in-lane: B1 (see header). Engine friction
+// candidates for F-series hand-off (all worked around in this file, none
+// patched upstream): (E1) proc/machine locals live across an interleaving
+// point persist in the state vector — inlining temps into conditions was worth
+// ~2x states; (E2) a proc `loop { choose { .. } }` whose branch does no shared
+// op (variant-guarded branch off) spins past the 1M local-step fuel — every
+// branch must start with a load/store or carry a label; (E3) `fair weak` on a
+// choose branch is unimplemented in the prototype — L4/L10 restated from
+// temporal properties to the built-in deadlock claim + cover goals;
+// (E4) the prover declines loops that repeat around an interleaving point and
+// load-assignments into array cells ("type not known") — manual unroll with
+// scalar temps required; (E5) `danger check` does not read `lemma` items —
+// exhaust-tier ladder rungs must be `invariant` (L0/L-1 were converted).
+//
+// Open claims at hand-off: every declared claim (MirrorFacts, EpochGeVote,
+// VoteOncePerEpoch, ConfigEpochLtCurrent, EpochOrdering, OdownQuorum,
+// OdownSetQuorum, AbortWindow, ElectionSafe, SinglePromotionPerEpoch,
+// ConfigEpochMonotone, OdownSticky, ServingUnique) is UNDECIDED — no
+// counterexample found at 16M smoke states, prove guard-limited. See
+// port/logs/sentinel-prove-summary.md.

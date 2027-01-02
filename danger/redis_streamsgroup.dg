@@ -1,0 +1,1111 @@
+// Redis streams consumer groups + PEL, modeled in Danger.
+//
+// Target pin: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd (checkout valkey/).
+// Provenance: originally authored against redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+// (checkout redis/); drift-checked to the valkey pin in
+// docs/recon/streamsgroup-valkey-drift.md (VALKEY-DRIFT-COMPLETE). All
+// t_stream.c/stream.h/blocked.c line cites in this file are (redis@2c5cf6d line)
+// numbers — no cited path was renamed in valkey; valkey line equivalents are
+// tabulated per claim in the drift doc. Redis-fork-only surfaces cited below
+// (XNACK, pel_time list/NACK zone, cgroups_ref, XREADGROUP CLAIM, claim-timeout
+// cron) do not exist at the valkey pin; the checked core (XNACK=0, SETID=0) is
+// valid against both pins.
+// Recon of record: docs/recon/streamsgroup.md (RECON-COMPLETE). Design of record:
+// docs/design/streamsgroup.md (DESIGN-COMPLETE) — params §1, state §2, procs §3,
+// transitions §4, invariant ladder §5, variants §6, sizing §7.
+//
+// Checked core (one stream, one group, two consumers; every transition is ONE
+// atomic redis command — redis is single-threaded, recon §2):
+//   xadd              XADD append: id guard t_stream.c:717-721, effect 933-936,
+//                     signal signalKeyAsReady 3042; optional inline trim 3008-3011
+//   xreadgroup_new    `>` serve: parse 3327-3342, guard 3441-3444, start
+//                     3509-3512, delivery loop 2500-2600 (last_id chase
+//                     2508-2522, NACK create 2573-2575 + streamCreateNACK
+//                     3758-3771, SETID-rewind re-delivery 2577-2596, tail append
+//                     2597-2600), block registration 3574-3598
+//   xreadgroup_history explicit-id own-PEL read 3434-3435, 2656-2755 (count/time
+//                     bump 2697-2698, id+nil for deleted 2700-2710)
+//   xreadgroup_claim  CLAIM/min-idle walk: arm 3388-3420, walk 2371-2471,
+//                     idle break 2389-2390 BEFORE live/deleted classification,
+//                     deleted purge 2462-2468 -> streamCleanupDeletedPEL
+//                     2165-2181, chain splice 2431-2470 -> pelListInsertChainSorted
+//                     6394-6418
+//   wake/timeout      blockForKeys blocked.c:400-447, ready drain 619-674,
+//                     command re-execution 726-760, ready dedup 538-545,
+//                     unblockClientOnTimeout 805-813
+//   xack              XACK dual-PEL removal 4366-4423 (4400-4412)
+//   xclaim            XCLAIM 4968-5278: LASTID 5047-5050, deleted drop
+//                     5105-5120, FORCE create 5122-5128, min-idle gate
+//                     5138-5142, transfer 5155-5176 (pelListUpdate 5152)
+//   xautoclaim        XAUTOCLAIM 5280-5518: raxStart/raxSeek 5373-5376, scan
+//                     loop 5379, deleted drop 5405-5423 (purges consume the
+//                     COUNT budget, count-- at 5417), idle filter 5426-5429,
+//                     transfer 5431-5455, cursor 5480-5494
+//   xdel/xtrim        XDEL 5520-5591, tombstone 1772-1832; XTRIM 5722-5790 ->
+//                     streamTrim 1038-1247 as exact MINID prefix (recon §7.14)
+//   xgroup_setid      XGROUP SETID unconditional last_id write 4113-4123 (4120)
+//                     [SETID=1 model block only — the documented C1/C2/C4 break]
+//   xnack             XNACK 4445-4591: delivery-count modes
+//                     (nackSetDeliveryCount 991-1009, applied 4534 + 4554),
+//                     unown + NACK zone 4536-4543 (pelListInsertNacked
+//                     6420-6426), FORCE create 4547-4560, signal 4571 only
+//                     when nacked > 0 (4568-4571) [XNACK=1 model block only]
+//   tick              commandTimeSnapshot server.c:269; claim-timeout cron
+//                     6506-6541 via blocked.c:831
+//
+// Omitted, with names (design §0 + recon §7 — each outside the checked core):
+//   1. rax+listpack storage, tombstone flags/counters, node splitting
+//      (t_stream.c:686-990, 1542-1836) — entries are live/deleted bits by id.
+//   2. 128-bit (ms,seq) ids -> dense 1..ENTRIES (recon §7.2); id-overflow paths
+//      unreachable by construction.
+//   3. Payloads (recon §7.3) — no claim reads entry data; "served with payload"
+//      is represented by the serve paths' guards, not by data.
+//   4. entries_read / lag accounting, INFO Streams stats (recon §7.4-7.5).
+//   5. Propagation/AOF/replication, keyspace notifications, dirty (recon §7.6).
+//   6. Multi-stream XREADGROUP, multi-group ACKED/DELREF + min_cgroup_last_id
+//      (recon §7.7, §7.13 — follow-up model streamsgroup-multi).
+//   7. XSETID (recon §7.10) — excluded from the transition set entirely.
+//   8. IDMP dedup, modules, MULTI/EXEC, CLIENT_DENY_BLOCKING (recon §7.11-7.12).
+//   9. Approx trim (~), LIMIT, MAXLEN, reply-shaping byte budgets (recon §7.8,
+//      §7.14).
+//  10. XREAD/XRANGE/XREVRANGE/XLEN/XPENDING/XINFO (recon §7.15) — read-only
+//      w.r.t. group state.
+//  11. Persistence/RDB/RESTORE/defrag (recon §7.16) — no crash/restart.
+//  12. XGROUP DESTROY / DELCONSUMER (recon §7.17) — fixed 2-consumer population;
+//      the destroy-wake (-NOGROUP) and pending-loss paths are follow-up variants.
+//  13. XPENDING/XCLAIM RETRYCOUNT, CLOCK/IDLE/TIME options (recon §7.9) —
+//      delivery_count saturates at DCAP instead of LLONG_MAX (design §1).
+//      XNACK's SILENT/FAIL/FATAL/RETRYCOUNT delivery-count adjustment
+//      (nackSetDeliveryCount t_stream.c:991-1009) IS modeled — a per-call
+//      nondet mode choice in the xnack arm; XCLAIM RETRYCOUNT remains out.
+//  14. unblock_on_nokey type-change wake (blocked.c:437-447) — single-key model.
+//
+// Modeling decisions beyond the design text, with reasons:
+//   D1. Multi-id commands fold to ONE id per transition: XACK/XCLAIM/XAUTOCLAIM/
+//       XNACK process each id independently (the per-id loop bodies touch only
+//       that id's NACK, t_stream.c:4400-4412, 5096-5180), and per-id steps of one
+//       command cannot interleave with other clients (single-threaded, recon §2)
+//       — id-at-a-time reaches the same PEL states with far less nondet branching.
+//   D2. The pel_time doubly-linked list + NACK zone is an ordered sequence +
+//       zone boundary (design §0.5). Every re-time sets dtick = tick, the maximum
+//       dtick in the list, so pelListInsertSorted/ChainSorted/Update
+//       (t_stream.c:6369-6418, 6442-6446) ≡ move-to-tail (stable among equals).
+//   D3. idle(e) ≡ tick > dtick[e] for owned entries; UNOWNED (NACK-zone) entries
+//       are ALWAYS idle (their delivery_time is 0 = epoch, pelListInsertNacked
+//       t_stream.c:6420-6426 — infinitely idle in real time; the tick domain
+//       starts at 0, design §0.6). XCLAIM/XAUTOCLAIM skip the min-idle gate for
+//       consumer == NULL nacks (t_stream.c:5138-5142 comment).
+//   D4. XCLAIM LASTID's id choice is bounded to <= stream_last (unbounded caller
+//       input in C, t_stream.c:5047-5050): an arbitrary LASTID is the same
+//       administrative-rewind class as XGROUP SETID, the documented exception the
+//       `setid` block covers. Keeps c1b checkable in the base blocks.
+//   D5. History reads start at the head of the consumer's own PEL (the explicit
+//       start id is elided, design §3.3): no claim depends on which prefix of the
+//       own-PEL suffix a history read covers.
+//   D6. XGROUP CREATE is folded into the init state (one group, last_id = 0-0,
+//       t_stream.c:3828-3855); CREATECONSUMER = the auto-create on first read
+//       (t_stream.c:3451-3461), folded into the fixed consumer population.
+//   D7. XAUTOCLAIM's attempts bound (10*count, t_stream.c:5371) never binds:
+//       pel_len <= ENTRIES <= 6 < 10*COUNT.
+//   D8. The wake transition serves ONE waiter per step and keeps `ready` while
+//       more waiters remain (design §3.5): an over-approximation of the C per-key
+//       drain (blocked.c:619-674 serves the key's waiters in one stretch) —
+//       sound for safety claims, and the re-block tail rotation (blocked.c:646)
+//       is the wait_seq re-issue.
+//   D9. Aux step witnesses (step_tag/step_actor/step_min_new) are reset by
+//       every arm body and read by the transition claims only under their tag;
+//       ghosts never feed transitions. With D11's one-lock structure the only
+//       steps that are not a full arm body are each proc's one initial
+//       start->lock movement; those change nothing, so the three claims that
+//       mix a witness with an old/new comparison (c2, c7b, c7d) carry a
+//       targeted no-change exemption instead of a global step toggle (which
+//       doubled the state space). Positional per-step checks (the C6 purge trio, the C8
+//       cursor property) are in-arm aux assertions over locals, not persistent
+//       witness state: keeping them as aux fields multiplied every shared
+//       state by the last arm's stale witness vector and pushed even ENTRIES=2
+//       past a 250k-state exhaust.
+//  D10. The xreadgroup_claim walk runs only when no new entries are servable —
+//       in C the `>` serve guard (t_stream.c:3441-3444) precedes the CLAIM arm
+//       (3489-3491).
+//
+//  D13. Kept gap (accepted): the CLAIM arm's head pre-scan purge
+//       (t_stream.c:3388-3410 removes deleted entries at the pel_time list
+//       head regardless of idleness, stopping at the first existing entry)
+//       is not modeled — the model's walk purges a head deleted entry only
+//       once it is idle (a fresh one stops the walk, matching 2389-2390).
+//       Accepted because the same post-purge PEL/ownership states are
+//       reachable in the model via the XAUTOCLAIM scan purge
+//       (t_stream.c:5405-5423, no idle gate on the deleted branch): the
+//       omission changes which command performs the purge, not the
+//       reachable state set, so the safety ladder is unaffected.
+//  D12. Sizing reality (anti-thrash rule): the design §7 estimate (~80k
+//       states at (4,2,2,2)) is ~50x off — measured: (2,1,2,2) = 105k,
+//       (2,2,2,2) = 201k, (3,1,2,2) > 250k. The unnamed smoke block is
+//       therefore (2,2,2,2); `brief` keeps the design's (4,2,2,2) as the
+//       growth target for a big-cap exhaust and the prove tier.
+//
+// Engine commands:
+//   danger fast danger/redis_streamsgroup.dg                       syntax turns
+//   bash port/run-model.sh streamsgroup -- --max-states 250000     smoke exhaust
+//   bash port/run-model.sh streamsgroup --model setid -- --max-states 250000
+//   bash port/run-model.sh streamsgroup --model force -- --max-states 250000
+//   bash port/run-model.sh streamsgroup --model nackzone -- --max-states 250000
+//   cd ~/danger && nice -n 10 DANGER_PROVE_WORK=1000000000 \
+//       ./target/release/danger prove danger/redis_streamsgroup.dg  (projection tier)
+
+use std::sync::Mutex;
+
+// ---- params (design §1) -----------------------------------------------------------------------
+
+param ENTRIES: usize = 4;   // stream capacity; XADD range 1..ENTRIES (brief)
+param CONSUMERS: usize = 2; // fixed by brief; the wait-FIFO and ladder are written for 2
+param DCAP: u64 = 2;        // delivery_count cap (saturating; LLONG_MAX edges out, design §1)
+param TICKS: u64 = 2;       // clock domain 0..TICKS; MINIDLE = 1
+param COUNT: u64 = 2;       // per-command delivery/claim bound
+param SETID: u64 = 0;       // 1 enables the XGROUP SETID rewind (expect C1/C2/C4 FAIL)
+param FORCE: u64 = 0;       // 1 enables XCLAIM/XNACK FORCE (expect C4 FAIL)
+param XNACK: u64 = 0;       // 1 enables XNACK + the NACK zone (adds the real C9 check)
+
+model {                 // smoke: (2,2,2,2) — D12: the anti-thrash shrink from the
+    ENTRIES = 2;        // design's (4,2,2,2) (its ~80k estimate was ~50x off; the
+    constraint ENTRIES <= 6; constraint CONSUMERS == 2;   // `brief` block keeps the
+    constraint DCAP <= 3; constraint TICKS <= 3;          // design's sizing)
+}
+model brief {           // the design's brief sizing (4,2,2,2) — the growth target
+    ENTRIES = 4;        // (big-cap exhaust / prove tier; >250k states at 250k caps)
+    constraint ENTRIES <= 6; constraint CONSUMERS == 2;
+    constraint DCAP <= 3; constraint TICKS <= 3;
+}
+model setid {           // expected FAIL on c1/c1b/c2/c4 — documented redis behavior
+    ENTRIES = 2;        // (t_stream.c:4120 unconditional rewind + 2577-2596
+    SETID = 1;          // re-delivery); counterexamples are size-independent
+    constraint ENTRIES <= 6; constraint CONSUMERS == 2;
+    constraint DCAP <= 3; constraint TICKS <= 3;
+}
+model force {           // expected FAIL on c4 only (t_stream.c:5122-5128 FORCE creates
+    ENTRIES = 2;        // PEL entries for never-delivered ids > group_last)
+    FORCE = 1;
+    constraint ENTRIES <= 6; constraint CONSUMERS == 2;
+    constraint DCAP <= 3; constraint TICKS <= 3;
+}
+model nackzone {        // XNACK + NACK zone; expected PASS incl. c9
+    ENTRIES = 2;        // TICKS=1: the zone ops add ~2x states (anti-thrash)
+    TICKS = 1;
+    XNACK = 1;
+    constraint ENTRIES <= 6; constraint CONSUMERS == 2;
+    constraint DCAP <= 3; constraint TICKS <= 3;
+}
+model tiny {            // completeness probe: smoke-first shrink (anti-thrash)
+    ENTRIES = 2; TICKS = 1;
+    constraint ENTRIES <= 6; constraint CONSUMERS == 2;
+    constraint DCAP <= 3; constraint TICKS <= 3;
+}
+model audit {           // reduced block for `danger audit` (design §1)
+    ENTRIES = 3; TICKS = 1;
+    constraint ENTRIES <= 6; constraint CONSUMERS == 2;
+    constraint DCAP <= 3; constraint TICKS <= 3;
+}
+
+// ---- constants --------------------------------------------------------------------------------
+
+const EMAX: usize = 6;        // array sizing bound over model blocks (ENTRIES <= 6, design §7)
+const ESZ: usize = 7;         // EMAX + 1; ids are 1..ENTRIES, slot 0 unused
+const CMAX: usize = 2;        // CONSUMERS pinned at 2 (design §1)
+
+const ABSENT: u64 = 0;        // entry states (recon §7.1: tombstone flag -> bit)
+const LIVE: u64 = 1;
+const DELETED: u64 = 2;
+
+const NONE: u64 = 0;          // owner[] values: 1..CMAX name consumers, UNOWNED = NACK zone
+const UNOWNED: u64 = 3;
+
+const NO: u64 = 0;            // per-consumer block state (design §2)
+const WAIT_NEW: u64 = 1;
+const WAIT_CLAIM: u64 = 2;
+
+const TAG_OTHER: u64 = 0;     // step tags for the transition claims (D9)
+const TAG_NEW: u64 = 1;
+const TAG_HISTORY: u64 = 2;
+const TAG_CLAIMSTEP: u64 = 3;   // XCLAIM | CLAIM walk | XAUTOCLAIM (c5/c5b group them)
+const TAG_XACK: u64 = 4;
+const TAG_WAKE: u64 = 7;
+const TAG_TIMEOUT: u64 = 8;
+
+// ---- state (design §2) ------------------------------------------------------------------------
+//
+// One Mutex<Sg>: redis is single-threaded, so each arm (one command) is one atomic
+// region — the lock body is exactly that region (recon §2).
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Sg {
+    stream_last: u64,         // s->last_id (stream.h:49; write t_stream.c:935)
+    added: u64,               // ids 1..added have been XADDed (t_stream.c:933-936)
+    live: [u64; ESZ],         // ABSENT|LIVE|DELETED per id (t_stream.c:1772-1832, 1838-1851)
+    group_last: u64,          // cg->last_id (stream.h:111; writes via t_stream.c:3622-3636:
+                              // callers 2522, 3847, 4120, 5049)
+    owner: [u64; ESZ],        // cg->pel + nack->consumer (stream.h:121-128, 159-172)
+    dcount: [u64; ESZ],       // nack->delivery_count (stream.h:162; bumps 2594, 2697,
+                              // 5170, 5437), saturates at DCAP (design §1)
+    dtick: [u64; ESZ],        // nack->delivery_time as tick (stream.h:161; sets 3761,
+                              // 6442-6446)
+    pel_order: [u64; EMAX],   // pel_time list order, zone first (stream.h:129-141; D2)
+    pel_len: usize,
+    zone_len: usize,          // NACK zone = pel_order[0..zone_len] (t_stream.c:6303-6447)
+    tick: u64,                // commandTimeSnapshot (server.c:269; design §0.6)
+    ready: bool,              // key in db->ready_keys (blocked.c:498-556, dedup 538-545)
+    blocked: [u64; CMAX],     // NO|WAIT_NEW|WAIT_CLAIM (blocked.c:400-447; t_stream.c:3590-3598)
+    wait_q: [u64; CMAX],      // the per-key blocking FIFO: consumer id+1, 0 = empty
+                              // (blocked.c:429 tail insert, 638 head serve, 646
+                              // rotation-to-tail on re-block); bounded — with 2
+                              // consumers the queue never holds more than 2
+    wait_n: usize,
+}
+
+shared sg: Mutex<Sg> level 1 = Sg {
+    stream_last: 0,
+    added: 0,
+    live: [ABSENT; ESZ],
+    group_last: 0,
+    owner: [NONE; ESZ],
+    dcount: [0; ESZ],
+    dtick: [0; ESZ],
+    pel_order: [0; EMAX],
+    pel_len: 0,
+    zone_len: 0,
+    tick: 0,
+    ready: false,
+    blocked: [NO; CMAX],
+    wait_q: [0; CMAX],
+    wait_n: 0,
+};
+
+// aux step witnesses (D9; never read by transitions, only by claims)
+aux delivered_max: u64 = 0;   // max id ever delivered new to the group (C2)
+aux step_tag: u64 = TAG_OTHER;
+aux step_actor: u64 = 2;      // consumer id, or CMAX for producer/admin
+aux step_min_new: u64 = 0;    // min id delivered new in this step, 0 = none (C2/C7)
+
+// ---- pel_order helpers: the pel_time list as ordered sequence + zone boundary (D2) -------------
+
+// pelListUnlink (t_stream.c:6343-6367), fixing the zone boundary.
+fn po_remove(mut s: Sg, id: u64) -> Sg {
+    let mut pos: usize = s.pel_len;
+    for i in 0..EMAX {
+        if i < s.pel_len && s.pel_order[i] == id { pos = i; }
+    }
+    if pos < s.pel_len {
+        for i in 0..(EMAX - 1) {
+            if i >= pos && i + 1 < s.pel_len { s.pel_order[i] = s.pel_order[i + 1]; }
+        }
+        s.pel_order[s.pel_len - 1] = 0;
+        s.pel_len -= 1;
+        if pos < s.zone_len { s.zone_len -= 1; }
+    }
+    s
+}
+
+// pelListInsertAtTail (t_stream.c:6335-6341).
+fn po_append_tail(mut s: Sg, id: u64) -> Sg {
+    s.pel_order[s.pel_len] = id;
+    s.pel_len += 1;
+    s
+}
+
+// pelListUpdate/InsertSorted with dtick = current tick = the list max: unlink +
+// tail append is exactly insert-sorted (stable among equal dticks) — D2.
+fn po_move_tail(s: Sg, id: u64) -> Sg {
+    po_append_tail(po_remove(s, id), id)
+}
+
+// pelListInsertNacked (t_stream.c:6420-6426): unlink, insert at the end of the
+// NACK zone (position zone_len), extend the zone.
+fn po_zone_insert(s: Sg, id: u64) -> Sg {
+    let mut t: Sg = po_remove(s, id);
+    for i in 0..(EMAX - 1) {
+        let src: usize = EMAX - 2 - i;   // shift up, high indices first
+        if src >= t.zone_len && src < t.pel_len { t.pel_order[src + 1] = t.pel_order[src]; }
+    }
+    t.pel_order[t.zone_len] = id;
+    t.pel_len += 1;
+    t.zone_len += 1;
+    t
+}
+
+// ---- consumer machines: XREADGROUP/XACK/XCLAIM/XAUTOCLAIM + block/wake (design §3) --------------
+//
+// D11 (state-space): ONE lock per proc iteration, with the command arms as an
+// if/else chain on a `choose` value inside the lock body. A step is then
+// exactly one atomic command (lock-to-lock): no per-arm parking pcs and no
+// movement-only boundary states (the per-arm-lock form multiplied every
+// shared state by the pc vector of parked arms and pushed even ENTRIES=2 past
+// a 250k-state exhaust). The reachable shared states are identical: commands
+// remain the only interleaving unit (recon §2). The aux reset runs once at
+// the lock top; acting branches set their own step_tag.
+
+proc consumer[c in 0..CONSUMERS] daemon {
+    loop {
+        lock g = sg {
+            aux { step_tag = TAG_OTHER; step_actor = c as u64; step_min_new = 0; }
+            let which: u64 = choose(0..8);
+            if which == 0 {
+                // xreadgroup_new: `>` serve (t_stream.c:3327-3342 parse,
+                // 3441-3444 guard, 3509-3512 start, 2500-2600 delivery loop)
+                if g.blocked[c] == NO {
+                    aux { step_tag = TAG_NEW; }
+                    // streamLastValidID (t_stream.c:1868-1878) vs group->last_id:
+                    // the `>` serve guard (t_stream.c:3441-3444)
+                    let mut maxlive: u64 = 0;
+                    for id in 1..(ENTRIES + 1) {
+                        if g.live[id] == LIVE { maxlive = id as u64; }
+                    }
+                    if maxlive > g.group_last {
+                        // serve `>`: start = group_last + 1 (t_stream.c:3509-3512)
+                        let noack: bool = choose(0..2) == 1;   // NOACK flag (design §0.8,
+                                                               // t_stream.c:2572)
+                        let mut n: u64 = 0;
+                        for id in 1..(ENTRIES + 1) {
+                            if n < COUNT && (id as u64) > g.group_last && g.live[id] == LIVE {
+                                // group->last_id chases the delivered id
+                                // (t_stream.c:2508-2522)
+                                g.group_last = id as u64;
+                                aux {
+                                    if step_min_new == 0 { step_min_new = id as u64; }
+                                    if (id as u64) > delivered_max {
+                                        delivered_max = id as u64;
+                                    }
+                                }
+                                if !noack {
+                                    if g.owner[id] != NONE {
+                                        // re-delivery after a SETID rewind: ownership
+                                        // reassigned, count RESET to 1
+                                        // (t_stream.c:2577-2596); unreachable without
+                                        // SETID (c4)
+                                        *g = po_remove(*g, id as u64);
+                                    }
+                                    // fresh NACK: streamCreateNACK (t_stream.c:3758-3771)
+                                    // + raxTryInsert (2573-2575) + tail append
+                                    // (pelListInsertAtTail, 2597-2600)
+                                    g.owner[id] = (c as u64) + 1;
+                                    g.dcount[id] = 1;
+                                    g.dtick[id] = g.tick;
+                                    *g = po_append_tail(*g, id as u64);
+                                }
+                                n += 1;
+                            }
+                        }
+                    } else if choose(0..2) == 1 {
+                        // nothing servable + BLOCK: blockForKeys tail insert
+                        // (t_stream.c:3574-3598 -> blocked.c:400-447, tail 429-435)
+                        g.blocked[c] = WAIT_NEW;
+                        g.wait_q[g.wait_n] = (c as u64) + 1;
+                        g.wait_n += 1;
+                    }
+                    // else: no BLOCK option — null reply, no state change
+                }
+            } else if which == 1 {
+                // xreadgroup_history: explicit-id read of the consumer's OWN PEL
+                // (t_stream.c:3434-3435, streamReplyWithRangeFromConsumerPEL
+                // 2656-2755); D5: from the head
+                if g.blocked[c] == NO {
+                    aux { step_tag = TAG_HISTORY; }
+                    let mut n: u64 = 0;
+                    for id in 1..(ENTRIES + 1) {
+                        if n < COUNT && g.owner[id] == (c as u64) + 1 {
+                            if g.live[id] == LIVE {
+                                // re-delivery from own PEL: count/time bump
+                                // (t_stream.c:2697-2698) + pelListUpdate (D2)
+                                if g.dcount[id] < DCAP { g.dcount[id] += 1; }
+                                g.dtick[id] = g.tick;
+                                *g = po_move_tail(*g, id as u64);
+                            }
+                            // else: deleted entry — emit (id, nil), NO state change
+                            // (t_stream.c:2700-2710)
+                            n += 1;
+                        }
+                    }
+                }
+            } else if which == 2 {
+                // xreadgroup_claim: `>` + CLAIM (min-idle-time); only when no new
+                // entries are servable (D10), walk the pel time list from the head
+                // (t_stream.c:3388-3420 arm, 2371-2471 walk)
+                if g.blocked[c] == NO {
+                    let mut maxlive: u64 = 0;
+                    for id in 1..(ENTRIES + 1) {
+                        if g.live[id] == LIVE { maxlive = id as u64; }
+                    }
+                    if maxlive <= g.group_last {
+                        aux { step_tag = TAG_CLAIMSTEP; }
+                        let snap: [u64; EMAX] = g.pel_order;
+                        let sn: usize = g.pel_len;
+                        let mut n: u64 = 0;
+                        let mut broke: bool = false;
+                        let mut walked: usize = 0;
+                        let mut stop: usize = EMAX;   // first unvisited position
+                        for i in 0..EMAX {
+                            if i < sn && !broke && n < COUNT {
+                                let idu: u64 = snap[i];
+                                let id: usize = idu as usize;
+                                walked = i + 1;
+                                if g.owner[id] != UNOWNED && g.tick <= g.dtick[id] {
+                                    // the idle break comes FIRST
+                                    // (t_stream.c:2389-2390), before the
+                                    // live-vs-deleted classification: a deleted
+                                    // entry with a fresh delivery_time STOPS the
+                                    // walk and is NOT purged in this call; zone
+                                    // entries are always idle (D3)
+                                    broke = true;
+                                    stop = i;
+                                } else if g.live[id] != LIVE {
+                                    // lazily purge deleted (t_stream.c:2462-2468 ->
+                                    // streamCleanupDeletedPEL 2165-2181)
+                                    *g = po_remove(*g, idu);
+                                    g.owner[id] = NONE;
+                                    g.dcount[id] = 0;
+                                    g.dtick[id] = 0;
+                                } else {
+                                    // claim: transfer + count bump + re-time
+                                    // (t_stream.c:2418-2429); chain-aside + sorted
+                                    // splice (2431-2470, 6394-6418) = tail (D2)
+                                    g.owner[id] = (c as u64) + 1;
+                                    if g.dcount[id] < DCAP { g.dcount[id] += 1; }
+                                    g.dtick[id] = g.tick;
+                                    *g = po_move_tail(*g, idu);
+                                    n += 1;
+                                }
+                            }
+                        }
+                        if !broke && walked < sn {
+                            stop = walked;   // the walk stopped at COUNT
+                        }
+                        aux {
+                            // c6_xrgclaim_purges_deleted (as an assertion): every
+                            // deleted entry the walk passed is out of both PELs
+                            // (t_stream.c:2462-2468 -> 2165-2181)
+                            for i in 0..EMAX {
+                                if i < sn && i < stop && g.live[snap[i] as usize] != LIVE {
+                                    assert!(g.owner[snap[i] as usize] == NONE,
+                                        "c6_xrgclaim_purges_deleted");
+                                }
+                            }
+                        }
+                        if n == 0 && choose(0..2) == 1 {
+                            // nothing claimable + BLOCK: WAIT_CLAIM arms the
+                            // claim-timeout registration (t_stream.c:3590-3598,
+                            // 6474-6504)
+                            g.blocked[c] = WAIT_CLAIM;
+                            g.wait_q[g.wait_n] = (c as u64) + 1;
+                            g.wait_n += 1;
+                        }
+                    }
+                }
+            } else if which == 3 {
+                // xack: unlink from the time list, remove from group PEL and the
+                // owner's consumer PEL, destroy (t_stream.c:4366-4423, removal
+                // 4400-4412); one id per command (D1), unknown ids are no-ops
+                if g.blocked[c] == NO {
+                    aux { step_tag = TAG_XACK; }
+                    let id: usize = choose(1..(ENTRIES + 1));
+                    if g.owner[id] != NONE {
+                        *g = po_remove(*g, id as u64);
+                        g.owner[id] = NONE;
+                        g.dcount[id] = 0;
+                        g.dtick[id] = 0;
+                    }
+                }
+            } else if which == 4 {
+                // xclaim (t_stream.c:4968-5278); one id per command (D1)
+                if g.blocked[c] == NO {
+                    aux { step_tag = TAG_CLAIMSTEP; }
+                    // optional LASTID: advance only if strictly greater
+                    // (t_stream.c:5047-5050); D4 bounds the choice
+                    if choose(0..2) == 1 {
+                        let lid0: u64 = choose(0..(ENTRIES as u64 + 1));
+                        let lid: u64 = if lid0 > g.stream_last { g.stream_last } else { lid0 };
+                        if lid > g.group_last { g.group_last = lid; }
+                    }
+                    let id: usize = choose(1..(ENTRIES + 1));
+                    let was_live: bool = g.live[id] == LIVE;
+                    let was_pel: bool = g.owner[id] != NONE;
+                    if g.live[id] != LIVE {
+                        // deleted stream entry: drop the NACK from both PELs, reply
+                        // nothing for it (t_stream.c:5105-5120)
+                        if g.owner[id] != NONE {
+                            *g = po_remove(*g, id as u64);
+                            g.owner[id] = NONE;
+                            g.dcount[id] = 0;
+                            g.dtick[id] = 0;
+                        }
+                    } else {
+                        if g.owner[id] == NONE && FORCE == 1 {
+                            // FORCE: create the NACK (t_stream.c:5122-5128,
+                            // pelListInsertAtTail), then claim it below — the
+                            // min-idle gate is skipped for it (nack->consumer ==
+                            // NULL, 5138-5142 comment)
+                            g.owner[id] = UNOWNED;
+                            g.dcount[id] = 1;   // streamCreateNACK inits to 1
+                            g.dtick[id] = g.tick;
+                            *g = po_append_tail(*g, id as u64);
+                        }
+                        if g.owner[id] != NONE
+                            && (g.owner[id] == UNOWNED || g.tick > g.dtick[id])
+                        {
+                            // min-idle gate passed (t_stream.c:5138-5142; zone
+                            // entries always pass, D3) — transfer: remove from the
+                            // old consumer PEL, re-time, count bump, insert into
+                            // the new consumer PEL, one command step
+                            // (t_stream.c:5155-5176; pelListUpdate 5152, D2)
+                            g.owner[id] = (c as u64) + 1;
+                            if g.dcount[id] < DCAP { g.dcount[id] += 1; }
+                            g.dtick[id] = g.tick;
+                            *g = po_move_tail(*g, id as u64);
+                        }
+                    }
+                    aux {
+                        // c6_xclaim_purges_deleted (as an assertion): an aimed-at
+                        // deleted entry leaves both PELs (t_stream.c:5105-5120)
+                        assert!(!was_pel || was_live || g.owner[id] == NONE,
+                            "c6_xclaim_purges_deleted");
+                    }
+                }
+            } else if which == 5 {
+                // xautoclaim (t_stream.c:5280-5518): forward-only scan of the group
+                // PEL (rax order = ascending ids; raxStart/raxSeek 5373-5376, scan
+                // loop 5379), up to COUNT processed entries — claims AND deleted
+                // purges both consume the budget (count-- at 5417: "Count is a
+                // limit of the command response size"); idle-filter rejects do
+                // not (5426-5429 `continue`). D7: the attempts bound never binds
+                if g.blocked[c] == NO {
+                    aux { step_tag = TAG_CLAIMSTEP; }
+                    let start: u64 = choose(0..(ENTRIES as u64 + 1));   // startid
+                                                                        // (t_stream.c:5305-5311)
+                    let live0: [u64; ESZ] = g.live;
+                    let owner0: [u64; ESZ] = g.owner;
+                    let mut cursor: u64 = start;
+                    let mut n: u64 = 0;          // budget: claims + purges (5417)
+                    let mut claimed: u64 = 0;    // claims alone (for c8)
+                    let mut claimed_max: u64 = 0;
+                    for id in 1..(ENTRIES + 1) {
+                        let idu: u64 = id as u64;
+                        if n < COUNT && idu >= start && g.owner[id] != NONE {
+                            cursor = idu;   // last visited PEL id
+                            if g.live[id] != LIVE {
+                                // deleted: drop from both PELs (t_stream.c:5405-5423,
+                                // re-seek forward) — the purge CONSUMES the COUNT
+                                // budget (count-- at 5417)
+                                *g = po_remove(*g, idu);
+                                g.owner[id] = NONE;
+                                g.dcount[id] = 0;
+                                g.dtick[id] = 0;
+                                n += 1;
+                            } else if !(g.tick > g.dtick[id]
+                                || (g.owner[id] == UNOWNED && g.dtick[id] == 0))
+                            {
+                                // idle filter rejects (t_stream.c:5426-5429
+                                // `continue` — no count--); still visited — the
+                                // cursor passes it
+                            } else {
+                                // transfer + re-time + count bump
+                                // (t_stream.c:5431-5455; pelListUpdate, D2)
+                                g.owner[id] = (c as u64) + 1;
+                                if g.dcount[id] < DCAP { g.dcount[id] += 1; }
+                                g.dtick[id] = g.tick;
+                                *g = po_move_tail(*g, idu);
+                                n += 1;
+                                claimed += 1;
+                                claimed_max = idu;
+                            }
+                        }
+                    }
+                    // reply cursor: first unvisited PEL id > cursor, else 0
+                    // (t_stream.c:5480-5494)
+                    let mut rc: u64 = 0;
+                    for id in 1..(ENTRIES + 1) {
+                        if rc == 0 && (id as u64) > cursor && g.owner[id] != NONE {
+                            rc = id as u64;
+                        }
+                    }
+                    aux {
+                        // c8_autoclaim_progress (as an assertion): the reply cursor
+                        // is past every id claimed in the call (t_stream.c:5480-5494)
+                        assert!(claimed == 0 || rc == 0 || rc > claimed_max,
+                            "c8_autoclaim_progress");
+                        // c6_autoclaim_purges_deleted (as an assertion): every
+                        // deleted entry the scan visited is out of both PELs
+                        // (t_stream.c:5405-5423)
+                        for e in 1..ESZ {
+                            if (e as u64) >= start && (e as u64) <= cursor
+                                && live0[e] != LIVE && owner0[e] != NONE
+                            {
+                                assert!(g.owner[e] == NONE,
+                                    "c6_autoclaim_purges_deleted");
+                            }
+                        }
+                    }
+                }
+            } else if which == 6 {
+                // wake: handleClientsBlockedOnKey serves the head waiter (FIFO
+                // block order, blocked.c:619-674), re-executing the command
+                // (unblockClientOnKey 726-760); one waiter per step, ready
+                // survives while waiters remain (D8)
+                if g.ready && g.blocked[c] != NO && g.wait_q[0] == (c as u64) + 1 {
+                    aux { step_tag = TAG_WAKE; }
+                    let kind: u64 = g.blocked[c];
+                    g.blocked[c] = NO;
+                    // releaseBlockedEntry: unlink the head (blocked.c:730 -> 566-599)
+                    g.wait_q[0] = g.wait_q[1];
+                    g.wait_q[1] = 0;
+                    g.wait_n -= 1;
+                    // the ready entry is consumed unless waiters remain
+                    // (delete-before-serve blocked.c:379; dedup 538-545)
+                    let mut more: bool = false;
+                    for p in 0..CONSUMERS {
+                        if g.blocked[p] != NO { more = true; }
+                    }
+                    g.ready = more;
+                    // command re-execution (blocked.c:744-760): the serve guards
+                    // re-run against the CURRENT state
+                    let mut served: bool = false;
+                    let mut maxlive: u64 = 0;
+                    for id in 1..(ENTRIES + 1) {
+                        if g.live[id] == LIVE { maxlive = id as u64; }
+                    }
+                    if maxlive > g.group_last {
+                        // same `>` serve as xreadgroup_new (t_stream.c:3441-3444
+                        // rewrites `>` to the CURRENT group last_id)
+                        served = true;
+                        let noack: bool = choose(0..2) == 1;   // design §3.5 re-runs
+                                                               // 3.2, NOACK included
+                        let mut n: u64 = 0;
+                        for id in 1..(ENTRIES + 1) {
+                            if n < COUNT && (id as u64) > g.group_last
+                                && g.live[id] == LIVE
+                            {
+                                g.group_last = id as u64;
+                                aux {
+                                    if step_min_new == 0 { step_min_new = id as u64; }
+                                    if (id as u64) > delivered_max {
+                                        delivered_max = id as u64;
+                                    }
+                                }
+                                if !noack {
+                                    if g.owner[id] != NONE {
+                                        // SETID-rewind re-delivery (t_stream.c:2577-2596)
+                                        *g = po_remove(*g, id as u64);
+                                    }
+                                    g.owner[id] = (c as u64) + 1;
+                                    g.dcount[id] = 1;
+                                    g.dtick[id] = g.tick;
+                                    *g = po_append_tail(*g, id as u64);
+                                }
+                                n += 1;
+                            }
+                        }
+                    } else if kind == WAIT_CLAIM {
+                        // re-run the CLAIM walk (t_stream.c:2371-2471; same code
+                        // path as xreadgroup_claim — the c6 assertion covers the
+                        // direct arm)
+                        let snap: [u64; EMAX] = g.pel_order;
+                        let sn: usize = g.pel_len;
+                        let mut n: u64 = 0;
+                        let mut broke: bool = false;
+                        for i in 0..EMAX {
+                            if i < sn && !broke && n < COUNT {
+                                let idu: u64 = snap[i];
+                                let id: usize = idu as usize;
+                                // same order as the direct arm: idle break
+                                // (t_stream.c:2389-2390) BEFORE the deleted purge
+                                // (2462-2468)
+                                if g.owner[id] != UNOWNED
+                                    && g.tick <= g.dtick[id]
+                                {
+                                    broke = true;
+                                } else if g.live[id] != LIVE {
+                                    *g = po_remove(*g, idu);
+                                    g.owner[id] = NONE;
+                                    g.dcount[id] = 0;
+                                    g.dtick[id] = 0;
+                                } else {
+                                    g.owner[id] = (c as u64) + 1;
+                                    if g.dcount[id] < DCAP { g.dcount[id] += 1; }
+                                    g.dtick[id] = g.tick;
+                                    *g = po_move_tail(*g, idu);
+                                    n += 1;
+                                }
+                            }
+                        }
+                        served = n > 0;
+                    }
+                    if !served {
+                        // re-block: tail re-insert (blocked.c:429; the
+                        // rotate-before-serve of 646 lands it at the tail)
+                        g.blocked[c] = kind;
+                        g.wait_q[g.wait_n] = (c as u64) + 1;
+                        g.wait_n += 1;
+                    }
+                }
+            } else {
+                // timeout: unblockClientOnTimeout, null reply, leave the wait set
+                // (blocked.c:805-813) — the nondeterministic timeout arm (design §3.5)
+                if g.blocked[c] != NO {
+                    aux { step_tag = TAG_TIMEOUT; }
+                    g.blocked[c] = NO;
+                    // all-keys release: unlink from the wait FIFO
+                    // (blocked.c:812 -> 455-469)
+                    if g.wait_n >= 1 && g.wait_q[0] == (c as u64) + 1 {
+                        g.wait_q[0] = g.wait_q[1];
+                        g.wait_q[1] = 0;
+                        g.wait_n -= 1;
+                    } else if g.wait_n == 2 && g.wait_q[1] == (c as u64) + 1 {
+                        g.wait_q[1] = 0;
+                        g.wait_n -= 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- producer: XADD (design §3.1) ---------------------------------------------------------------
+
+proc producer daemon {
+    loop {
+        lock g = sg {
+            aux { step_tag = TAG_OTHER; step_actor = 2; step_min_new = 0; }
+            if choose(0..2) == 0 {
+                // XADD: append id > s->last_id (guard t_stream.c:717-721 — the
+                // model's dense id domain makes the guard the +1 append), effect
+                // 933-936, signalKeyAsReady 3042; optional inline trim
+                // (3008-3011) folded in. The else branch is the producer at rest.
+                if g.added < ENTRIES as u64 {
+                    g.added += 1;
+                    let id: usize = g.added as usize;
+                    g.live[id] = LIVE;
+                    g.stream_last = g.added;   // s->last_id = id (t_stream.c:935)
+                    g.ready = true;            // signalKeyAsReady (t_stream.c:3042)
+                    if choose(0..2) == 1 {
+                        // inline trim: tombstone live ids < k (t_stream.c:3008-3011
+                        // -> streamTrim 1038-1247, exact MINID, recon §7.14)
+                        let k0: usize = choose(1..(ENTRIES + 1));
+                        for i in 1..(ENTRIES + 1) {
+                            if i < k0 && g.live[i] == LIVE { g.live[i] = DELETED; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- admin: XDEL, XTRIM(≡XDEL prefix), SETID*, XNACK*, clock (* variant-gated, design §3.9-3.12) --
+
+proc admin daemon {
+    loop {
+        lock g = sg {
+            aux { step_tag = TAG_OTHER; step_actor = 2; step_min_new = 0; }
+            let which: u64 = choose(0..6);
+            if which == 0 {
+                // XDEL on an existing entry only (brief): tombstone flag +
+                // counters, NO PEL interaction (t_stream.c:5520-5591 ->
+                // streamDeleteItem 1853-1866 -> 1772-1832; lazy PEL release,
+                // recon §3.7)
+                let id: usize = choose(1..(ENTRIES + 1));
+                if g.live[id] == LIVE { g.live[id] = DELETED; }
+            } else if which == 1 {
+                // XTRIM MINID k ≡ exact prefix delete (design §0, recon §7.14;
+                // t_stream.c:5722-5790 -> streamTrim 1038-1247); KEEPREF: PEL
+                // refs survive
+                let k: usize = choose(1..(ENTRIES + 1));
+                for i in 1..(ENTRIES + 1) {
+                    if i < k && g.live[i] == LIVE { g.live[i] = DELETED; }
+                }
+            } else if which == 2 {
+                // XGROUP SETID: the unconditional administrative rewind of
+                // group->last_id (t_stream.c:4113-4123, write 4120). The PEL is
+                // not touched — this is what voids c1/c1b/c2/c4 (design §6).
+                if SETID == 1 {
+                    g.group_last = choose(0..(ENTRIES as u64 + 1));
+                }
+            } else if which == 3 {
+                // XNACK (t_stream.c:4445-4591): adjust the delivery count per the
+                // command mode (nackSetDeliveryCount 991-1009, applied 4534 +
+                // 4554), disassociate from the consumer and move to the head NACK
+                // zone (4536-4543, pelListInsertNacked 6420-6426); one id per
+                // command (D1); signals ready only if an id was actually nacked
+                // (nacked > 0 gate, 4568-4571)
+                if XNACK == 1 {
+                    let id: usize = choose(1..(ENTRIES + 1));
+                    let mut nacked: bool = false;
+                    // the per-call mode (t_stream.c:4459-4470): 0=SILENT
+                    // (decrement, saturating), 1=FAIL (unchanged), 2=FATAL
+                    // (LLONG_MAX — saturates to DCAP, design §1), 3=RETRYCOUNT
+                    // (explicit value, 0..DCAP in the capped domain)
+                    let mode: u64 = choose(0..4);
+                    if g.owner[id] != NONE {
+                        if mode == 0 {
+                            if g.dcount[id] > 0 { g.dcount[id] -= 1; }
+                        } else if mode == 2 {
+                            g.dcount[id] = DCAP;
+                        } else if mode == 3 {
+                            g.dcount[id] = choose(0..(DCAP + 1));
+                        }
+                        g.owner[id] = UNOWNED;
+                        g.dtick[id] = 0;   // zone entries carry delivery_time 0
+                        *g = po_zone_insert(*g, id as u64);
+                        nacked = true;
+                    } else if FORCE == 1 && g.live[id] == LIVE {
+                        // XNACK FORCE: create an unowned NACK, count baseline 0
+                        // then the same mode adjustment (t_stream.c:4547-4560);
+                        // no model block sets FORCE+XNACK
+                        g.owner[id] = UNOWNED;
+                        g.dcount[id] = 0;
+                        if mode == 2 {
+                            g.dcount[id] = DCAP;
+                        } else if mode == 3 {
+                            g.dcount[id] = choose(0..(DCAP + 1));
+                        }
+                        g.dtick[id] = 0;
+                        *g = po_zone_insert(*g, id as u64);
+                        nacked = true;
+                    }
+                    // signalKeyAsReady only when nacked > 0 (t_stream.c:4568-4571)
+                    if nacked { g.ready = true; }
+                }
+            } else if which == 4 {
+                // a ready entry whose waiters all left drains to nothing
+                // (delete-before-serve dictDelete at blocked.c:378-380; the
+                // no-waiters early return in signalKeyAsReadyLogic, 530-532)
+                if g.ready {
+                    let mut any: bool = false;
+                    for p in 0..CONSUMERS {
+                        if g.blocked[p] != NO { any = true; }
+                    }
+                    if !any { g.ready = false; }
+                }
+            } else {
+                // the abstract clock (design §0.6) + the claim-timeout cron:
+                // handleClaimableStreamEntries signals a key whose oldest
+                // pending entry is idle enough (t_stream.c:6506-6541, called
+                // from blocked.c:831)
+                if g.tick < TICKS {
+                    g.tick += 1;
+                    let mut wc: bool = false;
+                    for p in 0..CONSUMERS {
+                        if g.blocked[p] == WAIT_CLAIM { wc = true; }
+                    }
+                    if wc {
+                        let mut idle_exists: bool = false;
+                        for id in 1..(ENTRIES + 1) {
+                            if g.owner[id] != NONE
+                                && (g.tick > g.dtick[id]
+                                    || (g.owner[id] == UNOWNED && g.dtick[id] == 0))
+                            {
+                                idle_exists = true;
+                            }
+                        }
+                        if idle_exists { g.ready = true; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// ---- the invariant ladder (design §5; declaration order = proof consumption order) --------------
+//
+// C1/C2/C4 are stated WITHOUT the "absent SETID/FORCE" side condition: the base
+// blocks never fire those transitions, so the unconditional statement passes
+// there, and the setid/force blocks harvest the documented counterexamples
+// (design §6). This replaces the design's `rewound`/`forced` aux-flag gating —
+// the per-block `expect` lines carry the side condition instead.
+
+// 1. StreamIdMonotone (t_stream.c:717-721 guard, 935 write; XSETID excluded,
+// recon §7.10): ids 1..added are exactly the non-ABSENT entries, added ==
+// stream_last, and stream_last never decreases.
+invariant l1_stream_ids:
+    sg.stream_last == sg.added
+    && forall i in 1..ESZ { ((i as u64) <= sg.added) == (sg.live[i] != ABSENT) };
+transition l1_stream_monotone: sg.stream_last >= old.sg.stream_last;
+
+// PEL shape lemmas (support C3/C9): pel_order is a compact, duplicate-free
+// sequence of exactly the in-PEL ids; in-PEL metadata stays in range.
+invariant l2_pel_order_shape:
+    sg.pel_len <= ENTRIES
+    && sg.zone_len <= sg.pel_len
+    && forall i in 0..EMAX { (i < sg.pel_len) == (sg.pel_order[i] != 0) }
+    && forall i in 0..EMAX {
+        forall j in 0..EMAX {
+            i >= sg.pel_len || j >= sg.pel_len || i == j
+                || sg.pel_order[i] != sg.pel_order[j]
+        }
+    }
+    && forall i in 0..EMAX {
+        i >= sg.pel_len || sg.owner[sg.pel_order[i] as usize] != NONE
+    }
+    && forall e in 1..ESZ {
+        sg.owner[e] == NONE
+            || (exists i in 0..EMAX { i < sg.pel_len && sg.pel_order[i] == e as u64 })
+    };
+
+invariant l3_nack_meta_bounds:
+    forall e in 1..ESZ {
+        sg.owner[e] == NONE
+            || (sg.owner[e] <= UNOWNED && sg.dcount[e] <= DCAP && sg.dtick[e] <= sg.tick)
+    };
+
+// the list outside the zone is sorted by delivery tick (pelListInsertSorted/
+// ChainSorted never misorder, t_stream.c:6369-6418; D2)
+invariant l4_pel_time_sorted:
+    forall i in 0..EMAX {
+        forall j in 0..EMAX {
+            i >= sg.pel_len || j >= sg.pel_len || j <= i || i < sg.zone_len
+                || sg.dtick[sg.pel_order[i] as usize] <= sg.dtick[sg.pel_order[j] as usize]
+        }
+    };
+
+// 2. NewDeliveryMonotone (C2): every new delivery has id > group_last at
+// delivery time (guard t_stream.c:3441-3444, start 3509-3512, chase 2508-2522),
+// so the per-group new-delivery sequence is strictly increasing — no entry <=
+// an already-delivered position is re-delivered as new. SETID's rewind +
+// re-delivery (2577-2596) is the documented violation (setid block).
+transition c2_new_delivery_monotone:
+    step_min_new == 0 || step_min_new == old.step_min_new
+    || step_min_new > old.delivered_max;
+    // the middle disjunct exempts the no-change initial-movement steps, whose
+    // stale witness is identical to the previous step's (D9); a real serve
+    // always changes step_min_new (non-serve arms reset it to 0)
+
+// 3. GroupLastIdMonotone (C1): group_last never decreases (delivery
+// t_stream.c:2508-2522, XCLAIM LASTID 5047-5050 guarded by `>`; the SETID write
+// 4120 is the documented exception) and stays within the stream (D4).
+transition c1_group_last_monotone: sg.group_last >= old.sg.group_last;
+// c1b is D4-CONDITIONED, not a stock-redis property: C's XCLAIM LASTID has no
+// stream bound (t_stream.c:5047-5050), so `XCLAIM ... LASTID <id>` with
+// id > s->last_id pushes group->last_id past the stream end without any SETID.
+// c1b holds here only because D4 clamps the modeled LASTID choice to
+// <= stream_last; the expect block's SETID note names the modeled violator.
+invariant c1b_group_last_le_stream: sg.group_last <= sg.stream_last;
+
+// 4. PELBoundedByLastId (C4): every group PEL id <= group_last — each was
+// actually delivered first (NACK creation at 2573-2600 happens under the
+// 2508-2522 bump). SETID rewind and FORCE creation (5122-5128, 4547-4560) are
+// the documented violations (setid/force blocks).
+invariant c4_pel_bounded_by_last_id:
+    forall e in 1..ESZ { sg.owner[e] == NONE || (e as u64) <= sg.group_last };
+
+// 5. PELPartition (C3): the group PEL is the disjoint union of the consumer
+// PELs plus the unowned NACK-zone entries — in the shared-table representation
+// (design §0.4) the checked content is: UNOWNED <=> in the zone, and l2's
+// membership correspondence. (Chokepoints recon §6 C3.)
+invariant c3_pel_partition:
+    forall e in 1..ESZ {
+        (sg.owner[e] == UNOWNED)
+            == (exists i in 0..EMAX { i < sg.zone_len && sg.pel_order[i] == e as u64 })
+    };
+
+// 6. ClaimTransferAtomic (C5): across an XCLAIM/XAUTOCLAIM/CLAIM-walk step a
+// transfer changes the entry's owner old->new in the same step and grows its
+// delivery_count by exactly 1 (saturating at DCAP, design §1); the group PEL
+// size only shrinks (deleted purges) in these steps — transfers never change it.
+// (t_stream.c:5155-5176, 5431-5455, 2418-2429.) FORCE creation is exempt: it
+// adds a PEL entry by design (5122-5128) and the force block still passes.
+transition c5_claim_transfer_atomic:
+    step_tag != TAG_CLAIMSTEP
+    || forall e in 1..ESZ {
+        sg.owner[e] == old.sg.owner[e] || sg.owner[e] == NONE || old.sg.owner[e] == NONE
+            || (sg.owner[e] == step_actor + 1
+                && (sg.dcount[e] == old.sg.dcount[e] + 1
+                    || (old.sg.dcount[e] == DCAP && sg.dcount[e] == DCAP))
+                && sg.dtick[e] == sg.tick)
+    };
+transition c5b_claim_pel_size:
+    step_tag != TAG_CLAIMSTEP
+    || FORCE == 1
+    || sg.pel_len <= old.sg.pel_len;
+
+// 7. DeletedNotServedWithPayload (C6): a PEL entry whose stream entry was
+// deleted is never emitted with payload and is dropped from both PELs by any
+// CLAIM/XCLAIM/XAUTOCLAIM touch. Payloads are abstracted away (omission 3), so
+// the checked content is the four touch-path behaviors: history reads change no
+// ownership and bump counts only for LIVE own-PEL entries (nil-emit
+// t_stream.c:2700-2710), and each claim path purges the deleted entries it was
+// aimed at (2165-2181, 5105-5120, 5405-5423).
+transition c6_history_read_pure:
+    step_tag != TAG_HISTORY
+    || forall e in 1..ESZ {
+        sg.owner[e] == old.sg.owner[e]
+        && (sg.dcount[e] == old.sg.dcount[e]
+            || (old.sg.live[e] == LIVE && old.sg.owner[e] == step_actor + 1))
+    };
+// c6_xclaim_purges_deleted, c6_autoclaim_purges_deleted and
+// c6_xrgclaim_purges_deleted are checked as IN-ARM ASSERTIONS (under the
+// engine's panic claim): the positional witnesses they need (aimed id, scan
+// range, walk stop) cost ~6 aux fields of persistent state each reaching the
+// same shared state with many stale values — that multiplier pushed even
+// ENTRIES=2 past a 250k-state exhaust (D9). The asserted statements are
+// identical to the transition forms (aimed/visited deleted entries leave both
+// PELs in the same step, t_stream.c:5105-5120, 5405-5423, 2165-2181).
+
+// 8. AutoclaimProgress (C8): within one XAUTOCLAIM call each PEL entry is
+// processed at most once (single forward pass over ascending ids; deletes
+// re-seek forward, t_stream.c:5373-5423 — structural in the folded model, D1)
+// and the reply cursor is past every id claimed in the call (5480-5494);
+// re-claim across calls is gated by the idle filter after the dtick reset
+// (5426-5429).
+// c8_autoclaim_progress is likewise checked as an in-arm assertion at the end
+// of the xautoclaim arm: the reply cursor is past every id claimed in the call
+// (t_stream.c:5480-5494); the at-most-once half is structural (single forward
+// pass, deletes re-seek forward, 5373-5423; D1).
+
+// 9. BlockedWakeServesNew (C7): a blocked consumer leaves blocked only via a
+// wake (signal present, blocked.c:619-674) or a timeout (805-813); a wake that
+// serves delivers only ids > group_last at serve time (the `>` rewrite,
+// t_stream.c:3441-3444); history is served only to a non-blocked explicit-id
+// read (3434-3435) — never its own PEL as "new".
+transition c7_blocked_exit_only_via_wake:
+    forall p in 0..CONSUMERS {
+        old.sg.blocked[p] == NO || sg.blocked[p] != NO
+            || ((step_tag == TAG_WAKE || step_tag == TAG_TIMEOUT)
+                && step_actor == p as u64)
+    };
+transition c7b_wake_needs_signal:
+    forall p in 0..CONSUMERS {
+        old.sg.blocked[p] == NO || sg.blocked[p] != NO || step_tag != TAG_WAKE
+            || old.sg.ready
+    };
+    // stated over the unblock itself (stale-proof, D9): a wake that releases a
+    // waiter held a ready signal (blocked.c:619-674; a stale WAKE tag after a
+    // no-change step shows no unblock)
+transition c7c_history_only_unblocked:
+    step_tag != TAG_HISTORY
+    || old.sg.blocked[step_actor as usize] == NO;
+transition c7d_wake_serves_new:
+    step_tag != TAG_WAKE || step_min_new == 0 || delivered_max == old.delivered_max
+    || step_min_new > old.sg.group_last;
+    // the delivered_max disjunct exempts no-change steps (D9) — a wake that
+    // serves new entries always advances it (re-delivery after SETID does not,
+    // and is c2's documented counterexample instead)
+
+// 10. NackZoneIntegrity (C9): the zone pel_order[0..zone_len] is exactly the
+// UNOWNED entries, contiguous at the head; sorted inserts never land inside it
+// (t_stream.c:6369-6390, 6420-6426). Checked for real in the nackzone block;
+// trivially true where XNACK is off (zone_len == 0 and no UNOWNED owner).
+invariant c9_nack_zone_integrity:
+    forall i in 0..EMAX {
+        i >= sg.pel_len
+            || ((i < sg.zone_len) == (sg.owner[sg.pel_order[i] as usize] == UNOWNED))
+    };
+
+// ---- expectations (design §6) --------------------------------------------------------------------
+
+expect [] => pass;
+expect [] model brief => pass;
+expect [] model setid => violates c1_group_last_monotone, c1b_group_last_le_stream,
+    c2_new_delivery_monotone, c4_pel_bounded_by_last_id;
+    // t_stream.c:4120 unconditional rewind + the 2577-2596 re-delivery path —
+    // real redis behavior; the counterexamples are the documentation
+expect [] model force => violates c4_pel_bounded_by_last_id;
+    // XCLAIM FORCE (t_stream.c:5122-5128) creates PEL entries for never-delivered
+    // ids > group_last
+expect [] model nackzone => pass;
+expect [] model audit => pass;

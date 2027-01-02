@@ -1,0 +1,804 @@
+// Redis module API concurrency — the module GIL handoff, the propagation-flush
+// fence, blocked module clients, timers and unload gating — modeled in Danger.
+//
+// Target pin: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd (checkout valkey/).
+// Redis provenance: the model was built against redis @
+// 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0 (checkout redis/); every line-number
+// citation below is a redis@2c5cf6d line unless re-verified against valkey.
+// Drift record: docs/recon/module_gil-valkey-drift.md — all claims re-verified
+// against the valkey pin; no model change required (no claim is false under
+// valkey). Valkey deltas that touch cited behavior: public API renamed RM_ ->
+// VM_; threadHoldsGIL/moduleThreadHoldsGIL removed; the timer handler's rework
+// added a stop-self guard (valkey module.c:10331-10336) — the rax removal is
+// AFTER the callback at BOTH pins (redis module.c:10657/10659, valkey
+// module.c:10328/10334; D6 re-stated per review 1); reply-buffer
+// API/gate absent; ACL unload gate added. No cited path in this header was
+// renamed (redis's iothread.c is valkey's io_threads.c, redis's dict.c is
+// valkey's hashtable.c — neither is cited here; see the L1 note below).
+// Recon of record: docs/recon/module_gil.md (RECON-COMPLETE). Design of record:
+// docs/design/module_gil.md (DESIGN-COMPLETE) — params §1, state §2, procs §3,
+// invariant ladder §4, variants §5, sizing §6.
+//
+// Checked core (every transition cites the C):
+//   GIL handoff      moduleGIL module.c:305, init-locked module.c:13871-13873;
+//                    main releases at beforeSleep server.c:2204-2208, re-acquires
+//                    under module_gil_acquiring at afterSleep server.c:2224-2231
+//                    (flag server.h:2233); ae hooks ae.c:384-385, 413-414
+//   lock section     RM_ThreadSafeContextLock module.c:9535-9540 =
+//                    moduleAcquireGIL 9587-9590 + moduleGILAfterLock 9524-9532
+//                    (assert execution_nesting==0, 9527);
+//                    RM_ThreadSafeContextUnlock 9573-9577 = moduleGILBeforeUnlock
+//                    9560-9571 (assert nesting==1, 9564; exit unit; flush
+//                    propagation 9566-9570 -> server.c:4137-4152, no-op while
+//                    nested server.c:4138-4139) + moduleReleaseGIL 9598-9601
+//   yield handshake  RM_Yield module.c:2563-2567: sees module_gil_acquiring
+//                    (2552) -> moduleReleaseGIL, usleep(0), moduleAcquireGIL
+//   propagation      pending effects accumulate under the GIL (RM_Replicate and
+//                    RM_ReplicateVerbatim require it, module.c:3771, 3819;
+//                    review 6); flushed once at unlock
+//   blocked clients  moduleBlockClient module.c:8670-8737 (refcount++ 8681,
+//                    blockClient blocked.c:74-87 -> timeout.c:96-103);
+//                    RM_UnblockClient module.c:9171-9181 ->
+//                    moduleUnblockClientByHandle 9122-9135 (unblocked=1 + enqueue
+//                    under moduleUnblockedClientsMutex 290-291, 9124-9133);
+//                    drain moduleHandleBlockedClients 9220-9320 (pop under the
+//                    mutex 9224-9230, re-lock 9317; reply gate 9242, callback
+//                    9251, free privdata 9263-9266 -> 8805-8815, unblockClient
+//                    9292 -> blocked.c:212-215, free bc 9311-9313 -> refcount--
+//                    8800 — everything past the pop with the mutex released, D1);
+//                    timeout handleBlockedClientsTimeout timeout.c:118-136 ->
+//                    blocked.c:805-813 (unblocked guard 807-808 ->
+//                    module.c:8595-8600) -> moduleBlockedClientTimedOut
+//                    module.c:9341-9366; disconnect unblockClientFromModule
+//                    module.c:8612-8648 (auto-unblock on-keys 8644-8645,
+//                    bc->client = NULL 8647)
+//   timers/unload    moduleTimerHandler module.c:10636-10684 (main-only, ae proc
+//                    10743; the callback 10657 runs BEFORE the rax removal
+//                    10659), id collision loop 10711-10720, re-registration from
+//                    a callback 10693-10697, RM_StopTimer 10752-10763 (ownership
+//                    10757-10758); moduleUnload gates 14259-14275 (blocked_clients
+//                    14268-14271, moduleHoldsTimer 14272-14275 -> 10789-10803)
+//
+// Named abstractions (design §0, each a deviation from source with the reason):
+//   1. Main's GIL hold is explicit (M1/M3); in C it is implicit from startup
+//      (module.c:13871-13873) and dropped only at the sleep boundary
+//      (server.c:2208) — the model makes it a field so GIL-Excl is statable.
+//   2. Clocks folded to nondeterministic armed -> expired steps (recon §6.2).
+//      t0_block arms the timeout unconditionally, while addClientToTimeoutTable
+//      skips a zero timeout (timeout.c:97) — a conservative over-approximation
+//      (strictly more timeout behaviors; claims unaffected, review 7).
+//   3. One module thread; the mutex is symmetric, N threads is a projection.
+//   4. RM_BlockClientOnKeys folded into a second unblock origin (the same
+//      enqueue + unblocked guard, module.c:8947-8948); no keyspace.
+//   5. Module-auth hold folded out (recon §6.5); the drain always frees the bc.
+//   6. Reply buffers folded out (recon §6.9); unload keeps the blocked_clients
+//      and timers conjuncts only (module.c:14268-14275).
+//   7. Pipe wakeups subsumed (recon §6.3); main drains the queue every loop.
+//   8. No mailbox; the unblock list is a per-client `queued` flag (design §0.8).
+//
+// Modeling decisions beyond the design, with reasons:
+//   D1. ONE Mutex<Gil> fuses every critical section into one explorer step (the
+//       fused-critical-section idiom of redis_blocked.dg). In C the GIL sections
+//       are atomic, and so is the unblock enqueue under
+//       moduleUnblockedClientsMutex (module.c:9124-9133); the drain is NOT one
+//       atomic unit — only the pop is under the mutex (lock 9224, listDelNode
+//       9229, unlock 9230, re-lock 9317), while the reply callback (9242-9256),
+//       free_privdata (9263-9266), unblockClient (9292) and the bc free
+//       (9311-9313) run with the mutex released (review 8). The fused-step idiom
+//       is still safe for the proven claims: the drain is main-thread-ordered
+//       against the timeout scan (blocked.c:828 before 847-849, the B2 funnel),
+//       and the only interleaving the fusion hides is a second RM_UnblockClient
+//       for the same bc — an API-contract violation (omissions list, review 12).
+//       The C-level racy read of bc->unblocked in the timeout guard
+//       (module.c:8595-8600 vs 9125-9127) is recorded, not modeled (recon §4):
+//       the explorer's true interleaving of the sections covers the protocol.
+//   D2. ST_DRAINED is in the stage domain (design §2) but unreachable: the drain
+//       is one fused section reaching ST_FREED directly (module.c:9220-9320).
+//       Kept so l10_refcount's counting set matches the design verbatim.
+//   D3. T0 (RM_BlockClient) is a mod-proc transition gated on holder==MOD: in C
+//       a module blocks a client only from a context holding the GIL (module
+//       command handler on main, or a thread-safe context); the mod thread
+//       stands for "the module's execution context" (design §3.3's "mod-command").
+//   D4. E-disconnect also disarms the timeout: disconnect funnels through
+//       unblockClient -> removeClientFromTimeoutTable (blocked.c:185-197,
+//       212-215) before unblockClientFromModule (module.c:8612-8648). The
+//       design's E-disconnect text omits the disarm; the C requires it.
+//   D5. T6 (RM_StopTimer) fills design §2's STOPPED state, which the design's
+//       transition list never reaches; stop runs under the GIL
+//       (module.c:10752-10763), ownership trivially holds (one module).
+//   D6. Timer fire and re-arm are separate transitions, the TM_FIRED stage an
+//       explicit OVER-APPROXIMATION of the C order (re-stated per review 1 — an
+//       earlier text had the removal order inverted): at BOTH pins the rax
+//       removal happens AFTER the callback (redis module.c:10657 callback, 10659
+//       raxRemove; valkey module.c:10328/10334), so in C the firing timer still
+//       occupies its rax slot during its own callback and a re-arm from inside
+//       it cannot reuse the just-fired id (the collision loop, module.c:
+//       10711-10720, would force expiretime++). The model removes the timer at
+//       fire (m4d_fire) and lets m4d_rearm reuse the id — one extra behavior,
+//       never fewer: L12/L13/L14 stay sound because uniqueness is enforced by
+//       the model's own collision check and unload cannot interleave a
+//       main-thread callback (unload is main-only, module.c:14251-14325).
+//       Re-arm is gated on module_loaded — in C the re-registration is
+//       synchronous inside the callback (module.c:10693-10697).
+//   D7. M4c (the Fence-Order probe) is guarded on stage!=BLOCKED (CLIENT_BLOCKED
+//       gates command dispatch, blocked.c:81-86) and !queued (beforeSleep drains
+//       unblocked clients before the next command batch, blocked.c:847-853) —
+//       the two C facts the fence-order claim restates.
+//   D8. T2's guard is `pending < WORK`, not the design §3.2 text's
+//       `pending < WORK·EPOCHS`: design §1 defines WORK as the PER-EPOCH budget,
+//       and pending resets to 0 at every unlock (module.c:9568-9570), so pending
+//       alone counts the epoch's accumulation. The design's own guard lets one
+//       epoch accumulate the whole multi-epoch budget, which contradicts §1 and
+//       makes §4's L3 bound `flushed+pending <= WORK·EPOCHS` unreachable-false
+//       (first counterexample, 9 steps: flushed=2, pending=1 > WORK·EPOCHS=2 in
+//       the audit config). The model follows design §1; the L3 bound then holds
+//       exactly: flushed <= WORK·(epochs done), pending <= WORK.
+//   D9. State-fat trims after the smoke measurement (1/1/1/1 = 921k states, the
+//       design's ~40k estimate was ~20x low; the full config's cross-product
+//       would not exhaust):
+//       - cmds is 0..1, not the design §2's 0..2: ONE processed command
+//         witnesses a fence-order violation (the blocked.c:847-853 order is per
+//         command batch; a second command adds no interleaving);
+//       - the bc_priv_freed bool is folded into the priv_frees ghost (they were
+//         bit-for-bit equal in every reachable state; the ghost is the one the
+//         claims read, like redis_blocked.dg's replies).
+//       Neither narrows a guard nor weakens a claim.
+//
+// B-series (counterexample-class findings, model kept faithful, never weakened):
+//   B1. Design L2/L3 as written are FALSE under RM_Yield: the yield path is a
+//       RAW moduleReleaseGIL()/moduleAcquireGIL() pair (module.c:2563-2567) with
+//       NO moduleGILBeforeUnlock/moduleGILAfterLock — so mid-yield the mutex is
+//       free while server.execution_nesting stays 1 and pending propagation is
+//       NOT flushed (the flush is only at unlock, module.c:9566-9570). The
+//       model carries the `yielding` flag and l2_nesting_disc/l3_fence_flush
+//       take the `yielding` exception, cited to module.c:2563-2567. This is the
+//       design's own T3 note ("nesting stays 1") contradicting its L2/L3
+//       antecedents; the model follows the C.
+//   B2. Design §5's v_no_timeout_guard expectation (FAIL l6_bc_xor) is WRONG for
+//       this pin: the variant PASSES, and the C says why. The timeout -> reply
+//       XOR is not founded on the blocked.c:807-808 guard; it is founded on the
+//       timeout path's own funnel — unblockClientOnTimeout (blocked.c:803-813)
+//       fires the timeout callback (blocked.c:809 -> module.c:9341-9366) and
+//       then unblockClient -> unblockClientFromModule nulls bc->client
+//       (blocked.c:194-196 -> module.c:8647), while the drain replies only when
+//       c != NULL (module.c:9242, 9251) and runs AFTER the timeout scan in every
+//       blockedBeforeSleep (blocked.c:828 before 847-849). Whichever side wins,
+//       exactly one callback fires. Without the guard the client may get the
+//       timeout callback although its unblock was already enqueued — a
+//       semantics choice, not an XOR violation (and the guard's read of
+//       bc->unblocked is itself racy, module.c:8595-8600 vs 9125-9127, so C
+//       tolerates that outcome anyway). expect updated to pass; l6 stands.
+//
+// Omitted, with names (recon §6 / design §0): pthread internals, wall-clock time,
+// the wakeup pipe, IO-thread pause protocol, module-auth hold, on-keys signaling
+// keyspace, propagation payload, processEventsWhileBlocked re-entrancy, reply
+// buffers, event-loop plumbing, temp-client pool/stats/slowlog/monitors,
+// Lua/MULTI/auth-conflict rejections, ae timer re-arm arithmetic, double
+// RM_UnblockClient for the same bc (a second call re-enqueues it, module.c:9132,
+// -> double drain/free — an API-contract violation outside the brief's scope,
+// review 12).
+//
+// Engine commands:
+//   danger fast danger/redis_module_gil.dg                        syntax turns
+//   bash port/run-model.sh module_gil -- --max-states 250000      smoke exhaust
+//   cd ~/danger && nice -n 10 DANGER_PROVE_WORK=1000000000 \
+//     ./target/release/danger prove danger/redis_module_gil.dg    induction tier
+
+use std::sync::Mutex;
+
+// ---- params (design §1) ------------------------------------------------------------------------
+
+param CLIENTS: usize = 2;   // blocked module clients (RM_BlockClient handles)
+param TIMERS:  usize = 2;   // module timers outstanding
+param EPOCHS:  u64   = 2;   // GIL lock/unlock cycles the module thread may run (fence epochs)
+param WORK:    u64   = 2;   // propagation items a module thread may accumulate per epoch
+
+model { CLIENTS = 2; TIMERS = 2; EPOCHS = 2; WORK = 2;   // smoke / exhaust tier (design §6)
+    constraint CLIENTS <= 3; constraint TIMERS <= 3;   // let the prover read loop bounds
+    constraint EPOCHS <= 3; constraint WORK <= 3; }
+
+model smoke { CLIENTS = 1; TIMERS = 1; EPOCHS = 1; WORK = 1;   // anti-thrash floor:
+    // shrink until a run COMPLETES, then grow back per design §6
+    constraint CLIENTS <= 3; constraint TIMERS <= 3;
+    constraint EPOCHS <= 3; constraint WORK <= 3; }
+
+// growth rungs from the smoke floor toward the default block (design §6's
+// projection, one axis at a time; measured reachable states in
+// port/logs/module_gil-prove-summary.md)
+model rung_epoch { CLIENTS = 1; TIMERS = 1; EPOCHS = 2; WORK = 1;
+    constraint CLIENTS <= 3; constraint TIMERS <= 3;
+    constraint EPOCHS <= 3; constraint WORK <= 3; }
+
+model rung_timers { CLIENTS = 1; TIMERS = 2; EPOCHS = 1; WORK = 1;
+    constraint CLIENTS <= 3; constraint TIMERS <= 3;
+    constraint EPOCHS <= 3; constraint WORK <= 3; }
+
+model rung_clients { CLIENTS = 2; TIMERS = 1; EPOCHS = 1; WORK = 1;
+    constraint CLIENTS <= 3; constraint TIMERS <= 3;
+    constraint EPOCHS <= 3; constraint WORK <= 3; }
+
+model audit { CLIENTS = 2; TIMERS = 1; EPOCHS = 2; WORK = 1;   // reduced for `danger audit`
+    constraint CLIENTS <= 3; constraint TIMERS <= 3;
+    constraint EPOCHS <= 3; constraint WORK <= 3; }
+
+model big { CLIENTS = 3; TIMERS = 2; EPOCHS = 3; WORK = 2;   // prove tier (design §6)
+    constraint CLIENTS <= 3; constraint TIMERS <= 3;
+    constraint EPOCHS <= 3; constraint WORK <= 3; }
+
+// ---- variants (design §5; expects at the bottom carry the verdicts) -----------------------------
+
+variant no_timeout_guard;   // M4a fires the timeout even when `unblocked`
+                            // (drops the blocked.c:807-808 guard) — PASSES at this
+                            // pin: the XOR is founded on the module.c:8647/9242
+                            // funnel, not on the guard (B2)
+variant eager_unload;       // M4e drops the timer conjunct (module.c:14272-14275)
+variant reply_to_gone;      // M4b drops the client_gone check (module.c:9242)
+variant flush_early;        // T1 flushes at lock instead of T4 at unlock
+                            // (breaks the module.c:9566-9570 pairing)
+
+// ---- constants ----------------------------------------------------------------------------------
+
+const H_NONE: u64 = 0;      // moduleGIL free
+const H_MAIN: u64 = 1;      // main holds (implicit in C, explicit here, abstraction 1)
+const H_MOD: u64 = 2;       // the module thread holds
+
+const PH_RUN: u64 = 0;      // about to release (beforeSleep, server.c:2204-2208)
+const PH_RELEASED: u64 = 1; // GIL dropped, ae poll (ae.c:387-412)
+const PH_ACQ: u64 = 2;      // afterSleep, acquiring under the flag (server.c:2224-2231)
+const PH_WORK: u64 = 3;     // work loop holding the GIL
+
+const ST_IDLE: u64 = 0;
+const ST_BLOCKED: u64 = 1;
+const ST_GONE_QUEUED: u64 = 2;  // client gone (timeout/disconnect), drain pending
+const ST_DRAINED: u64 = 3;      // reserved, unreachable (D2)
+const ST_FREED: u64 = 4;
+
+const TM_ARMED: u64 = 0;
+const TM_FIRED: u64 = 1;
+const TM_STOPPED: u64 = 2;
+
+// ---- state (design §2; arrays sized at the constraint max 3, loops bound by the params) ---------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Gil {
+    holder: u64,              // moduleGIL (module.c:305)
+    main_phase: u64,          // beforeSleep/afterSleep positions (server.c:2204-2241)
+    main_acquiring: bool,     // server.module_gil_acquiring (server.h:2233; server.c:2228-2231)
+    yielding: bool,           // mod thread mid-RM_Yield release/reacquire (module.c:2563-2567, B1)
+    nesting: u64,             // server.execution_nesting, 0..1 (server.h:2264; module.c:9527, 9564)
+    pending: u64,             // accumulated propagation (flush site module.c:9568-9570)
+    flushed: u64,             // propagatePendingCommands effects (server.c:4137-4152)
+    epoch: u64,               // one Lock/Unlock cycle, model-only (module.c:9535-9577)
+    bc_stage: [u64; 3],       // RedisModuleBlockedClient lifecycle (module.c:254-283)
+    bc_unblocked: [bool; 3],  // bc->unblocked (module.c:273; set 9125-9127; guard blocked.c:807)
+    bc_queued: [bool; 3],     // in moduleUnblockedClients (module.c:290-291; enq 9132; deq 9229)
+    bc_client_gone: [bool; 3],// bc->client == NULL (module.c:8647)
+    bc_reply_fired: [bool; 3],// reply_callback ran (module.c:9244-9256)
+    bc_timeout_fired: [bool; 3], // timeout_callback ran (module.c:9350-9355 <- blocked.c:261)
+    bc_timeout_armed: [bool; 3], // clients_timeout_table entry (timeout.c:96-103)
+    blocked_clients: u64,     // module->blocked_clients (++ module.c:8681; -- 8800)
+    cmds: [u64; 3],           // commands processed per client, 0..1 (Fence-Order probe,
+                              // blocked.c:847-853; D9)
+    tm_stage: [u64; 3],       // RedisModuleTimer (module.c:10624-10629)
+    tm_id: [u64; 3],          // unique timer id, collision loop (module.c:10711-10720)
+    module_loaded: bool,      // modules dict membership (unload module.c:14251-14325)
+}
+
+shared s: Mutex<Gil> level 1 = Gil {
+    holder: H_MAIN,           // init-locked (module.c:13871-13873)
+    main_phase: PH_RUN,
+    main_acquiring: false,
+    yielding: false,
+    nesting: 0,
+    pending: 0,
+    flushed: 0,
+    epoch: 0,
+    bc_stage: [ST_IDLE; 3],
+    bc_unblocked: [false; 3],
+    bc_queued: [false; 3],
+    bc_client_gone: [false; 3],
+    bc_reply_fired: [false; 3],
+    bc_timeout_fired: [false; 3],
+    bc_timeout_armed: [false; 3],
+    blocked_clients: 0,
+    cmds: [0; 3],
+    tm_stage: [TM_ARMED; 3],  // creation folded into init (design §2): covers the fire/unload race
+    tm_id: [0, 1, 2],
+    module_loaded: true,
+};
+
+// ghosts (never read by transitions)
+aux flushes_this_epoch: u64 = 0;   // L4: flushes since the last lock (module.c:9560-9577)
+aux enq_cmds: [u64; 3] = [0; 3];        // L9: cmds[c] snapshot at unblock-enqueue (blocked.c:847-853)
+aux priv_frees: [u64; 3] = [0; 3];      // L8: free_privdata call count (module.c:8805-8815)
+aux tm_fire_holder: [u64; 3] = [H_NONE; 3]; // L11: gil holder at each timer fire (module.c:10636-10684)
+
+// ---- the main thread: the event loop (design §3.1) -----------------------------------------------
+//
+// loop { M1 release -> M2 wait -> M3 acquire -> M4 work-loop -> M1 }
+
+proc main_thread daemon {
+    loop {
+        choose {
+        m1_release => {
+            // beforeSleep drops the GIL (server.c:2204-2208)
+            lock g = s {
+                if g.holder == H_MAIN && g.main_phase == PH_RUN {
+                    g.holder = H_NONE;
+                    g.main_phase = PH_RELEASED;
+                }
+            }
+        }
+        m2_wait => {
+            // afterSleep raises the acquiring flag before blocking on the mutex
+            // (server.c:2228-2229); main may sit in PH_ACQ while MOD holds — the barrier
+            lock g = s {
+                if g.main_phase == PH_RELEASED {
+                    g.main_acquiring = true;
+                    g.main_phase = PH_ACQ;
+                }
+            }
+        }
+        m3_acquire => {
+            // re-acquire and clear the flag (server.c:2230-2231)
+            lock g = s {
+                if g.main_phase == PH_ACQ && g.holder == H_NONE {
+                    g.holder = H_MAIN;
+                    g.main_acquiring = false;
+                    g.main_phase = PH_WORK;
+                }
+            }
+        }
+        m4a_timeout => {
+            // handleBlockedClientsTimeout -> checkBlockedClientTimeout
+            // (timeout.c:118-136, 20-31) -> unblockClientOnTimeout (blocked.c:805-813);
+            // clocks folded (abstraction 2): any armed entry may have expired
+            lock g = s {
+                if g.main_phase == PH_WORK && g.holder == H_MAIN {
+                    let c: usize = choose(0..CLIENTS);
+                    if g.bc_stage[c] == ST_BLOCKED && g.bc_timeout_armed[c] {
+                        if g.bc_unblocked[c] && !no_timeout_guard {
+                            // isModuleClientUnblocked guard: already enqueued, return
+                            // ASAP (blocked.c:807-808 -> module.c:8595-8600); the table
+                            // entry is consumed by the scan
+                            g.bc_timeout_armed[c] = false;
+                        } else {
+                            // replyToBlockedClientTimedOut -> moduleBlockedClientTimedOut
+                            // (blocked.c:261 -> module.c:9341-9366), then unblockClient
+                            // (blocked.c:812) -> unblockClientFromModule nulls
+                            // bc->client (blocked.c:195-196 -> module.c:8647). The bc is
+                            // NOT freed here (module.c:9334-9340); a later
+                            // RM_UnblockClient drains it with c == NULL.
+                            g.bc_timeout_fired[c] = true;
+                            g.bc_stage[c] = ST_GONE_QUEUED;
+                            g.bc_client_gone[c] = true;
+                            g.bc_timeout_armed[c] = false;
+                        }
+                    }
+                }
+            }
+        }
+        m4b_drain => {
+            // moduleHandleBlockedClients (module.c:9220-9320) from blockedBeforeSleep
+            // (blocked.c:847-849): pop under the mutex (9224-9230, re-lock 9317);
+            // reply only if c != NULL and the callbacks are unconsumed (gate
+            // 9242, callback 9251); free privdata once
+            // (9263-9266 -> 8805-8815); unblockClient (9292); free the bc after
+            // unblocking the client (9305-9313) -> moduleFreeBlockedClient (8799-8802)
+            lock g = s {
+                if g.main_phase == PH_WORK && g.holder == H_MAIN {
+                    let c: usize = choose(0..CLIENTS);
+                    if g.bc_queued[c] {
+                        g.bc_queued[c] = false;
+                        if (!g.bc_client_gone[c] || reply_to_gone)
+                            && !g.bc_reply_fired[c]
+                            && !g.bc_timeout_fired[c]
+                        {
+                            g.bc_reply_fired[c] = true;
+                        }
+                        aux { priv_frees[c] += 1; }   // free_privdata (module.c:8805-8815)
+                        g.blocked_clients -= 1;
+                        g.bc_stage[c] = ST_FREED;
+                    }
+                }
+            }
+        }
+        m4c_command => {
+            // Fence-Order probe (D7): a command for c runs only when c is neither
+            // CLIENT_BLOCKED nor awaiting its unblock-reply drain (blocked.c:847-853)
+            lock g = s {
+                if g.main_phase == PH_WORK && g.holder == H_MAIN {
+                    let c: usize = choose(0..CLIENTS);
+                    if g.bc_stage[c] != ST_BLOCKED && !g.bc_queued[c] && g.cmds[c] < 1 {
+                        g.cmds[c] += 1;   // one command witnesses the order (D9)
+                    }
+                }
+            }
+        }
+        m4d_fire => {
+            // moduleTimerHandler on the main loop (module.c:10636-10684, ae proc
+            // 10743): a due timer fires; the model fuses fire + rax removal into
+            // one step, while C runs the callback BEFORE the removal (10657,
+            // 10659) — the TM_FIRED stage is the over-approximation D6 states
+            lock g = s {
+                if g.main_phase == PH_WORK && g.holder == H_MAIN {
+                    let t: usize = choose(0..TIMERS);
+                    if g.tm_stage[t] == TM_ARMED {
+                        g.tm_stage[t] = TM_FIRED;
+                        aux { tm_fire_holder[t] = g.holder; }
+                    }
+                }
+            }
+        }
+        m4d_rearm => {
+            // re-registration from inside the callback (module.c:10693-10697), id
+            // collision loop (10711-10720): retry until a free id; gated on
+            // module_loaded (D6)
+            lock g = s {
+                if g.main_phase == PH_WORK && g.holder == H_MAIN && g.module_loaded {
+                    let t: usize = choose(0..TIMERS);
+                    if g.tm_stage[t] == TM_FIRED {
+                        let idv: usize = choose(0..(TIMERS * 2));
+                        let mut taken: bool = false;
+                        for t2 in 0..TIMERS {
+                            if t2 != t && g.tm_stage[t2] == TM_ARMED
+                                && g.tm_id[t2] == idv as u64
+                            {
+                                taken = true;
+                            }
+                        }
+                        if !taken {
+                            g.tm_id[t] = idv as u64;
+                            g.tm_stage[t] = TM_ARMED;
+                        }
+                    }
+                }
+            }
+        }
+        m4e_unload => {
+            // moduleUnload gates: blocked_clients (module.c:14268-14271) and
+            // moduleHoldsTimer (14272-14275 -> 10789-10803); eager_unload drops the
+            // timer conjunct
+            lock g = s {
+                if g.main_phase == PH_WORK && g.holder == H_MAIN && g.module_loaded {
+                    let mut any_armed: bool = false;
+                    for t in 0..TIMERS {
+                        if g.tm_stage[t] == TM_ARMED { any_armed = true; }
+                    }
+                    if g.blocked_clients == 0 && (eager_unload || !any_armed) {
+                        g.module_loaded = false;
+                    }
+                }
+            }
+        }
+        m4f_loop => {
+            lock g = s {
+                if g.main_phase == PH_WORK && g.holder == H_MAIN {
+                    g.main_phase = PH_RUN;
+                }
+            }
+        }
+        e_disconnect => {
+            // client disconnect (env, main only): unblockClient clears the timeout
+            // entry (blocked.c:185-197, 212-215, D4) -> unblockClientFromModule
+            // (module.c:8612-8648): bc->client = NULL (8647); auto-unblock only for
+            // on-keys clients (8644-8645) — the optional enqueue covers both origins,
+            // the plain case's enqueue comes from the module thread's T5
+            // (module.c:8631-8643)
+            lock g = s {
+                if g.main_phase == PH_WORK && g.holder == H_MAIN {
+                    let c: usize = choose(0..CLIENTS);
+                    if g.bc_stage[c] == ST_BLOCKED && !g.bc_client_gone[c] {
+                        g.bc_client_gone[c] = true;
+                        g.bc_timeout_armed[c] = false;
+                        let enq: u64 = choose(0..2);
+                        if enq == 1 && !g.bc_queued[c] {
+                            g.bc_unblocked[c] = true;
+                            g.bc_queued[c] = true;
+                            aux { enq_cmds[c] = g.cmds[c]; }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+// ---- the module thread (design §3.2) --------------------------------------------------------------
+
+proc mod_thread daemon {
+    loop {
+        choose {
+        t0_block => {
+            // RM_BlockClient under the GIL (D3): bc hung on the client, refcount++
+            // (module.c:8670-8737, 8681), blockClient arms the timeout table
+            // (blocked.c:74-87 -> timeout.c:96-103; the model arms even for a
+            // zero timeout, which timeout.c:97 skips — abstraction 2, review 7)
+            lock g = s {
+                if g.holder == H_MOD && g.module_loaded {
+                    let c: usize = choose(0..CLIENTS);
+                    if g.bc_stage[c] == ST_IDLE {
+                        g.bc_stage[c] = ST_BLOCKED;
+                        g.bc_timeout_armed[c] = true;
+                        g.blocked_clients += 1;
+                    }
+                }
+            }
+        }
+        t1_lock => {
+            // RM_ThreadSafeContextLock (module.c:9535-9540): moduleAcquireGIL
+            // (9587-9590) + moduleGILAfterLock (9524-9532, nesting 0 -> 1)
+            lock g = s {
+                if g.holder == H_NONE && !g.yielding && g.epoch < EPOCHS {
+                    g.holder = H_MOD;
+                    g.nesting = 1;
+                    g.epoch += 1;
+                    aux { flushes_this_epoch = 0; }
+                    if flush_early {
+                        // the variant: flush at lock instead of unlock
+                        g.flushed += g.pending;
+                        g.pending = 0;
+                        aux { flushes_this_epoch += 1; }
+                    }
+                }
+            }
+        }
+        t2_work => {
+            // accumulate propagation under the GIL (RM_Replicate and
+            // RM_ReplicateVerbatim require it, module.c:3771, 3819; review 6);
+            // WORK is the PER-EPOCH budget and pending
+            // resets at each unlock (module.c:9568-9570) — D8
+            lock g = s {
+                if g.holder == H_MOD && g.pending < WORK {
+                    g.pending += 1;
+                }
+            }
+        }
+        t3a_yield => {
+            // RM_Yield sees main acquiring: RAW moduleReleaseGIL (module.c:2563-2565)
+            // — no execution-unit exit, nesting stays 1, nothing flushes (B1)
+            lock g = s {
+                if g.holder == H_MOD && g.main_acquiring && !g.yielding {
+                    g.holder = H_NONE;
+                    g.yielding = true;
+                }
+            }
+        }
+        t3b_reacquire => {
+            // usleep(0) then RAW moduleAcquireGIL (module.c:2566-2567) — no
+            // moduleGILAfterLock (its nesting==0 assert, 9527, would fire)
+            lock g = s {
+                if g.yielding && g.holder == H_NONE {
+                    g.holder = H_MOD;
+                    g.yielding = false;
+                }
+            }
+        }
+        t4_unlock => {
+            // RM_ThreadSafeContextUnlock (module.c:9573-9577): moduleGILBeforeUnlock
+            // (9560-9571: assert nesting==1, exit unit, flush propagation
+            // 9566-9570 -> server.c:4137-4152) THEN moduleReleaseGIL (9598-9601)
+            lock g = s {
+                if g.holder == H_MOD && g.nesting == 1 && !g.yielding {
+                    if !flush_early {
+                        g.flushed += g.pending;
+                        g.pending = 0;
+                        aux { flushes_this_epoch += 1; }
+                    }
+                    g.nesting = 0;
+                    g.holder = H_NONE;
+                }
+            }
+        }
+        t5_unblock => {
+            // RM_UnblockClient from any thread, NO GIL (module.c:9171-9181 ->
+            // moduleUnblockClientByHandle 9122-9135): under
+            // moduleUnblockedClientsMutex only — unblocked = 1, enqueue
+            lock g = s {
+                let c: usize = choose(0..CLIENTS);
+                if (g.bc_stage[c] == ST_BLOCKED || g.bc_stage[c] == ST_GONE_QUEUED)
+                    && !g.bc_queued[c]
+                {
+                    g.bc_unblocked[c] = true;
+                    g.bc_queued[c] = true;
+                    aux { enq_cmds[c] = g.cmds[c]; }
+                }
+            }
+        }
+        t6_stop_timer => {
+            // RM_StopTimer under the GIL (module.c:10752-10763); ownership check
+            // (10757-10758) trivially holds — one module (D5)
+            lock g = s {
+                if g.holder == H_MOD && g.module_loaded {
+                    let t: usize = choose(0..TIMERS);
+                    if g.tm_stage[t] == TM_ARMED {
+                        g.tm_stage[t] = TM_STOPPED;
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+// ---- the invariant ladder (design §4; declaration order = proof consumption order) ----------------
+
+// L1 (GIL-Excl): while the module thread holds the GIL, main is released or blocked
+// acquiring it — never running. (server.c:2208/2230; the in-source statement of the
+// claim is the mutator asserts (redis@2c5cf6d lines): io_threads.c (redis
+// iothread.c):430, lazyfree.c:241, networking.c:2508, 4299, 4416, t_hash.c:822).
+// In valkey these main-or-GIL asserts are gone with threadHoldsGIL: io_threads.c
+// asserts inMainThread() only (io_threads.c:125, 158, 194, 552) because valkey's
+// IO threads are main-ignited and never share module-thread state; the claim
+// itself is unchanged)
+invariant l1_gil_excl by ():
+    s.holder != H_MOD || s.main_phase == PH_RELEASED || s.main_phase == PH_ACQ;
+
+// L2 (Nesting-Discipline): the module thread holds the GIL iff an execution unit is
+// open (module.c:9527, 9564) — except across the RM_Yield raw release/reacquire,
+// where the mutex is free with the unit still open (module.c:2563-2567, B1).
+invariant l2_nesting_disc by ():
+    (s.holder != H_MOD || s.nesting == 1)
+        && (s.holder == H_MOD || s.yielding || s.nesting == 0);
+
+// L3 (Fence-Flush): nothing flushes mid-hold and pending never survives the unlock:
+// outside a hold (and outside the yield window, B1) pending is 0 once an epoch has
+// run (module.c:9566-9570; flush is a no-op while nested, server.c:4138-4139).
+// flushed is monotone by construction (the only write is `flushed += pending`).
+// L3a (proof lemma): pending propagation exists only inside a hold (or its
+// yield window) — it is accumulated under the GIL (module.c:3771, 3819) and
+// flushed before every unlock (module.c:9566-9570). Rules out the prover's
+// stuck state (holder==MAIN, pending==1, no yield), which no run reaches.
+invariant l3a_pending_in_hold by ():
+    s.pending == 0 || s.holder == H_MOD || s.yielding;
+
+// L3b (proof lemma): per-epoch flush accounting — each unlock flushes at most
+// WORK items (the t2 guard) and the counter moves only at T1 (module.c:9535-9540),
+// so inside the n-th hold flushed <= WORK·(n-1) and outside any hold
+// flushed <= WORK·n (module.c:9566-9570). Rules out the prover's stuck state
+// (flushed==9 with epoch==1 at WORK==3), which no run reaches.
+invariant l3b_flush_bounds by ():
+    (s.holder != H_MOD && !s.yielding || s.epoch >= 1)
+        && (s.holder != H_MOD || s.flushed <= WORK * (s.epoch - 1))
+        && (!s.yielding || s.flushed <= WORK * (s.epoch - 1))
+        && (s.holder == H_MOD || s.yielding || s.flushed <= WORK * s.epoch);
+
+invariant l3_fence_flush by l3a_pending_in_hold, l3b_flush_bounds:
+    (s.holder != H_NONE || s.yielding || s.epoch == 0 || s.pending == 0)
+        && s.flushed + s.pending <= WORK * EPOCHS;
+
+// L4 (Fence-CloseOnce): each Lock/Unlock epoch closes exactly once — at most one
+// flush per epoch value, at T4 (module.c:9560-9577).
+// L4a (proof lemma): inside a hold, the current epoch has not flushed yet —
+// the flush is paired with the unlock (module.c:9566-9570) and the counter is
+// reset at every lock (module.c:9535-9540). Rules out the prover's stuck state
+// (holder==MOD with a flush already counted), which no run reaches.
+invariant l4a_flush_current by ():
+    s.holder != H_MOD || flushes_this_epoch == 0;
+
+invariant l4_fence_closeonce by l4a_flush_current:
+    flushes_this_epoch <= 1;
+
+// L5 (BC well-formed): no backward leakage into IDLE; GONE_QUEUED means the client
+// is gone; FREED is justified by a reply, a timeout, or a gone client
+// (module.c:9220-9320). Stage forwardness itself is structural (D2).
+invariant l5_bc_wellformed by ():
+    forall c in 0..CLIENTS {
+        (s.bc_stage[c] != ST_IDLE
+            || (!s.bc_unblocked[c] && !s.bc_queued[c] && !s.bc_client_gone[c]
+                && !s.bc_reply_fired[c] && !s.bc_timeout_fired[c]
+                && priv_frees[c] == 0))
+            && (s.bc_stage[c] != ST_GONE_QUEUED || s.bc_client_gone[c])
+            && (s.bc_stage[c] != ST_FREED
+                || s.bc_reply_fired[c] || s.bc_timeout_fired[c] || s.bc_client_gone[c])
+            // proof-strengthening (the reply/timeout bits imply the stage they
+            // are set with; both are set only alongside the stage move):
+            // reply is set only by the drain, which also moves to FREED
+            // (module.c:9244-9256, 9311-9313); timeout is set only by the
+            // timeout fire, which also moves to GONE_QUEUED (blocked.c:805-813)
+            && (!s.bc_reply_fired[c] || s.bc_stage[c] == ST_FREED)
+            && (!s.bc_timeout_fired[c]
+                || (s.bc_stage[c] != ST_IDLE && s.bc_stage[c] != ST_BLOCKED))
+    };
+
+// L6 (BC-TimeoutXorReply): never both callbacks for the same client — the
+// blocked.c:807-808 guard plus the single drain's dequeue (module.c:9229).
+invariant l6_bc_xor by l5_bc_wellformed:
+    forall c in 0..CLIENTS { !(s.bc_reply_fired[c] && s.bc_timeout_fired[c]) };
+
+// L7 (BC-NoReplyToGone): the reply callback never fires for a client whose
+// bc->client was nulled (module.c:9242 gate, 8647).
+invariant l7_bc_noreplygone by l5_bc_wellformed:
+    forall c in 0..CLIENTS { !(s.bc_client_gone[c] && s.bc_reply_fired[c]) };
+
+// L8 (BC-PrivDataOnce): free_privdata runs at most once per bc, and every freed bc
+// had it run (all paths funnel to module.c:8805-8815; drain 9263-9266).
+invariant l8_bc_privonce by l5_bc_wellformed:
+    forall c in 0..CLIENTS {
+        priv_frees[c] <= 1 && (s.bc_stage[c] != ST_FREED || priv_frees[c] >= 1)
+            // proof-strengthening: a queued bc was never drained — the enqueue
+            // (module.c:9122-9135) precedes the only free_privdata call site on
+            // this path (module.c:9263-9266), and the drain dequeues
+            && (!s.bc_queued[c] || priv_frees[c] == 0)
+    };
+
+// L9 (Fence-Order): no command for c is processed between c's unblock-enqueue and
+// its drain — the drain runs in beforeSleep before the next command batch
+// (blocked.c:847-853).
+invariant l9_fence_order by ():
+    forall c in 0..CLIENTS { !s.bc_queued[c] || s.cmds[c] == enq_cmds[c] };
+
+// L10 (refcount): module->blocked_clients counts exactly the unfreed bcs
+// (++ module.c:8681; -- module.c:8800).
+invariant l10_refcount by l5_bc_wellformed:
+    s.blocked_clients
+        == (if s.bc_stage[0] != ST_IDLE && s.bc_stage[0] != ST_FREED { 1 } else { 0 })
+        + (if s.bc_stage[1] != ST_IDLE && s.bc_stage[1] != ST_FREED { 1 } else { 0 })
+        + (if s.bc_stage[2] != ST_IDLE && s.bc_stage[2] != ST_FREED { 1 } else { 0 })
+        && s.blocked_clients <= CLIENTS as u64;
+
+// L11 (Timer-MainOnly): timer callbacks fire only while main holds the GIL
+// (moduleTimerHandler is the ae time-event proc, module.c:10636-10684, 10743).
+invariant l11_timer_mainonly by ():
+    forall t in 0..TIMERS { s.tm_stage[t] != TM_FIRED || tm_fire_holder[t] == H_MAIN };
+
+// L12 (Timer-UniqueId): two live timers never share an id — the collision loop
+// retries until a free rax slot (module.c:10711-10720).
+invariant l12_timer_unique by ():
+    forall t1 in 0..TIMERS {
+        forall t2 in 0..TIMERS {
+            !(t1 != t2 && s.tm_stage[t1] == TM_ARMED && s.tm_stage[t2] == TM_ARMED)
+                || s.tm_id[t1] != s.tm_id[t2]
+        }
+    };
+
+// L13 (Unload-Quiesced gate): unload happens only with no blocked clients and no
+// armed timers, and nothing re-introduces them afterwards (module.c:14268-14275).
+invariant l13_unload_gate by ():
+    s.module_loaded
+        || (s.blocked_clients == 0
+            && forall t in 0..TIMERS { s.tm_stage[t] != TM_ARMED });
+
+// L14 (Timer-NoFireAfterUnload): no reachable post-unload state has an armed timer,
+// so none can fire (module.c:14272-14275 + 10657-10659).
+invariant l14_timer_nofire by l13_unload_gate:
+    s.module_loaded || forall t in 0..TIMERS { s.tm_stage[t] != TM_ARMED };
+
+// TOP (module_api_contract, design §4): the API contract the brief scopes —
+// GIL exclusion, timeout-xor-reply, no reply to a gone client, privdata freed
+// once, and no timer fire after unload. Bodies inlined (invariants compose by
+// proof order, not by name).
+invariant top_module_api_contract
+    by l5_bc_wellformed, l1_gil_excl, l6_bc_xor, l7_bc_noreplygone,
+       l8_bc_privonce, l14_timer_nofire:
+    (s.holder != H_MOD || s.main_phase == PH_RELEASED || s.main_phase == PH_ACQ)
+        && (forall c in 0..CLIENTS {
+            !(s.bc_reply_fired[c] && s.bc_timeout_fired[c])
+                && !(s.bc_client_gone[c] && s.bc_reply_fired[c])
+                && priv_frees[c] <= 1
+                && (s.bc_stage[c] != ST_FREED || priv_frees[c] >= 1)
+        })
+        && (s.module_loaded || forall t in 0..TIMERS { s.tm_stage[t] != TM_ARMED });
+
+// ---- expectations (design §5) ----------------------------------------------------------------------
+
+expect [] => pass;
+expect [no_timeout_guard] => pass;   // B2: the guard is NOT load-bearing at this
+    // pin — the timeout path nulls bc->client (module.c:8647) and the drain
+    // replies only for c != NULL (module.c:9242), ordered after the timeout scan
+    // (blocked.c:828 before 847-849), so the XOR survives the dropped guard.
+    // Design §5's predicted l6 violation was written against the guard; the C's
+    // defense-in-depth refutes it. The variant is kept as the documentation hook
+    // for the guard's real role (reply-vs-timeout choice, not exclusion).
+expect [eager_unload] => violates l13_unload_gate, l14_timer_nofire;
+    // dropping the timer conjunct (module.c:14272-14275) unloads with ARMED
+    // timers: the gate claim breaks in the same step, the no-fire claim names
+    // the same defect — both are the one finding, in declaration order
+expect [reply_to_gone] => violates l7_bc_noreplygone;
+    // without the module.c:9242 NULL gate, a timeout/disconnect followed by a
+    // late RM_UnblockClient replies to a dead client
+expect [flush_early] => violates l3_fence_flush, l4a_flush_current;
+    // flushing at lock instead of unlock leaves pending > 0 past the final
+    // unlock (the module.c:9566-9570 pairing broken — l3), and puts a flush
+    // inside the hold (l4a); l4 still passes — one flush per epoch either way

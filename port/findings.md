@@ -1,21 +1,30 @@
-# findings.md — CockroachDB → Danger port
+# findings.md — Redis→Danger port ledger
 
-Numbered registry of (a) bugs found in CockroachDB via models/audit,
-(b) engine capabilities hit as named hand-offs, (c) process findings.
-Numbering: B<n> = CRDB bug/x-risk, F<n> = danger-engine hand-off, P<n> = process.
+Findings numbered F-series (engine / tooling hand-offs) and B-series (model-of-record notes).
+Started <date>. Engine: ~/danger (jackdanger/danger). Target: redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0.
 
-## B-series — CockroachDB findings
+## F-series (engine and harness hand-offs)
 
 (none yet)
 
-## F-series — danger engine hand-offs
+## B-series (model notes)
 
-Standing user rule: **improve danger wherever you can.** Engine friction
-encountered during this port is not silently worked around in models; it is
-fixed in the engine. Protocol: prototype in a private build tree
-(`/tmp/<tag>-danger`), verify against the existing gate suite, land in
-`~/danger` (`git pull --rebase` first; never `git add -A`), record here.
+(none yet)
 
+<<<<<<< HEAD
+### F1  Engine/build paths on this box (aarch64 linux)
+- `danger` built from source: dev 1e867632d807, `~/danger/target/release/danger`, needs
+  `~/.cargo/bin` on PATH for check/test/build (they shell out to cargo/rustc).
+- Upstream toolchain releases (v0.3.1) ship `danger-rattle-*` archives for **x86_64 only**;
+  there is no prebuilt aarch64 rattle toolchain. Consequence: `danger build` of a Cargo
+  package (LLVM backend) is unavailable on this box without building the aarch64-native
+  compiler per docs/backends.md (`rattle/rattle/dev/aarch64-native.sh` + qemu seed).
+- Standalone `.dg` builds work and this is the chosen deliverable path:
+    danger build F.dg            # fast/dev (outline build, quick)
+    danger build F.dg --release  # optimized (rustc backend, aarch64)
+  Example timings: peterson.dg dev+release both < 3s; 200k-round native run 39.7ms.
+- clang-19/lld-19/llvm-19 installed via apt.llvm.org (for a later x86 box or the native build path).
+=======
 - F1 (2025-12-31): `danger fast` requires the Rattle backend; `danger toolchain
   install` releases have no `aarch64-unknown-linux-gnu` Rattle tarball (404 on
   v0.2.2; doctor suggests building clang-19 too). Engine lane task: teach
@@ -145,9 +154,205 @@ fixed in the engine. Protocol: prototype in a private build tree
   fidelity bugs surface — it forced the removal of a PROSCRIBED-arm
   acquisition that build.go:204-228 forbids in C (the arm was commit-dead in
   the explorer's reachable set, invisible to exhaust).
+>>>>>>> 3b95a86 (batching overhaul: detached pilot launched, Rattle aarch64 fast mode restored (F1), wave-2 recon lanes, record lane)
 
-## P-series — process findings
+### F2  Harness pitfalls (lanes)
+- `grep "run-chain.sh $TAG"` over `/proc/*/cmdline` matches its own pipeline; use the
+  `[r]un-chain.sh` character-class trick (landed in port/launch-recon.sh).
+- pkill -f self-match: a shell whose own cmdline contains the pattern kills itself
+  (exit 143 seen); kill via lockfile pid (port/pilot/leader.lock/pid) instead.
+- pilot cycle cadence is env-tunable now: PORT_CYCLE_SECS (default 600; run at 120 here),
+  fleet cap PORT_FLEET_CAP (default 8 here, was 6).
 
+<<<<<<< HEAD
+### F3  Language gotchas learned (from the smoke experiments)
+- Quantifier over a proc set reads proc LOCALS (`forall n in node { !n.active }`); to index
+  a shared array use the numeric quantifier (`forall k in 0..2 { a[k] }`), not `forall k in proc`.
+- `goto STATE` is machine-only; proc control flow uses loops (and `label NAME;` for predicates).
+- `aux {}`/`aux let` may not interleave: load the value BEFORE the aux block (S7).
+- Default check mode is coarse (steps end at each atomic op); `--fine` splits per op for the
+  stronger schedule search — the checker catches the same overflow in rd4 either way, but
+  lanes should iterate in coarse and re-check settled models with --fine (cheap).
+- An unconditional u64 `<-= 1` chain that canre-read its own underflowed value (p>0 with
+  p = huge) makes an INFINIt state space: bound every model variable (params + guards) so no
+  claim's counterexample can staircase unboundedly (PORT-COOKBOOK pitfall 6).
+
+### F4  blocked-model engine/harness notes (redis_blocked.dg chain)
+- run-model.sh bug (fixed in place): `nice -n 10 VAR=val cmd` is not a valid GNU nice
+  invocation (`nice: 'VAR=val': No such file or directory`, exit 127) — the env
+  assignment needs `env`: `nice -n 10 env VAR=val cmd`.
+- `danger check` does NOT check `lemma` items — "lemmas, which only `danger prove`
+  reads. To check one, write it as an `invariant`". Exhaust-tier ladder steps must be
+  `invariant` (the design's L1-L4 were authored as invariants for this reason).
+- A `load`/`store` of a shared atomic INSIDE a `lock` body splits the explorer step:
+  torn intermediate states of the lock body are claim-visible (first smoke run broke
+  c5 through exactly this). Read atomics before the lock body (redis_blocked.dg note D7).
+- `danger prove` readability gates hit on redis_blocked, with the fixes that worked:
+  loop ranges must be literal or params pinned by a `constraint` (`constraint KEYS <= 2`);
+  no `as usize` casts in the proved fragment (make the fields usize-typed instead);
+  no `if let` on a cas `Result` (use `match`); computed-bound `while` loops are declined
+  (use a literal-bounded `for`, e.g. the count-bound drain loop as `for _t in 0..2`).
+- The prove guard defaults to 900s ("time ran out ... DANGER_PROVE_GUARD"); a 2400s
+  guard run is how you give a real model a longer induction attempt.
+- `danger test` takes the FIRST broken claim (declaration order) as a case's verdict;
+  expects must name that one (double_unblock breaks l1_waiter_membership before
+  c2_consume_exactly_once — the expect lists both, in order).
+- Sizing reality vs estimate: recon/design estimated ~80k reachable states for the
+  brief model (KEYS=2, POPPERS=2, MAXLEN=2, PUSHER_ELEMS=2, T_CAP=3, DEADLINES=2);
+  actual reachable = 1,204,218 (2.5s wall, DANGER_CHECK_THREADS=4). The brief's 300k
+  cap was insufficient; no claim weakening was needed, only a larger --max-states.
+
+### B1  redis_blocked: two design variants are inert in the base model
+- `no_rotate` and `timeout_reset_on_reblock` cannot bite for plain BLPOP: the shape
+  re-validation (blocked.c:649-661) and the command re-execution (blocked.c:753) are
+  one atomic stretch, so the re-scan never finds the signaled key empty — the re-block
+  arm is BLMOVE's (recon §4.9, out of scope), and rotation is observable only through
+  a shape-fail/mismatch skip with a second waiter queued behind. Rotation's observable
+  arm is checked by the [no_rotate, mismatched_waiter] pair (violates c4). Both inert
+  variants are kept with `=> pass` expects and header note D3, per design §5's own
+  escape hatch. Design §5's expects for these two variants would otherwise mislead
+  the repair chain.
+- The timeout walk is folded into the tick arm (header note D6): design §4.9's literal
+  encoding ("E1 may not fire while a T1 is enabled") makes the walk unreachable — the
+  clock could never cross a deadline — and C5 vacuous. The fold matches
+  handleBlockedClientsTimeout reading a fresh clock and firing every expired entry in
+  one beforeSleep (timeout.c:120, 118-137 -> blocked.c:829-832).
+
+### F4  Prove-tier declines (bio lane, 2027-01-01)
+- `danger prove --only fifo|drain_release` on redis_bio.dg declines with
+  "a loop that can repeat without an interleaving point" at a choose whose one arm is a no-op
+  (round loop). `danger check` settles both exhaustively (2.3M states). Engine `next` says
+  rely on check. Repair-phase options: give the no-op arm an interleaving statement, or
+  restructure the round loop. Hand-off: engine could accept no-op choose arms in round loops
+  the way it accepts single-visit read/write bodies.
+
+### F5  Audit ergonomics (bio lane, 2027-01-01) — from docs/audit/bio.md
+- F5.1 `danger audit` requires cargo on PATH but misreports as "install Rust from rustup.rs".
+- F5.2 audit ignores a named `model audit {}` block by default; remedy `--model audit` only
+  appears inside per-break detail text. Suggest: honor/selectably surface named model blocks.
+- F5.3 audit's suggested --max-states is the per-break floor, not the model total (161x off);
+  fine, document it.
+- F5.4 audit emits actionable relaxable-load hints ("could be relaxed: 492") — unapplied so far.
+- audit baseline exits non-zero on WEAK/UNDECIDED — lane wrappers must parse verdicts, not rc.
+
+## B-series (model notes)
+
+### B1  First fully verified redis models (2027-01-01)
+- blocked: 15/15 claims, all settled exhaustively (smoke 86k; full 1.2M + fine modes) + full
+  audit wave (7 named gaps, repair chain filed for later coverage).
+- bio: 13/13 at 2.3M states; prove tier declined per F4 (lanes' engine-decline hand-off).
+- scripts / pubsubtrack: 14/14 and 16/16 exhaustively settled at smoke.
+
+### F6  Engine friction, sentinel lane E1..E5 (2027-01-01) — worked around per-model, none patched upstream yet
+- E1 proc/machine locals spanning an interleaving point stay in the state vector; inlining temps
+  into conditions was worth ~2x states on redis_sentinel. Hand-off: shrink state vector for
+  dead-before-next-interleave temps when possible.
+- E2 a `loop { choose { .. } }` branch with no shared op spins past the 1M local-step fuel
+  (same root as F4). Hand-off: make no-op choose branches an interleave point / fuel-neutral.
+- E3 `fair weak` on a named choose branch is unimplemented in this prototype build.
+- E4 prover declines loops that repeat around an interleaving point, plus load-assignments into
+  array cells ("type not known"); manual unroll with scalar temps required.
+- E5 `danger check` does not read `lemma` items; exhaust-tier ladder rungs must be declared as
+  `invariant`. Hand-off: checker-sided aliasing or error message ("lemma is prove-only").
+Source: danger/redis_sentinel.dg header + port/logs/sentinel-prove-summary.md. LANDING RULE:
+prototype in /tmp/engine-danger worktree; gate with danger's own suite; record patch in port/patches/.
+
+### F7 (channel closed) F5.1 landed upstream: commit c0f23a2bb (~/danger, pushed)
+check + audit now say "cargo was not found on PATH … export PATH=$HOME/.cargo/bin:$PATH"
+instead of implying rustup is missing. Gate: scripts/verify.sh --quick fully matched.
+Engine dev: c0f23a2bb300 (was 1e867632d807). E1..E4 left as named hand-offs: each touches
+explorer step semantics or the prover's induction obligations (proofs/Reduction.antt) —
+enders say "recorded, not patched fast".
+
+### F8  Engine hand-offs E6/E7 + candidate sentinel election finding (2027-01-01, prove-sentinel lane)
+- E6 prove treats the proc START step as firable from any claim-allowed pre-state: daemon
+  initializers re-run, resetting machine locals while aux state keeps arbitrary values. Any
+  invariant relating aux mirrors to locals (redis_sentinel MirrorFacts) is therefore
+  non-inductive even though it holds on every run (aux writes are co-located with their local
+  writes). Hand-off: scope init steps to the initial state in induction, or provide an
+  `at-start` predicate. Workaround: `danger prove FILE --only CLAIM` (which assumes the file's
+  other claims at both ends) banks the mirror-dependent claims conditionally.
+- E7 no PC-correlation facts: pre-states like `at("load up[promoted]") && fo_state == 5` (a PC
+  inside a branch its dispatch guard excludes) are claim-allowed but run-unreachable, and the
+  claim-under-test is not assumed at the pre-state, so run-true facts such as AbortWindow and
+  EpochOrdering's promotion stamp stay non-inductive. Hand-off: assume the claim under test at
+  pre (standard 1-induction), or let invariants reference at().
+- CANDIDATE PROTOCOL FINDING (induction stuck-state, not yet run-witnessed): sentinelGetLeader
+  counts peer votes at sentinel.current_epoch (redis/src/sentinel.c:5040-5042) but the election
+  authorizes a failover stamped failover_epoch, and asks solicit votes carrying
+  sentinel.current_epoch (4940-4946), not failover_epoch. A candidate whose current_epoch is
+  hello/ask-bumped past its failover_epoch while in WAIT_START can be elected leader of an
+  epoch-e failover using epoch-(e+k) votes — two leaders for one failover epoch, two
+  promotions stamped the same config_epoch (2851). In redis_sentinel.dg this needs
+  EPOCH_CAP >= 3 to witness on runs (current model caps at 2, where the claim is expected
+  true). Exact witness interleaving in port/logs/sentinel-prove-summary.md.
+
+### F9  Engine hand-off E8 + kvrehash repair audit record (2027-01-01, repair-kvrehash lane)
+- E8 `danger audit` UNDECIDED class on event-loop-boundary locks: mutants that remove the
+  cooperative-boundary `lock`/`until` (the single-threaded event loop's atomicity, redis
+  kvrehash: scanner/cron regions) explode the mutant state space >7x past the audit's
+  default 400k budget, so the audit can neither notice nor clear them. The suggested
+  remedies don't fit: the smoke tier is already the minimal model (a `model audit {}`
+  block cannot shrink further) and `--max-states 1600000` on a mutant that grows
+  superlinearly is open-ended on a loaded box. Resolution used: `accept` lines naming the
+  B-4 scheduler-artifact class (the lock IS the modeling boundary). Hand-off: a budgeted
+  "decide or refuse" mode for lock-removal mutants, or an audit-level accept for
+  boundary-lock classes.
+- kvrehash repair (review docs/review/kvrehash.md APPROVE-WITH-NITS): M1 hoisted the
+  dict.c:878 unconditional completion check out of the three sequential dictRehash(d,1)
+  arms (84574 -> 81592 states, over-approximation removed, all claims re-settled); M2's
+  premise (expand fires on DICT_OK) was itself inverted at the pin — kvstore.c:664-665
+  fires dictExpandIfNeeded on DICT_ERR — D8 re-derived and rewritten. Audit gaps closed:
+  +1 claim (scan_progress liveness property: cursor-always-returns-to-0), 45 accepts in
+  the model, audit WEAK -> STRONG (0 unnoticed/undecided). 17 never-run lines all named
+  deviations (D2 shrink window, LOW-4 dead branch, PS=0, no_pause_scan-only path).
+
+### F10  Audit ergonomics, failover lane (2027-01-01) — full context docs/audit/failover.md
+- F10.1 `danger audit F` refuses outright ("expects no case to pass …") when the file's
+  expects declare the default case broken — which is the steady state for a file carrying
+  a true-finding expect (failover's `expect [] => violates MFOffsetGate`, B2, broken in
+  every configuration). The refusal keys on the expect binding, not on reality: the
+  param-IDENTICAL `model audit {}` block unblocks it. Hand-off: run the case and take
+  actual claim results as the baseline, or print which expect rows block + the minimal
+  escape. (Sibling of F5.2.)
+- F10.2 The audit's original phase has no state budget by default (1536MB = the whole
+  >16M-state failover space) and emits zero output until the end — >105 min with no
+  bytes on a shared 4-core box; the parent polls at 0% CPU so even `ps` looks stuck.
+  Working invocation, found by trial after F5.3: `--model audit --max-states 400000`.
+  Hand-off: per-phase progress (original-phase state counts, per-break verdicts streamed
+  to stderr even under --json).
+- F10.3 No completion envelope and no checkpoint/resume: the break census is never
+  printed up front, judged-so-far never at all; a killed run loses everything. Hand-off:
+  print the census before judging; persist judged-break results incrementally.
+- Model-side note (not engine): abstraction A17 (paused-branch isolation) makes
+  `master_write`'s `!paused` guard dead code — the audit's break of it is a false
+  "no difference" (gap G1 in docs/audit/failover.md; fix = offer master_write while
+  paused, keep the other A17 prunes).
+
+### B2 — a real finding on both pins (failover model, 2027-01-01)
+Both redis @ 2c5cf6d and valkey @ cd9f4b3e populate `mf_primary_offset` under a
+`== -1` gate only (valkey cluster_legacy.c:4449-4457; no round/epoch guard). A stale
+PAUSED-offset PING from manual-failover round 1 can arm `mf_can_start` against a stale
+offset in round 2 (model: MFOffsetGate broken by default, trace 12 steps). The only
+protection is timing (mf_end expiry vs the pause window), not a state argument; the
+code-true companion claim MFOffsetGateCode holds. This is shipped as an
+expected-violation row in the model + the wave record. Candidate upstream report for
+the valkey issue tracker (model fix would be a stop-time/round guard).
+
+## Waves 3–4 wrap (2027-01-02)
+- repair chains landed: replication (PASS 20.8M, 16/16, gaps accepted-with-reason),
+  aof (SwitchAtomicity witness window corrected), iothreads (H2 token protocol closed
+  round_closure), cluster_bus (all review+audit findings fixed or accepted; zero broken
+  at caps), pubsubtrack (trkE rerun 22/22), streamsgroup (tiny 22/22), module_gil
+  (full @smoke 22/22, expect rows re-verified).
+- quiet-window induction wave: sentinel 18/29 inductive given-panic + 2 exhaust; kvrehash
+  invariant ladder all-param proved; replication/aof closed via repair exhausts.
+- still open (honest long poles, recorded): cluster_bus L2..L7 + iothreads assign_from_empty /
+  round_closure induction remain guard-limited (3600-7200s sweeps queued); cluster_bus's own
+  design marks it prove-tier; exhaust probes to 64M found ZERO broken claims.
+- verdict rows in the wave: 12 of 15 PROVE-COMPLETE; cluster_bus + iothreads + (sentinel
+  liveness arms) remain the recorded prove-tier gap.
+=======
 - P1: `goal_dispatch` transport truncates each subagent result at ~12 KB —
   long documents passed as chat output arrive cut mid-sentence (~54% of a
   recon doc). Rule: any subagent that produces a FILE (recon/design/findings)
@@ -208,3 +413,17 @@ fixed in the engine. Protocol: prototype in a private build tree
   counters (map_gen), shape gossip to cross-node delivery only (own-column
   gossip enabled a renewal cascade: 330k -> >1M), and bound loop rounds so
   every claim guard is reached across runs, not within one run.
+- P8: lane stdout/stderr caches created in the wrong cwd (`~/danger`) trip
+  the upstream uncommitted-file guard mid-flight when wrappers `mv` them only
+  at completion. Rule: create lane logs under the project's port/logs/ BEFORE
+  the engine starts; mv-at-completion is a porter-alarm race.
+- P9 (resolved pattern): every interactive 8-lane goal dispatch this session
+  was aborted mid-flight by user steering (6/6 batches). Long waves now run
+  detached via `ops/pilot.sh` (PORT_ROOT here; state machine per subsystem,
+  fleet<=6, load gates) + `port/run-chain.sh` lanes the pilot does not model;
+  interactive dispatch only for short resumable steps.
+- F1 update (harness inline): RESOLVED — `danger toolchain install --version
+  0.2.1` ships `danger-rattle-0.2.1-aarch64-unknown-linux-gnu`; verified
+  `danger fast danger/cockroach_hlc.dg` (rc=0). Upstream nit: 0.2.2+ stopped
+  packaging aarch64 — a release-pipeline gap for the engine lane.
+>>>>>>> 3b95a86 (batching overhaul: detached pilot launched, Rattle aarch64 fast mode restored (F1), wave-2 recon lanes, record lane)

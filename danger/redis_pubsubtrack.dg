@@ -1,0 +1,1664 @@
+// Redis/Valkey Pub/Sub + client-side-caching tracking invalidation
+// (pubsubtrack), modeled in Danger.
+//
+// Target pin: valkey @ cd9f4b3eaea82038df1914373461ef10e7d15afd (checkout
+// valkey/). Provenance: originally pinned to redis @ 2c5cf6da318c4f6ba4d9ad4528ce8f401c336ec0
+// (checkout redis/); drift check of record:
+// docs/recon/pubsubtrack-valkey-drift.md (VALKEY-DRIFT-COMPLETE) — all claims
+// re-verified against the valkey pin, none falsified. Citations below are
+// valkey line numbers where verified; anything tagged (redis@2c5cf6d line)
+// names a line in the redis pin with no verified valkey correspondent.
+// Recon of record: docs/recon/pubsubtrack.md (RECON-COMPLETE). Design of record:
+// docs/design/pubsubtrack.md (DESIGN-COMPLETE) — params §1, state §2, procs §3,
+// transitions §4, invariant ladder §5, variants §6, sizing §7.
+//
+// Checked core:
+//   sub/unsub         pubsubSubscribeChannel pubsub.c:291-331 (client side 300,
+//                     server side 304-321), pubsubUnsubscribeChannel
+//                     pubsub.c:334-371 (unlink 343, server delete 352-355,
+//                     channel GC 356-360); patterns pubsub.c:406-461
+//   publish           pubsubPublishMessageInternal pubsub.c:551-606 (channel
+//                     dispatch 562-574, pattern scan 582-604, receivers
+//                     571,598), command pubsub.c:715-729; per-client FIFO
+//                     replies pubsub.c:108-121
+//   keyevent          notifyKeyspaceEvent notify.c:107-183 rides the same
+//                     dispatch via pubsubPublishMessageHeld pubsub.c:615-624
+//                     (note A6)
+//   tracking on/off   enableTracking tracking.c:183-222 (parse
+//                     networking.c:6278-6390), BCAST prefix registration
+//                     tracking.c:157-181,204-211; disableTracking
+//                     tracking.c:69-107 (BCAST prefixes eager 72-96,
+//                     TrackingTable IDs left stale 62-68)
+//   remember          trackingRememberKeys tracking.c:225-267 (call gate
+//                     server.c:4520-4528; BCAST clients excluded 4524-4526)
+//   invalidate        signalModifiedKey db.c:799-807 -> trackingInvalidateKey
+//                     tracking.c:390-445 (BCAST arm 396, last-writer
+//                     overwrite 359; skip stale/OFF/BCAST 414; NOLOOP
+//                     self skip 420; self defer 425-429 under
+//                     executing_command server.c:4333; cross-client
+//                     send 431; consume 438-440)
+//   pending flush     trackingHandlePendingKeyInvalidations tracking.c:451-483,
+//                     called after the command reply server.c:4632-4644;
+//                     beforeSleep emptiness asserts server.c:2074-2075
+//   routing           sendTrackingMessage tracking.c:284-349 (dead redirect
+//                     291-305 — now also close_after_reply/close_asap at 291,
+//                     RESP3 push 317-319, RESP2 pubsub redirect 320-324,
+//                     designed silent drop 325-335)
+//   bcast flush       trackingBroadcastInvalidationMessages tracking.c:847-917
+//                     (driver server.c:2079; redis's per-prefix helper
+//                     trackingBcastInvalidationsForPrefix is inlined away)
+//                     iterating PrefixesToBroadcast (NOLOOP per-client filter
+//                     879-888 -> 813,832, empty proto skip 817, cycle reset
+//                     897-898, PrefixesToBroadcast reset 901-902)
+//   flushall          trackingInvalidateKeysOnFlush tracking.c:495-529 (NULL to
+//                     every TRACKING client, self deferred 505, table
+//                     reclaimed 517-521)
+//   disconnect        freeClientPubSubData pubsub.c:269-288 (mass unsub
+//                     notify=0 272-274, disableTracking 282-285; redis's
+//                     clearClientPubSubState is gone), called from
+//                     networking.c:2412,2526 + disableTracking
+//                     networking.c:2376,2401; stale-ID skip tracking.c:414;
+//                     dangling redirects tracking.c:291-305
+//   dead-ID sweep     trackingSweepStep tracking.c:649-751 /
+//                     trackingSweepDeadClients tracking.c:768-800 (driver
+//                     server.c:1823): valkey reclaims disconnected clients'
+//                     IDs asynchronously — only lookupClientByID==NULL IDs
+//                     (700-706), so no live-client claim is affected and the
+//                     model's stale-ID retention stays a sound
+//                     over-approximation (drift §2 D2)
+//   reply blocking    this checkout's durability hold layer (reply_blocking.c):
+//                     publishes/invalidations are appended at once and held in
+//                     the recipient's output until the write is durable
+//                     (pubsub.c:525-549, tracking.c:270-283,532-556,856;
+//                     notify.c:140-146; db.c:803-805). Held messages keep
+//                     FIFO position; no claim quantifies over durability
+//                     (drift §2 D1)
+//
+// Redis is single-threaded at command granularity (recon §3): one Danger step
+// = one client command, one beforeSleep flush, or one disconnect. The model
+// is ONE scheduler proc whose choose arms are those atomic regions — the
+// design §3's "procs" (W, S[2], beforeSleep, reaper) are the roles the arms
+// are drawn from, not OS threads; separate Danger procs would admit
+// intra-command interleavings the C never has (note A1).
+//
+// Named abstractions (deviations from source, each with its reason):
+//  A1 Collapsed event loop as a single scheduler proc (recon §3, design §0.1);
+//     all state under one Mutex, each arm one atomic region. No claim
+//     quantifies over proc identity.
+//  A2 Messages are packed u64 tokens in per-client FIFOs (design §0.2):
+//     kind = v&7: 1=MSG(chan,pub_seq) 2=PMSG(pat,chan,pub_seq) 3=INV(key,
+//     write_seq) 4=INV_BATCH(pfx,keymask) 5=INV_NULL 6=REDIR_BROKEN
+//     7=CMDR(write_seq). RESP framing, CLIENT_PUSHING and addReply* mechanics
+//     elided (pubsub.c:108-207); only the resp2/resp3 route distinction
+//     survives (tracking.c:317-335). CMDR is the write command's reply marker
+//     (design §4.8 epilogue; L2's "command-reply marker"); all other command
+//     replies (+OK to SUBSCRIBE etc.) are elided — they never reorder the
+//     messages the claims quantify over. W (client 0) never tracks, so no INV
+//     is ever issued for it (issued_mask never has W's bit) and its CMDR marker would
+//     be claim-invisible: the write arm appends CMDR only for S writers
+//     (tracking.c:425-429 can only fire for a tracking client; reads arm only
+//     S clients), keeping reply[0] empty and out of the state product.
+//  A3 Static pattern match (design §0.3): one pattern, matches chan0 only
+//     (replaces stringmatchlen — redis@2c5cf6d pubsub.c:758-762, valkey
+//     pubsub.c:588).
+//  A4 Single user, no ACL (recon §8.1, design §0.4): provenance stamping,
+//     ACL LOAD reconcile, per-user BCAST proto cache, ACL key filter and
+//     flush-before-reauth (redis@2c5cf6d lines tracking.c:603-665,690-706,744-767)
+//     all drop out. Valkey went further and REMOVED them: no pubsub ACL
+//     stamping, no per-user proto cache in trackingBuildBroadcastReply
+//     (tracking.c:802-845), no flush-before-reauth hook anywhere (drift §2 D6)
+//     — the single-user model now matches the source exactly.
+//  A5 No cluster, no replication/AOF, no expire/eviction writers, no
+//     trackingLimitUsedSlots (recon §8.2,§8.7,§8.8, design §0.5): claims are
+//     per write event, so omitted over-invalidation sources cannot falsify
+//     them. Shard channels are named out (single node); the channel mirror
+//     they would exercise is the same code (pubSubShardType pubsub.c:76-96).
+//  A6 Keyspace notifications are a separate budgeted publish arm (KE_CAP=1)
+//     on the reserved channel slot 2, via the identical dispatch
+//     (notify.c:107-183 -> pubsub.c:551-606). Design §0.6 folds the keyevent
+//     publish into the write step; splitting it only ADDS interleavings
+//     (safety claims see a superset of schedules) and keeps the write step's
+//     reply-budget guard (A7) exact.
+//  A7 Bounded FIFOs with step-guard (design §0.7): every arm computes the
+//     exact per-client append need BEFORE firing and is disabled when any
+//     recipient lacks space — a run that would overflow REPLY_CAP is pruned,
+//     never corrupted by a dropped append (an append-skip would falsify L8/L9
+//     spuriously). REPLY_CAP=4 with the append budgets below keeps the
+//     interesting interleavings reachable.
+//  A8 Disconnect is one bounded step per S client (design §0.8); stale
+//     tracking IDs are left behind exactly as disableTracking leaves them
+//     (tracking.c:62-68). Valkey additionally reaps dead IDs in a scheduled
+//     serverCron sweep (tracking.c:649-800, driver server.c:1823) — removes
+//     only lookupClientByID==NULL IDs, so the model's stale-ID retention
+//     remains a sound over-approximation of the pre-sweep window (drift §2 D2).
+//  A9 pending_self capacity 2 (design §1). Base model drains it at every
+//     write/flushdb step's afterCommand epilogue (server.c:4632-4644), so it
+//     holds <= 1 entry between steps; the guard admits <= 1 pending entry at
+//     step start, which the v7_late_flush mutant exercises. Redis additionally
+//     holds pending invalidations across command boundaries while
+//     server.execution_nesting > 0 — MULTI/EXEC and scripts (redis@2c5cf6d
+//     tracking.c:477-479); transactional nesting is out of scope, so the
+//     per-command drain premise of l2's emptiness half covers exactly the
+//     single-command case (audit G8, named out).
+//  A10 CLIENT TRACKING ON is gated on tracking being OFF (design §4.6 models
+//     enable/disable, not re-issue option merging); on/off cycles are bounded
+//     per client (tog_left=2, bounds the tracking-epoch ghost re-arms).
+//  A11 OPTIN/OPTOUT + CLIENT_TRACKING_CACHING filtering (tracking.c:229-232)
+//     collapsed: every read by an ON/NOLOOP client remembers its key. The
+//     gate only shrinks the remembered set; every claim is conditional on
+//     membership, so this cannot falsify them (design §4.7 has no gate).
+//  A12 RESP versions fixed: S1 (client 1) is RESP3, S2 (client 2) is RESP2,
+//     W (client 0) never tracks/subscribes so its version is irrelevant
+//     (design §3). resp3(j) is `j == 1` throughout.
+//  A13 Ghost counters that get stamped into messages (write_seq, pub_count)
+//     live in the locked state (they are behaviorally observable); pure
+//     witnesses (per-write writer/noloop, per-publish subscriber snapshots,
+//     read generations, violation flags) live in aux and are never read by
+//     transition behavior, only inside aux{} blocks and claims.
+//  A15 Self-path INVs carry bit 4 in the packed message (INV = 3 | key<<3 |
+//     self<<4 | seq<<6): the defer (tracking.c:456-460) — and the v2 mutant's
+//     direct self-send — stamp it. On the wire a self-path INV is
+//     indistinguishable from a fan-in INV (both are "invalidate [k]"), but
+//     C8's ordering contract is about the PATH, so the model tags it; DF1/DF2
+//     fan-in INVs keep bit 4 clear and are outside l2's contract.
+//  A14 L5/L10's "only-if" directions are partly structural: the route/membership
+//     checks are the same expressions that gate the appends, so the
+//     corresponding aux flags (silent_drop, l10_bad) cannot fire in the base
+//     model. The claims still carry the state-level REDIR_BROKEN/broken_redir
+//     agreement, and v6_resp2_deliver validates the drop side is non-vacuous;
+//     v8_silent_drop and v9_batch_leak (audit G7) are the expected-fail gates
+//     for silent_drop and l10_bad, so every flag claim has a live control.
+//
+// B-series findings (real counterexamples kept, none silently weakened away):
+//  none yet (no Redis defect found; DF1-DF3 below are claim refinements forced
+//  by real counterexample traces against the pinned C).
+//
+// Design-fixes from counterexample traces (traces kept in port/logs; each
+// verified against the pin before the claim was restated):
+//  DF1 L2's ordering contract applies to DEFERRED self-invalidations only.
+//     First nano trace (4 steps, port/logs/pubsubtrack-20270101T083332Z.out):
+//     S2 tracks ON with redirect=S1 and caches k0; S1 writes k0; S2's INV is
+//     redirect-delivered into S1's FIFO *before* S1's command reply marker.
+//     Real C: the defer at tracking.c:456-460 applies only when the TARGET of
+//     the invalidation is the executing client; another client's
+//     redirect-resolved send (tracking.c:307-330,462) lands on the writer's
+//     connection synchronously, before its reply. L2 is therefore stated over
+//     self-path-tagged INVs only (bit 4, note A15), which excludes redirect
+//     fan-in exactly — the second trkD trace (port/logs
+//     pubsubtrack-20270101T085015Z.out) shows both: reply[1] = [INV via S2's
+//     redirect, +OK, deferred self-INV], and only the tagged one is ordered.
+//  DF2 Redirect fan-in: two remembered clients may share one redirect target
+//     (enableTracking tracking.c:209-213 sets any redirection id; the exact-key
+//     pass tracking.c:428-437 issues one send per REMEMBERED client, each
+//     resolving its own redirect — there is no dedup at the receiving
+//     connection). So one FIFO can receive two INVs for the same write_seq
+//     from one write, and recon C5's "a client receives <=1 invalidation per
+//     write" is true only on the ISSUE side (per remembered client). L3 keeps
+//     the issue-side form; l6's INV chain is non-decreasing (duplicates only
+//     via fan-in), not strict. This is the brief's "accept and encode that
+//     exact nondeterminism".
+//  DF3 L4's NOLOOP guarantee is per remembered client, not per receiving FIFO:
+//     the skip at tracking.c:449-452 fires only when the REMEMBERED id is the
+//     writer; a NOLOOP writer can still receive an INV for its own write when
+//     another remembered client redirects to it (that message invalidates the
+//     OTHER client's cache). L4-exact is therefore stated over the issued_mask
+//     ghost (which remembered clients the write issued INVs for), not over a
+//     FIFO scan.
+//  DF4 L5's REDIR_BROKEN => broken_redir agreement holds at SEND TIME only.
+//     The G0 repair made the source's BROKEN_REDIR clear reachable
+//     (tracking.c:77,210), and a 5-step trkE trace (track_on(S1,redir=S2) ->
+//     disconnect(S2) -> flushdb (broken flag + M_REDIR queued) -> track_off(S1);
+//     port/logs/pubsubtrack-20270101T180328Z.out) shows the state-level
+//     conjunct is false OF THE SOURCE: disableTracking clears the flag while
+//     the queued push stays in the reply buffer. The agreement is restated as
+//     transition claim l5b over the appending step — the flag=>push direction
+//     (audit G4) stays a state invariant in l5.
+//
+// Claims (design §5 ladder, lowest lemma first — declaration order is
+// load-bearing for `danger prove`):
+//   l1_sub_mirror · l1b_dead_hold_no_subs · l2_pending_after_reply ·
+//   l3_track_at_most_once_per_write · l4_noloop_self · l5_resp_route ·
+//   l6_publish_fifo · l7_publish_at_most_once · l8_sub_publish_atomicity ·
+//   l9_track_no_miss · l9b_delivery_per_read · l10_bcast_prefix_isolation ·
+//   l11_bcast_lastwriter_semantics (v5 probe claim) · l12_bcast_no_miss ·
+//   l13_flush_null_complete · l14_msg_before_pmsg · l15_dead_fifo_frozen ·
+//   l5b_redir_push_has_broken (DF4 send-time form of l5's push⇒flag half)
+// Expected-fail controls (design §6): v1..v9 at the bottom of the file.
+//
+// Verify (smoke exhaust — the measured settle ladder; design §9's pressure
+// valve applied: the brief's single ~60k-state block underestimates the
+// persistent-FIFO x cyclic-core product by >50x — even one publish over the
+// 12k-state sub/unsub core takes the space past 250k, and the full default
+// block past 3M — so the smoke tier is a ladder of specialized blocks, each
+// COMPLETE with all claims settled (18 declared + 4 built-in), rungs in
+// brackets = states explored):
+//   bash port/run-model.sh pubsubtrack --model pub0 -- --max-states 250000    [12,139]
+//   bash port/run-model.sh pubsubtrack --model pub1 -- --max-states 250000    [47,629]
+//   bash port/run-model.sh pubsubtrack --model pub2 -- --max-states 1500000   [535,249]
+//   bash port/run-model.sh pubsubtrack --model pub3 -- --max-states 250000    [60,691]
+//   bash port/run-model.sh pubsubtrack --model trk0 -- --max-states 250000    [4,537]
+//   bash port/run-model.sh pubsubtrack --model trkR -- --max-states 250000    [22,807]
+//   bash port/run-model.sh pubsubtrack --model trkA -- --max-states 1500000   [252,351]
+//   bash port/run-model.sh pubsubtrack --model trkB -- --max-states 1500000   [545,553]
+//   bash port/run-model.sh pubsubtrack --model trkC -- --max-states 1500000   [658,799]
+//   bash port/run-model.sh pubsubtrack --model trkD -- --max-states 1500000   [356,805]
+//   bash port/run-model.sh pubsubtrack --model trkE -- --max-states 250000    [208,713]
+//   bash port/run-model.sh pubsubtrack --model audit -- --max-states 250000   [38,235]
+// Variant gates (each FAILs on exactly the expected claim — design §6):
+//   bash port/run-model.sh pubsubtrack --model trkB --variant v1_no_noloop_skip -- --max-states 1500000
+//   bash port/run-model.sh pubsubtrack --model trkB --variant v2_direct_self_inv -- --max-states 1500000
+//   bash port/run-model.sh pubsubtrack --model pub0 --variant v3_half_unsub -- --max-states 250000
+//   bash port/run-model.sh pubsubtrack --model trkA --variant v4_no_consume -- --max-states 1500000
+//   bash port/run-model.sh pubsubtrack --model trkC --variant v5_bcast_anywriter -- --max-states 1500000
+//   bash port/run-model.sh pubsubtrack --model trkA --variant v6_resp2_deliver -- --max-states 1500000
+//   bash port/run-model.sh pubsubtrack --model trkB --variant v7_late_flush -- --max-states 1500000
+//   bash port/run-model.sh pubsubtrack --model trkA --variant v8_silent_drop -- --max-states 1500000
+//   bash port/run-model.sh pubsubtrack --model trkC --variant v9_batch_leak -- --max-states 1500000
+// The combined blocks (default/nano/micro/pubonly/trkonly) are retained for
+// the prove tier — none completes an exhaust within 3M states on this box
+// (cookbook §2: that is prove-tier sizing, not a model defect). The audit
+// block is re-based on a smoke-rung scale per the audit G0 sizing note (the
+// old block was >6M check-states, undecidable at any affordable audit bound).
+// Prove tier (growth past the smoke ladder, design §7.1; seed
+// redis_pubsubtrack.proof):
+//   cd ~/danger && nice -n 10 DANGER_PROVE_WORK=1000000000 \
+//     ./target/release/danger prove danger/redis_pubsubtrack.dg
+
+use std::sync::Mutex;
+
+// ---- params (design §1; NCLIENTS/NCHAN/NKEY/NPAT/NPFX fixed by array sizing) ----
+
+param MSG_CAP: u64 = 2;     // PUBLISH steps budget (pub_seq uniqueness domain)
+param WRITE_CAP: u64 = 3;   // write steps budget (write_seq domain)
+param READ_CAP: u64 = 4;    // read (remember) steps budget
+param REPLY_CAP: u64 = 4;   // per-client reply FIFO bound (arrays fixed at 4)
+param KE_CAP: u64 = 1;      // keyevent publish budget (note A6)
+param FLUSH_CAP: u64 = 1;   // flushdb steps budget
+param TOG_CAP: u64 = 2;     // track-on budget per client (note A10)
+param SUBCH: u64 = 3;       // channels offered to sub/unsub arms (3 = + keyevent slot)
+param PSUB: u64 = 1;        // 0 disables the pattern arms (tracking blocks: sub_ch alone
+                            // covers the is_pubsub redirect route, tracking.c:340-345)
+param MODE_LO: u64 = 1;     // tracking modes offered to track_on: [MODE_LO, MODE_HI)
+param MODE_HI: u64 = 5;     //   1..2 = exact-key family, 3..4 = BCAST family
+param SWR: u64 = 1;         // 1 = S clients may write (self-write paths I5/I6);
+                            // 0 = only W writes (kills the defer/CMDR machinery)
+param NKEY: u64 = 2;        // keys offered to read/write arms (arrays stay sized 2;
+                            // 1 suffices for the exact-key blocks — l10's prefix
+                            // isolation is the only claim that needs k1)
+param RDIR_HI: u64 = 3;     // redirect ids offered to track_on: choose(0..RDIR_HI)
+                            // ({none,S1,S2} at 3; BCAST blocks route by membership,
+                            // so 1 = never redirect keeps their product small)
+param PUB: u64 = 1;         // 0 disables publish arms (trkonly pressure valve)
+param TRK: u64 = 1;         // 0 disables tracking arms (pubonly pressure valve)
+
+model { MSG_CAP = 2; WRITE_CAP = 3; READ_CAP = 4; REPLY_CAP = 4; KE_CAP = 1; FLUSH_CAP = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // pub ghost domain (design §7.1 smoke)
+model audit { PUB = 0; MSG_CAP = 0; KE_CAP = 0; WRITE_CAP = 1; READ_CAP = 1; REPLY_CAP = 2; FLUSH_CAP = 0; TOG_CAP = 1; MODE_HI = 2; SUBCH = 1; PSUB = 0; SWR = 0; NKEY = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // re-based on smoke-rung scale (audit G0
+                                                        // sizing note): the old block was >6M
+                                                        // check-states, undecidable at any affordable
+                                                        // audit bound; this targets <= ~50k so the
+                                                        // finer audit exploration stays under its
+                                                        // 400k per-break floor
+model pubonly { TRK = 0; MSG_CAP = 2; WRITE_CAP = 1; READ_CAP = 1; REPLY_CAP = 4; KE_CAP = 1; FLUSH_CAP = 0;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // design §1: C1-C4 half
+model trkonly { PUB = 0; MSG_CAP = 1; WRITE_CAP = 3; READ_CAP = 4; REPLY_CAP = 4; KE_CAP = 0; FLUSH_CAP = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // design §1: C5-C9 half
+model pub0 { TRK = 0; MSG_CAP = 0; KE_CAP = 0; WRITE_CAP = 0; READ_CAP = 0; FLUSH_CAP = 0;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // bisect block: sub/unsub/disconnect only
+model pub1 { TRK = 0; MSG_CAP = 1; KE_CAP = 0; WRITE_CAP = 0; READ_CAP = 0; FLUSH_CAP = 0; REPLY_CAP = 2; SUBCH = 2;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // bisect block: + one publish
+model trk1 { PUB = 0; MSG_CAP = 0; KE_CAP = 0; WRITE_CAP = 1; READ_CAP = 1; REPLY_CAP = 2; FLUSH_CAP = 0; TOG_CAP = 1; MODE_HI = 3; SUBCH = 2; PSUB = 0;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // bisect block: minimal tracking
+model trkA { PUB = 0; MSG_CAP = 0; KE_CAP = 0; WRITE_CAP = 2; READ_CAP = 2; REPLY_CAP = 2; FLUSH_CAP = 0; TOG_CAP = 1; MODE_HI = 2; SUBCH = 1; PSUB = 0; SWR = 0; NKEY = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // exact-key, W writes: l3/l5/l9/l9b
+model trkB { PUB = 0; MSG_CAP = 0; KE_CAP = 0; WRITE_CAP = 1; READ_CAP = 2; REPLY_CAP = 2; FLUSH_CAP = 0; TOG_CAP = 1; MODE_HI = 3; SUBCH = 1; PSUB = 0; SWR = 1; NKEY = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // exact-key + self-write: l2/l4 (+l3/l5/l9)
+model trk0 { PUB = 0; MSG_CAP = 0; KE_CAP = 0; WRITE_CAP = 0; READ_CAP = 0; FLUSH_CAP = 0; TOG_CAP = 1; MODE_HI = 2; SUBCH = 1; PSUB = 0; SWR = 0; NKEY = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // bisect: track on/off + disconnect only
+model trkR { PUB = 0; MSG_CAP = 0; KE_CAP = 0; WRITE_CAP = 0; READ_CAP = 2; FLUSH_CAP = 0; TOG_CAP = 1; MODE_HI = 2; SUBCH = 1; PSUB = 0; SWR = 0; NKEY = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // bisect: trk0 + reads
+model trkC { PUB = 0; MSG_CAP = 0; KE_CAP = 0; WRITE_CAP = 2; READ_CAP = 1; REPLY_CAP = 3; FLUSH_CAP = 0; TOG_CAP = 1; MODE_LO = 3; SUBCH = 1; PSUB = 0; SWR = 1; NKEY = 2; RDIR_HI = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // BCAST family: l4-bcast/l10/l11 (+l5)
+model trkD { PUB = 0; MSG_CAP = 0; KE_CAP = 0; WRITE_CAP = 1; READ_CAP = 1; REPLY_CAP = 2; FLUSH_CAP = 1; TOG_CAP = 1; MODE_HI = 2; SUBCH = 1; PSUB = 0; SWR = 0; NKEY = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // flushdb: INV_NULL routing (+l2/l5)
+model trkE { PUB = 0; MSG_CAP = 0; KE_CAP = 0; WRITE_CAP = 0; READ_CAP = 0; REPLY_CAP = 2; FLUSH_CAP = 1; TOG_CAP = 2; MODE_HI = 2; SUBCH = 1; PSUB = 0; SWR = 0; NKEY = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // re-enable x dangling redirect x flushdb
+                                                        // (audit G0 headline path): every other
+                                                        // settled rung pins TOG_CAP=1 and cannot
+                                                        // execute track_off -> track_on
+model pub2 { TRK = 0; MSG_CAP = 2; KE_CAP = 0; WRITE_CAP = 0; READ_CAP = 0; FLUSH_CAP = 0; REPLY_CAP = 2; SUBCH = 2; PSUB = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // two publishes, patterns: l1/l6/l7/l8
+model pub3 { TRK = 0; MSG_CAP = 0; KE_CAP = 1; WRITE_CAP = 0; READ_CAP = 0; FLUSH_CAP = 0; REPLY_CAP = 2; SUBCH = 3; PSUB = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // keyevent channel rung: l8 on ch2
+model nano { MSG_CAP = 1; WRITE_CAP = 1; READ_CAP = 1; REPLY_CAP = 2; KE_CAP = 0; FLUSH_CAP = 0; TOG_CAP = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // settle probe below micro
+model micro { MSG_CAP = 1; WRITE_CAP = 1; READ_CAP = 2; REPLY_CAP = 3; KE_CAP = 0; FLUSH_CAP = 0; TOG_CAP = 1;
+    constraint MSG_CAP <= 4; constraint WRITE_CAP <= 4; constraint READ_CAP <= 6;
+    constraint REPLY_CAP <= 4; constraint KE_CAP <= 2; constraint FLUSH_CAP <= 1;
+    constraint MSG_CAP + KE_CAP <= 6; }                 // settle floor: smallest block that
+                                                        // still reaches every arm but flushdb/keyevent
+
+// ---- variants (design §6; expected verdicts at the bottom) ----------------------
+
+variant v1_no_noloop_skip;    // drop the NOLOOP self skip (tracking.c:449-452)
+variant v2_direct_self_inv;   // send self-INV synchronously, skip the defer (tracking.c:456-460)
+variant v3_half_unsub;        // unsubscribe unlinks client side only (skip redis@2c5cf6d
+                              // pubsub.c:538)
+variant v4_no_consume;        // do not consume TrackingTable[k] (skip tracking.c:469-471)
+variant v5_bcast_anywriter;   // BCAST NOLOOP filters ANY writer-in-cycle == j instead of
+                              // last-writer (tracking.c:394 vs a would-be stronger filter)
+variant v6_resp2_deliver;     // deliver INV to RESP2 non-redirect clients anyway
+                              // (breaks the designed drop tracking.c:347-353)
+variant v7_late_flush;        // flush pending_self at a separate later step instead of the
+                              // writer's own afterCommand (server.c:4614-4619, 2085-2089)
+variant v8_silent_drop;       // skip a route-exists INV append (negates the tracking.c:337-339
+                              // gate) — audit G7 expected-fail control for l5's silent_drop half
+variant v9_batch_leak;        // deliver keys outside the prefix's armed set — audit G7
+                              // expected-fail control for l10
+
+// ---- constants ------------------------------------------------------------------
+
+const M_MSG: u64 = 1;       // MSG(chan, pub_seq)        — chan bits 3-4, seq from bit 6
+const M_PMSG: u64 = 2;      // PMSG(pat, chan, pub_seq)  — pat bit 3, chan bits 4-5, seq from bit 6
+const M_INV: u64 = 3;       // INV(key, write_seq)       — key bit 3, seq from bit 6
+const M_BATCH: u64 = 4;     // INV_BATCH(pfx, keymask)   — pfx bits 3-4, mask from bit 6
+const M_NULL: u64 = 5;      // INV_NULL (flush marker)
+const M_REDIR: u64 = 6;     // REDIR_BROKEN push (tracking.c:313-317)
+const M_CMDR: u64 = 7;      // write command reply marker, seq from bit 6 (note A2)
+
+const T_OFF: u64 = 0;       // no CLIENT_TRACKING (server.h:458-467)
+const T_ON: u64 = 1;        // CLIENT_TRACKING
+const T_NOLOOP: u64 = 2;    // + CLIENT_TRACKING_NOLOOP
+const T_BCAST: u64 = 3;     // + CLIENT_TRACKING_BCAST
+const T_BCAST_NL: u64 = 4;  // + BCAST|NOLOOP
+
+// ---- state (design §2) ----------------------------------------------------------
+//
+// Redis is single-threaded: every arm is one atomic region under the one lock
+// (note A1). Client ids: 0 = W (publisher/writer), 1 = S1 (RESP3), 2 = S2
+// (RESP2). Channel slots: 0,1 = global channels; 2 = keyevent channel (note A6).
+// Keys: 0,1. Prefixes: pfx0 = "" matches all keys, pfx1 matches k0 only
+// (design §1). Bitmasks over clients are u64 <= 7, over keys <= 3, over
+// channels <= 7.
+
+#[derive(Clone, Copy)]
+struct Db {
+    chan_subs: [u64; 3],      // server.pubsub_channels: channel -> client mask
+                              // (server.c:3209-3211; add pubsub.c:480-495; empty mask
+                              // == GC'd entry, redis@2c5cf6d pubsub.c:539-543)
+    pat_subs: [u64; 1],       // server.pubsub_patterns (server.c:3212; GC pubsub.c:639-644)
+    track_table: [u64; 2],    // TrackingTable: key -> remembering client-id mask
+                              // (tracking.c:22; insert 279-290; consume 469-471)
+    bcast_armed: [u64; 2],    // PrefixTable -> bcastState.keys: armed key mask per prefix
+                              // (tracking.c:28-37,381-403; reset redis@2c5cf6d 714-715)
+    bcast_writer: [u64; 4],   // p*2+k -> last writer id of that armed key (tracking.c:394)
+    bcast_wmask: [u64; 4],    // p*2+k -> all writers this cycle (model-only; only the
+                              // v5_bcast_anywriter mutant reads it, design V5)
+    bcast_members: [u64; 2],  // bcastState.clients (tracking.c:178-204; removal 54-66)
+    pending: [u64; 2],        // server.tracking_pending_keys entries (server.c:3132;
+                              // append tracking.c:460,528; drain 474-498)
+    pending_n: usize,
+    pending_owner: u64,       // deferrals are always for the executing client
+                              // (tracking.c:456-460 targets server.current_client)
+    sub_ch: [u64; 3],         // c->pubsub_channels mirror (pubsub.c:472 add, 522 unlink)
+    sub_pat: [u64; 3],        // c->pubsub_patterns mirror (pubsub.c:594-653)
+    alive: [bool; 3],         // freed client => lookupClientByID NULL
+                              // (networking.c:2596-2602; skip tracking.c:440-441)
+    track: [u64; 3],          // CLIENT_TRACKING* mode (server.h:458-467; set
+                              // tracking.c:207-241; clear tracking.c:69-83)
+    my_pfx: [u64; 3],         // c->client_tracking_prefixes (server.h:1737-1739;
+                              // tracking.c:196-200)
+    redirect: [u64; 3],       // c->client_tracking_redirection (server.h:1736;
+                              // used tracking.c:307-330); 0 = none
+    broken_redir: [u64; 3],   // CLIENT_TRACKING_BROKEN_REDIR (server.h:460; set
+                              // tracking.c:309)
+    reply: [u64; 12],         // per-client FIFO, i*4+slot (c->reply; appends
+                              // pubsub.c:271-285, tracking.c:462,487-497)
+    reply_n: [usize; 3],
+    pub_count: u64,           // publish sequence counter (stamped into MSG/PMSG, note A13)
+    write_seq: u64,           // write sequence counter (stamped into INV/CMDR, note A13)
+    msg_left: u64,            // budgets (params; note A7)
+    ke_left: u64,
+    writes_left: u64,
+    reads_left: u64,
+    flushes_left: u64,
+    tog_left: [u64; 3],       // track-on budget per client (note A10)
+}
+
+shared db: Mutex<Db> level 1 = Db {
+    chan_subs: [0; 3],
+    pat_subs: [0; 1],
+    track_table: [0; 2],
+    bcast_armed: [0; 2],
+    bcast_writer: [0; 4],
+    bcast_wmask: [0; 4],
+    bcast_members: [0; 2],
+    pending: [0; 2],
+    pending_n: 0,
+    pending_owner: 0,
+    sub_ch: [0; 3],
+    sub_pat: [0; 3],
+    alive: [true; 3],
+    track: [T_OFF; 3],
+    my_pfx: [0; 3],
+    redirect: [0; 3],
+    broken_redir: [0; 3],
+    reply: [0; 12],
+    reply_n: [0; 3],
+    pub_count: 0,
+    write_seq: 0,
+    msg_left: MSG_CAP,
+    ke_left: KE_CAP,
+    writes_left: WRITE_CAP,
+    reads_left: READ_CAP,
+    flushes_left: FLUSH_CAP,
+    tog_left: [TOG_CAP; 3],
+};
+
+// ---- ghosts (pure witnesses, never read by transition behavior; note A13) --------
+
+aux write_writer: [u64; 5] = [0; 5];   // writer id per write_seq (L2/L4)
+aux write_noloop: [u64; 5] = [0; 5];   // writer was NOLOOP at write time (L4)
+aux issued_mask: [u64; 5] = [0; 5];    // remembered clients write s issued INVs for
+                                       // (direct or deferred) (L2 DF1, L4 DF3)
+aux pub_evt: u64 = 0;                  // channel of the LATEST publish step (L8's
+                                       // transition claim; one slot, not a history)
+aux inv_appends: [u64; 3] = [0; 3];    // INV appends for the current write step (L3)
+aux delivered_step: [u64; 3] = [0; 3]; // client got its INV issued this write step (L9)
+aux inv_issued: [u64; 6] = [0; 6];     // per key*3+client: an INV was issued since the
+                                       // client's last read of the key / tracking epoch
+                                       // (L9b; boolean re-arm, not a generation counter)
+aux miss: bool = false;                // an eligible cached client got no INV (L9)
+aux stale_delivery: bool = false;      // two INVs issued for one read generation (L9b)
+aux silent_drop: bool = false;         // an INV dropped while a route existed (L5)
+aux deliver_without_route: bool = false; // an INV delivered with no route (L5; v6)
+aux l4_bcast_bad: bool = false;        // BCAST_NOLOOP client got a self-last-written key (L4)
+aux l10_bad: bool = false;             // batch escaped its prefix membership/armed set (L10)
+aux v5_divergence: bool = false;       // any-writer filter suppressed a key the source's
+                                       // last-writer filter would deliver (L11, design V5)
+aux bcast_expected: u64 = 0;           // batches owed by the last bcast_flush step (L12)
+aux bcast_delivered: u64 = 0;          // batches actually appended by it (L12)
+aux flush_expected: u64 = 0;           // NULLs owed by the last flushdb step (L13)
+aux flush_delivered: u64 = 0;          // NULLs delivered direct-or-via-pending (L13)
+
+// ---- FIFO predicate helpers for the claim ladder ---------------------------------
+
+// Is val in client j's FIFO? (slots past reply_n are 0 == empty, never a valid msg)
+fn contains(r: [u64; 12], j: usize, val: u64) -> bool {
+    let mut found: bool = false;
+    for s in 0..4 {
+        if r[j * 4 + s] == val {
+            found = true;
+        }
+    }
+    found
+}
+
+// L2: every self-path INV (bit 4, note A15) in the writer's own FIFO appears
+// after that write's CMDR marker (the defer tracking.c:456-460 exists
+// precisely to keep the invalidation out of the command reply,
+// server.c:4614-4619). DF1/DF2: fan-in INVs that other clients' tracking
+// entries redirect onto the writer's connection keep bit 4 clear and are
+// outside this contract.
+fn l2_ok(r: [u64; 12], j: usize, wwr: [u64; 5]) -> bool {
+    let mut ok: bool = true;
+    for a in 0..4 {
+        let v: u64 = r[j * 4 + a];
+        if (v & 7) == M_INV {
+            let s: u64 = v >> 6;
+            if s < 5 && wwr[s as usize] == j as u64 && ((v >> 4) & 1) == 1 {
+                let mut before: bool = false;
+                for b in 0..4 {
+                    if b < a && r[j * 4 + b] == M_CMDR | (s << 6) {
+                        before = true;
+                    }
+                }
+                if !before {
+                    ok = false;
+                }
+            }
+        }
+    }
+    ok
+}
+
+// L6: MSG and PMSG seqs are strictly increasing in FIFO order; INV seqs are
+// non-decreasing (DF2: equal seqs arise only from redirect fan-in — one send
+// per remembered client, tracking.c:428-437, no receiver-side dedup).
+fn l6_ok(r: [u64; 12], j: usize) -> bool {
+    let mut last_msg: u64 = 0;
+    let mut last_pmsg: u64 = 0;
+    let mut last_inv: u64 = 0;
+    let mut ok: bool = true;
+    for a in 0..4 {
+        let v: u64 = r[j * 4 + a];
+        let kd: u64 = v & 7;
+        if kd == M_MSG {
+            let s: u64 = v >> 6;
+            if s <= last_msg {
+                ok = false;
+            }
+            last_msg = s;
+        }
+        if kd == M_PMSG {
+            let s: u64 = v >> 6;
+            if s <= last_pmsg {
+                ok = false;
+            }
+            last_pmsg = s;
+        }
+        if kd == M_INV {
+            let s: u64 = v >> 6;
+            if s < last_inv {
+                ok = false;
+            }
+            last_inv = s;
+        }
+    }
+    ok
+}
+
+// L7: no duplicate MSG (chan,seq) and no duplicate PMSG (pat,chan,seq) per FIFO —
+// at-most-once per (client, publish, subscription kind) (pubsub.c:728-774).
+fn l7_ok(r: [u64; 12], j: usize) -> bool {
+    let mut ok: bool = true;
+    for a in 0..4 {
+        for b in 0..4 {
+            if a < b {
+                let va: u64 = r[j * 4 + a];
+                let vb: u64 = r[j * 4 + b];
+                if va != 0 && (va & 7) == M_MSG && va == vb {
+                    ok = false;
+                }
+                if va != 0 && (va & 7) == M_PMSG && va == vb {
+                    ok = false;
+                }
+            }
+        }
+    }
+    ok
+}
+
+// L14: within one publish step channel subscribers are appended before pattern
+// deliveries (pubsub.c:728-745 vs 763-777), so a client holding both a channel
+// sub and a matching pattern sees MSG before PMSG for the same (chan, seq).
+// Conditional on both being present: a pattern-only subscriber legitimately
+// gets PMSG alone (audit G3).
+fn msg_before_pmsg_ok(r: [u64; 12], j: usize) -> bool {
+    let mut ok: bool = true;
+    for a in 0..4 {
+        let va: u64 = r[j * 4 + a];
+        if (va & 7) == M_PMSG {
+            let s: u64 = va >> 6;
+            let ch: u64 = (va >> 4) & 3;
+            for b in 0..4 {
+                let vb: u64 = r[j * 4 + b];
+                if (vb & 7) == M_MSG && (vb >> 6) == s && ((vb >> 3) & 3) == ch
+                    && b >= a
+                {
+                    ok = false;
+                }
+            }
+        }
+    }
+    ok
+}
+
+// ---- the scheduler: the single-threaded event loop's contexts (recon §3) ----------
+
+proc scheduler daemon {
+    loop {
+        choose {
+        // T1 subscribe(i, ch) — pubsubSubscribeChannel pubsub.c:463-511 (wrapper
+        // pubsub.c:791-808). Already-present is a no-op (pubsub.c:472-475).
+        subscribe => {
+            lock g = db {
+                let i: usize = choose(1..3);        // S clients; W never subscribes (design §3)
+                let c: usize = choose(0..SUBCH as usize);  // 0,1 global; 2 keyevent channel
+                if g.alive[i] && (g.sub_ch[i] >> c) & 1 == 0 {
+                    g.sub_ch[i] = g.sub_ch[i] | (1 << c);        // client side (pubsub.c:472)
+                    g.chan_subs[c] = g.chan_subs[c] | (1 << i);  // find-or-create + add
+                                                                 // (pubsub.c:480-495)
+                }
+            }
+        }
+        // T2 unsubscribe(i, ch) — pubsubUnsubscribeChannel pubsub.c:513-555 (wrapper
+        // pubsub.c:810-823). Absent is a no-op (pubsub.c:524-528); the channel
+        // entry GC on empty (redis@2c5cf6d pubsub.c:539-543) is implicit in the
+        // bits encoding.
+        unsubscribe => {
+            lock g = db {
+                let i: usize = choose(1..3);
+                let c: usize = choose(0..SUBCH as usize);
+                if g.alive[i] && (g.sub_ch[i] >> c) & 1 == 1 {
+                    g.sub_ch[i] = g.sub_ch[i] & (7 - (1 << c));   // client unlink (pubsub.c:522-528)
+                    if !v3_half_unsub {
+                        g.chan_subs[c] = g.chan_subs[c] & (7 - (1 << i));  // server delete
+                                                                           // (redis@2c5cf6d pubsub.c:538)
+                    }
+                }
+            }
+        }
+        // T3 psubscribe(i, pat0) — pubsub.c:594-621; same mirror discipline.
+        psubscribe => {
+            lock g = db {
+                let i: usize = choose(1..3);
+                if PSUB == 1 && g.alive[i] && g.sub_pat[i] & 1 == 0 {
+                    g.sub_pat[i] = g.sub_pat[i] | 1;        // (pubsub.c:603-614)
+                    g.pat_subs[0] = g.pat_subs[0] | (1 << i);
+                }
+            }
+        }
+        // T4 punsubscribe(i, pat0) — pubsub.c:623-653 (GC 639-644 implicit).
+        punsubscribe => {
+            lock g = db {
+                let i: usize = choose(1..3);
+                if PSUB == 1 && g.alive[i] && g.sub_pat[i] & 1 == 1 {
+                    g.sub_pat[i] = g.sub_pat[i] & (7 - 1);
+                    if !v3_half_unsub {
+                        g.pat_subs[0] = g.pat_subs[0] & (7 - (1 << i));
+                    }
+                }
+            }
+        }
+        // T5 publish(ch) — pubsubPublishMessageInternal pubsub.c:718-779 (command
+        // pubsub.c:869-880). Channel subscribers first (728-745), then pattern
+        // deliveries (763-777); the receivers counter (741,771, reply 879) is
+        // exactly the number of appends by construction, and L7/L8 watch it.
+        publish => {
+            lock g = db {
+                if PUB == 1 && g.msg_left > 0 {
+                    let ch: usize = choose(0..2);   // global channels; keyevent is T6 (note A6)
+                    let pm: u64 = if ch == 0 { g.pat_subs[0] } else { 0 };  // pat0 matches
+                                                                            // chan0 only (note A3)
+                    // reply-space guard (note A7): compute the exact need first
+                    let mut fits: bool = true;
+                    for j in 0..3 {
+                        let mut need: usize = 0;
+                        if (g.chan_subs[ch] >> j) & 1 == 1 {
+                            need += 1;
+                        }
+                        if (pm >> j) & 1 == 1 {
+                            need += 1;
+                        }
+                        if g.reply_n[j] + need > REPLY_CAP as usize {
+                            fits = false;
+                        }
+                    }
+                    if fits {
+                        g.msg_left -= 1;
+                        g.pub_count += 1;
+                        let s: u64 = g.pub_count;
+                        for j in 0..3 {
+                            if (g.chan_subs[ch] >> j) & 1 == 1 {
+                                g.reply[j * 4 + g.reply_n[j]] =
+                                    M_MSG | (ch as u64) << 3 | s << 6;   // addReplyPubsubMessage
+                                g.reply_n[j] += 1;                         // (pubsub.c:734-744)
+                            }
+                        }
+                        for j in 0..3 {
+                            if (pm >> j) & 1 == 1 {
+                                g.reply[j * 4 + g.reply_n[j]] =
+                                    M_PMSG | (ch as u64) << 4 | s << 6;  // addReplyPubsubPatMessage
+                                g.reply_n[j] += 1;                         // (pubsub.c:766-774)
+                            }
+                        }
+                        aux { pub_evt = ch as u64; }
+                    }
+                }
+            }
+        }
+        // T6 keyevent publish — notifyKeyspaceEventImpl notify.c:144-198 (the two
+        // pubsubPublishMessage calls at 177, 188) riding the same dispatch
+        // (pubsub.c:718-779) on the reserved channel slot 2; a separate
+        // budgeted arm (note A6). Patterns never match it (note A3).
+        keyevent => {
+            lock g = db {
+                if PUB == 1 && g.ke_left > 0 {
+                    let ch: usize = 2;
+                    let mut fits: bool = true;
+                    for j in 0..3 {
+                        let mut need: usize = 0;
+                        if (g.chan_subs[ch] >> j) & 1 == 1 {
+                            need += 1;
+                        }
+                        if g.reply_n[j] + need > REPLY_CAP as usize {
+                            fits = false;
+                        }
+                    }
+                    if fits {
+                        g.ke_left -= 1;
+                        g.pub_count += 1;
+                        let s: u64 = g.pub_count;
+                        for j in 0..3 {
+                            if (g.chan_subs[ch] >> j) & 1 == 1 {
+                                g.reply[j * 4 + g.reply_n[j]] =
+                                    M_MSG | (ch as u64) << 3 | s << 6;
+                                g.reply_n[j] += 1;
+                            }
+                        }
+                        aux { pub_evt = ch as u64; }
+                    }
+                }
+            }
+        }
+        // T7 track_on(i, mode, redirect[, prefixes]) — enableTracking
+        // tracking.c:207-241 (parse networking.c:4875-4996); BCAST prefix
+        // registration enableBcastTrackingForPrefix tracking.c:178-204,222-230
+        // (no prefix given registers the empty prefix — pfx0 here). Gated on
+        // OFF + cycle budget (note A10). enableTracking also clears
+        // CLIENT_TRACKING_BROKEN_REDIR (redis@2c5cf6d tracking.c:210) — repair G0.
+        track_on => {
+            lock g = db {
+                let i: usize = choose(1..3);
+                if TRK == 1 && g.alive[i] && g.track[i] == T_OFF && g.tog_left[i] > 0 {
+                    let mode: u64 = choose(MODE_LO..MODE_HI);
+                    let red: u64 = choose(0..RDIR_HI);  // 0 = none, else S1/S2 id (design §2.2)
+                    g.track[i] = mode;
+                    g.redirect[i] = red;
+                    g.broken_redir[i] = 0;   // enableTracking clears BROKEN_REDIR
+                                             // (redis@2c5cf6d tracking.c:210) — repair G0
+                    g.tog_left[i] -= 1;
+                    if mode >= T_BCAST {
+                        let mask: u64 = choose(1..4);  // nonempty subset of {pfx0, pfx1}
+                        g.my_pfx[i] = mask;
+                        for p in 0..2 {
+                            if (mask >> p) & 1 == 1 {
+                                g.bcast_members[p] = g.bcast_members[p] | (1 << i);
+                            }
+                        }
+                    }
+                    aux {   // new tracking epoch re-arms the L9b issue ghost
+                        inv_issued[0 * 3 + i] = 0;
+                        inv_issued[1 * 3 + i] = 0;
+                    }
+                }
+            }
+        }
+        // T8 track_off(i) — disableTracking tracking.c:47-84 (callers
+        // networking.c:4996,2079,2217): BCAST prefixes eagerly unsubscribed
+        // (50-72; last client removes the prefix, 60-66), TrackingTable IDs
+        // left stale (41-46), CLIENT_TRACKING_BROKEN_REDIR cleared with the
+        // rest of the tracking flags (redis@2c5cf6d tracking.c:77) — repair G0.
+        track_off => {
+            lock g = db {
+                let i: usize = choose(1..3);
+                if TRK == 1 && g.alive[i] && g.track[i] != T_OFF {
+                    if g.track[i] >= T_BCAST {
+                        for p in 0..2 {
+                            if (g.my_pfx[i] >> p) & 1 == 1 && (g.bcast_members[p] >> i) & 1 == 1 {
+                                g.bcast_members[p] = g.bcast_members[p] & (7 - (1 << i));
+                                if g.bcast_members[p] == 0 {
+                                    g.bcast_armed[p] = 0;
+                                    g.bcast_writer[p * 2] = 0;
+                                    g.bcast_writer[p * 2 + 1] = 0;
+                                    g.bcast_wmask[p * 2] = 0;
+                                    g.bcast_wmask[p * 2 + 1] = 0;
+                                }
+                            }
+                        }
+                    }
+                    g.track[i] = T_OFF;
+                    g.my_pfx[i] = 0;
+                    g.broken_redir[i] = 0;   // disableTracking clears BROKEN_REDIR
+                                             // (redis@2c5cf6d tracking.c:77) — repair G0
+                }
+            }
+        }
+        // T9 read(i, k) — trackingRememberKeys tracking.c:244-297 (call gate
+        // server.c:4493-4501; BCAST clients excluded 4498-4500; OPTIN/CACHING
+        // filter collapsed, note A11). Bounded by reads_left (note A13).
+        read => {
+            lock g = db {
+                let i: usize = choose(1..3);
+                if TRK == 1 && g.alive[i] && (g.track[i] == T_ON || g.track[i] == T_NOLOOP)
+                    && g.reads_left > 0
+                {
+                    let k: usize = choose(0..NKEY as usize);
+                    g.track_table[k] = g.track_table[k] | (1 << i);   // (tracking.c:279-290)
+                    g.reads_left -= 1;
+                    aux { inv_issued[k * 3 + i] = 0; }   // re-read re-arms (tracking.c:469-471
+                }                                        // consumed the previous issue)
+            }
+        }
+        // T10 write(w, k) — keyModified db.c:1253-1258 -> trackingInvalidateKey
+        // tracking.c:415-472, folded with the afterCommand pending flush
+        // (server.c:4614-4619) into one atomic step (recon §3). W and S clients
+        // both write (design §4.8: S writes cover the self-write paths I5/I6).
+        write => {
+            lock g = db {
+                if TRK == 1 && g.writes_left > 0 && g.pending_n <= 1 {
+                    let w: usize = if SWR == 1 { choose(0..3) } else { 0 };
+                    let k: usize = choose(0..NKEY as usize);
+                    if g.alive[w] {
+                        // reply-space guard (note A7): exact per-target need
+                        let mut need: [usize; 3] = [0; 3];
+                        for j in 0..3 {
+                            if (g.track_table[k] >> j) & 1 == 1 && g.alive[j]
+                                && (g.track[j] == T_ON || g.track[j] == T_NOLOOP)
+                                && !(!v1_no_noloop_skip && g.track[j] == T_NOLOOP && j == w)
+                            {
+                                let r: usize = g.redirect[j] as usize;
+                                if r != 0 && !g.alive[r] {
+                                    need[j] += 1;   // REDIR_BROKEN lands on j (tracking.c:313-317)
+                                } else if r != 0 {
+                                    need[r] += 1;
+                                } else {
+                                    need[j] += 1;
+                                }
+                            }
+                        }
+                        if w != 0 {
+                            need[w] += 1;   // the command reply marker (note A2)
+                        }
+                        if g.reply_n[0] + need[0] <= REPLY_CAP as usize
+                            && g.reply_n[1] + need[1] <= REPLY_CAP as usize
+                            && g.reply_n[2] + need[2] <= REPLY_CAP as usize
+                        {
+                            g.writes_left -= 1;
+                            g.write_seq += 1;
+                            let s: u64 = g.write_seq;
+                            aux {
+                                write_writer[s as usize] = w as u64;
+                                write_noloop[s as usize] =
+                                    if g.track[w] == T_NOLOOP { 1 } else { 0 };
+                                inv_appends[0] = 0;
+                                inv_appends[1] = 0;
+                                inv_appends[2] = 0;
+                                delivered_step[0] = 0;
+                                delivered_step[1] = 0;
+                                delivered_step[2] = 0;
+                            }
+                            // BCAST arm: trackingRememberKeyToBroadcast
+                            // (tracking.c:381-403; last writer overwrites, 394)
+                            for p in 0..2 {
+                                if (p == 0 || k == 0) && g.bcast_members[p] != 0 {
+                                    g.bcast_armed[p] = g.bcast_armed[p] | (1 << k);
+                                    g.bcast_writer[p * 2 + k] = w as u64;
+                                    if v5_bcast_anywriter {
+                                        // only the V5 mutant reads the mask;
+                                        // keep it at 0 in the base so it stays
+                                        // out of the state product
+                                        g.bcast_wmask[p * 2 + k] =
+                                            g.bcast_wmask[p * 2 + k] | (1 << w);
+                                    }
+                                }
+                            }
+                            // exact-key arm: one pass over the remembered ids
+                            // (tracking.c:428-467)
+                            for j in 0..3 {
+                                if (g.track_table[k] >> j) & 1 == 1 {
+                                    if !g.alive[j] || g.track[j] == T_OFF || g.track[j] >= T_BCAST {
+                                        // stale / mode-switch residue skip (redis@2c5cf6d
+                                        // tracking.c:440-445)
+                                    } else if !v1_no_noloop_skip && g.track[j] == T_NOLOOP && j == w {
+                                        // NOLOOP self skip (tracking.c:449-452)
+                                    } else if j == w && !v2_direct_self_inv {
+                                        // self-write while executing: defer
+                                        // (tracking.c:456-460; EXECUTING_COMMAND
+                                        // server.c:4303-4307)
+                                        g.pending[g.pending_n] =
+                                            M_INV | (k as u64) << 3 | 1 << 4 | s << 6;
+                                        // bit 4: self-path tag (note A15)
+                                        g.pending_n += 1;
+                                        g.pending_owner = w as u64;
+                                        aux {
+                                            if inv_issued[k * 3 + j] == 1 {
+                                                stale_delivery = true;
+                                            }
+                                            inv_issued[k * 3 + j] = 1;
+                                            inv_appends[j] += 1;
+                                            delivered_step[j] = 1;
+                                            issued_mask[s as usize] =
+                                                issued_mask[s as usize] | (1 << j);
+                                        }
+                                    } else {
+                                        // synchronous cross-client send (tracking.c:462);
+                                        // the v2 mutant's direct SELF-send tags bit 4
+                                        // (note A15) — it is the deferred path taken
+                                        // early, so it must still answer to l2
+                                        let mval: u64 = M_INV | (k as u64) << 3
+                                            | (if j == w { 1 } else { 0 }) << 4 | s << 6;
+                                        aux {
+                                            if inv_issued[k * 3 + j] == 1 {
+                                                stale_delivery = true;
+                                            }
+                                            inv_issued[k * 3 + j] = 1;
+                                            inv_appends[j] += 1;
+                                            delivered_step[j] = 1;
+                                            issued_mask[s as usize] =
+                                                issued_mask[s as usize] | (1 << j);
+                                        }
+                                        // route-send (sendTrackingMessage tracking.c:300-378)
+                                        let r: usize = g.redirect[j] as usize;
+                                        if r != 0 {
+                                            if !g.alive[r] {
+                                                // dead redirect: broken flag + one push
+                                                // to the original if RESP3 (tracking.c:307-320)
+                                                g.broken_redir[j] = 1;
+                                                if j == 1 {   // resp3(j), note A12
+                                                    g.reply[j * 4 + g.reply_n[j]] = M_REDIR;
+                                                    g.reply_n[j] += 1;
+                                                }
+                                            } else if r == 1
+                                                || (g.sub_ch[r] | g.sub_pat[r]) != 0
+                                            {
+                                                // RESP3 push (337-339) or RESP2 pubsub
+                                                // redirect (redis@2c5cf6d 340-343)
+                                                g.reply[r * 4 + g.reply_n[r]] = mval;
+                                                g.reply_n[r] += 1;
+                                            } else {
+                                                // designed silent drop (redis@2c5cf6d
+                                                // tracking.c:344-350, goto done 350)
+                                                if v6_resp2_deliver {
+                                                    g.reply[r * 4 + g.reply_n[r]] = mval;
+                                                    g.reply_n[r] += 1;
+                                                    aux { deliver_without_route = true; }
+                                                }
+                                            }
+                                        } else if j == 1 {
+                                            // v8 control: drop despite a route (negates
+                                            // tracking.c:337-339; audit G7 gate for l5)
+                                            if v8_silent_drop {
+                                                aux { silent_drop = true; }
+                                            } else {
+                                                g.reply[j * 4 + g.reply_n[j]] = mval;
+                                                g.reply_n[j] += 1;
+                                            }
+                                        } else {
+                                            // designed silent drop (redis@2c5cf6d
+                                            // tracking.c:344-350, goto done 350)
+                                            if v6_resp2_deliver {
+                                                g.reply[j * 4 + g.reply_n[j]] = mval;
+                                                g.reply_n[j] += 1;
+                                                aux { deliver_without_route = true; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // L9 witness: an eligible remembered client got no INV
+                            // issued (route precondition per L5, tracking.c:337-353)
+                            aux {
+                                for j in 0..3 {
+                                    if (g.track_table[k] >> j) & 1 == 1 && g.alive[j]
+                                        && (g.track[j] == T_ON || g.track[j] == T_NOLOOP)
+                                        && !(!v1_no_noloop_skip && g.track[j] == T_NOLOOP && j == w)
+                                    {
+                                        let r: usize = g.redirect[j] as usize;
+                                        let route: bool = if r == 0 {
+                                            j == 1
+                                        } else {
+                                            g.alive[r]
+                                                && (r == 1 || (g.sub_ch[r] | g.sub_pat[r]) != 0)
+                                        };
+                                        if route && delivered_step[j] == 0 {
+                                            miss = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !v4_no_consume {
+                                g.track_table[k] = 0;   // consume (tracking.c:469-471)
+                            }
+                            // the write command's own reply marker (note A2);
+                            // only S writers can ever have a deferred self-INV
+                            // ordered against it (tracking.c:456-460)
+                            if w != 0 {
+                                g.reply[w * 4 + g.reply_n[w]] = M_CMDR | s << 6;
+                                g.reply_n[w] += 1;
+                            }
+                            if !v7_late_flush {
+                                // afterCommand: trackingHandlePendingKeyInvalidations
+                                // (tracking.c:474-498, server.c:4614-4619) — the reply
+                                // precedes the self-invalidation (server.c:4614-4616)
+                                for pi in 0..2 {
+                                    if pi < g.pending_n {
+                                        let mval: u64 = g.pending[pi];
+                                        let j: usize = g.pending_owner as usize;
+                                        let r: usize = g.redirect[j] as usize;
+                                        if r != 0 {
+                                            if !g.alive[r] {
+                                                g.broken_redir[j] = 1;
+                                                if j == 1 {
+                                                    g.reply[j * 4 + g.reply_n[j]] = M_REDIR;
+                                                    g.reply_n[j] += 1;
+                                                }
+                                            } else if r == 1
+                                                || (g.sub_ch[r] | g.sub_pat[r]) != 0
+                                            {
+                                                g.reply[r * 4 + g.reply_n[r]] = mval;
+                                                g.reply_n[r] += 1;
+                                            } else {
+                                                if v6_resp2_deliver {
+                                                    g.reply[r * 4 + g.reply_n[r]] = mval;
+                                                    g.reply_n[r] += 1;
+                                                    aux { deliver_without_route = true; }
+                                                }
+                                            }
+                                        } else if j == 1 {
+                                            g.reply[j * 4 + g.reply_n[j]] = mval;
+                                            g.reply_n[j] += 1;
+                                        } else {
+                                            if v6_resp2_deliver {
+                                                g.reply[j * 4 + g.reply_n[j]] = mval;
+                                                g.reply_n[j] += 1;
+                                                aux { deliver_without_route = true; }
+                                            }
+                                        }
+                                    }
+                                }
+                                g.pending = [0; 2];   // clear leftovers: keep drained-state
+                                g.pending_n = 0;      // valuations out of the state product
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // T11 flushdb(w) — trackingInvalidateKeysOnFlush tracking.c:518-555
+        // (producer for INV_NULL / the pending FLUSH marker of design §2).
+        flushdb => {
+            lock g = db {
+                if TRK == 1 && g.flushes_left > 0 && g.pending_n <= 1 {
+                    let w: usize = choose(0..3);
+                    if g.alive[w] {
+                        let mut need: [usize; 3] = [0; 3];
+                        let mut exp: u64 = 0;   // L13 witness: NULLs owed this flush
+                        for j in 0..3 {
+                            if g.alive[j] && g.track[j] != T_OFF {
+                                let r: usize = g.redirect[j] as usize;
+                                if j == w {
+                                    need[j] += 1;   // deferred self NULL, flushed this step
+                                    exp += 1;       // via-pending counts (audit G2)
+                                } else {
+                                    // a route exists exactly when sendTrackingMessage
+                                    // would not drop (redis@2c5cf6d tracking.c:337-350)
+                                    let route: bool = if r == 0 {
+                                        j == 1
+                                    } else {
+                                        g.alive[r] && (r == 1
+                                            || (g.sub_ch[r] | g.sub_pat[r]) != 0)
+                                    };
+                                    if route {
+                                        exp += 1;
+                                    }
+                                    if r != 0 && !g.alive[r] {
+                                        need[j] += 1;
+                                    } else if r != 0 {
+                                        need[r] += 1;
+                                    } else {
+                                        need[j] += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if g.reply_n[0] + need[0] <= REPLY_CAP as usize
+                            && g.reply_n[1] + need[1] <= REPLY_CAP as usize
+                            && g.reply_n[2] + need[2] <= REPLY_CAP as usize
+                        {
+                            g.flushes_left -= 1;
+                            aux { flush_expected = exp; flush_delivered = 0; }
+                            // NULL to every TRACKING client (tracking.c:521-533);
+                            // the caller's own is deferred (524-528)
+                            for j in 0..3 {
+                                if g.alive[j] && g.track[j] != T_OFF {
+                                    if j == w {
+                                        g.pending[g.pending_n] = M_NULL;
+                                        g.pending_n += 1;
+                                        g.pending_owner = w as u64;
+                                        aux { flush_delivered += 1; }   // via-pending
+                                    } else {
+                                        let r: usize = g.redirect[j] as usize;
+                                        if r != 0 {
+                                            if !g.alive[r] {
+                                                g.broken_redir[j] = 1;
+                                                if j == 1 {
+                                                    g.reply[j * 4 + g.reply_n[j]] = M_REDIR;
+                                                    g.reply_n[j] += 1;
+                                                }
+                                            } else if r == 1
+                                                || (g.sub_ch[r] | g.sub_pat[r]) != 0
+                                            {
+                                                g.reply[r * 4 + g.reply_n[r]] = M_NULL;
+                                                g.reply_n[r] += 1;
+                                                aux { flush_delivered += 1; }
+                                            }
+                                        } else if j == 1 {
+                                            g.reply[j * 4 + g.reply_n[j]] = M_NULL;
+                                            g.reply_n[j] += 1;
+                                            aux { flush_delivered += 1; }
+                                        }
+                                    }
+                                }
+                            }
+                            g.track_table = [0; 2];   // table reclaimed (tracking.c:534-545)
+                            if !v7_late_flush {
+                                for pi in 0..2 {
+                                    if pi < g.pending_n {
+                                        let mval: u64 = g.pending[pi];
+                                        let j: usize = g.pending_owner as usize;
+                                        let r: usize = g.redirect[j] as usize;
+                                        if r != 0 {
+                                            if !g.alive[r] {
+                                                g.broken_redir[j] = 1;
+                                                if j == 1 {
+                                                    g.reply[j * 4 + g.reply_n[j]] = M_REDIR;
+                                                    g.reply_n[j] += 1;
+                                                }
+                                            } else if r == 1
+                                                || (g.sub_ch[r] | g.sub_pat[r]) != 0
+                                            {
+                                                g.reply[r * 4 + g.reply_n[r]] = mval;
+                                                g.reply_n[r] += 1;
+                                            }
+                                        } else if j == 1 {
+                                            g.reply[j * 4 + g.reply_n[j]] = mval;
+                                            g.reply_n[j] += 1;
+                                        }
+                                    }
+                                }
+                                g.pending = [0; 2];   // clear leftovers: keep drained-state
+                                g.pending_n = 0;      // valuations out of the state product
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // T12 bcast_flush — beforeSleep trackingBroadcastInvalidationMessages(NULL)
+        // (server.c:2093; body tracking.c:770-788) ->
+        // trackingBcastInvalidationsForPrefix redis@2c5cf6d tracking.c:667-716.
+        bcast_flush => {
+            lock g = db {
+                if TRK == 1 && (g.bcast_armed[0] != 0 || g.bcast_armed[1] != 0) {
+                    // reply-space guard (note A7)
+                    let mut need: [usize; 3] = [0; 3];
+                    let mut exp: u64 = 0;   // L12 witness: batches owed this flush
+                    for p in 0..2 {
+                        let armed: u64 = g.bcast_armed[p];
+                        if armed != 0 {
+                            for j in 0..3 {
+                                if (g.bcast_members[p] >> j) & 1 == 1 {
+                                    let mut d: u64 = armed;
+                                    if g.track[j] == T_BCAST_NL {
+                                        for k in 0..2 {
+                                            if (armed >> k) & 1 == 1 {
+                                                let suppress: bool = if v5_bcast_anywriter {
+                                                    (g.bcast_wmask[p * 2 + k] >> j) & 1 == 1
+                                                } else {
+                                                    g.bcast_writer[p * 2 + k] == j as u64
+                                                };
+                                                if suppress {
+                                                    d = d & (3 - (1 << k));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if d != 0 {
+                                        let r: usize = g.redirect[j] as usize;
+                                        // a route exists exactly when
+                                        // sendTrackingMessage would not drop
+                                        // (redis@2c5cf6d tracking.c:337-350)
+                                        let route: bool = if r == 0 {
+                                            j == 1
+                                        } else {
+                                            g.alive[r] && (r == 1
+                                                || (g.sub_ch[r] | g.sub_pat[r]) != 0)
+                                        };
+                                        if route {
+                                            exp += 1;
+                                        }
+                                        if r != 0 && !g.alive[r] {
+                                            need[j] += 1;
+                                        } else if r != 0 {
+                                            need[r] += 1;
+                                        } else {
+                                            need[j] += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if g.reply_n[0] + need[0] <= REPLY_CAP as usize
+                        && g.reply_n[1] + need[1] <= REPLY_CAP as usize
+                        && g.reply_n[2] + need[2] <= REPLY_CAP as usize
+                    {
+                        aux { bcast_expected = exp; bcast_delivered = 0; }
+                        for p in 0..2 {
+                            let armed: u64 = g.bcast_armed[p];
+                            if armed != 0 {
+                                for j in 0..3 {
+                                    if (g.bcast_members[p] >> j) & 1 == 1 {
+                                        // per-client NOLOOP filter (redis@2c5cf6d
+                                        // tracking.c:683-688 -> 628-629); empty proto
+                                        // sends nothing (tracking.c:642-644, guarded
+                                        // by if (proto) at 687)
+                                        let mut d: u64 = armed;
+                                        let mut self_written_sent: bool = false;
+                                        let mut div: bool = false;
+                                        if g.track[j] == T_BCAST_NL {
+                                            for k in 0..2 {
+                                                if (armed >> k) & 1 == 1 {
+                                                    let last_is_j: bool =
+                                                        g.bcast_writer[p * 2 + k] == j as u64;
+                                                    let any_is_j: bool =
+                                                        (g.bcast_wmask[p * 2 + k] >> j) & 1 == 1;
+                                                    if v5_bcast_anywriter {
+                                                        if any_is_j {
+                                                            d = d & (3 - (1 << k));
+                                                        }
+                                                        // the source's last-writer filter
+                                                        // WOULD have delivered (recon I11)
+                                                        if any_is_j && !last_is_j {
+                                                            div = true;
+                                                        }
+                                                    } else {
+                                                        if last_is_j {
+                                                            d = d & (3 - (1 << k));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // v9 control: leak keys outside the armed
+                                        // set into the delivered mask (audit G7
+                                        // gate for l10)
+                                        if v9_batch_leak {
+                                            d = d | (3 - armed);
+                                        }
+                                        for k in 0..2 {
+                                            if (d >> k) & 1 == 1
+                                                && g.track[j] == T_BCAST_NL
+                                                && g.bcast_writer[p * 2 + k] == j as u64
+                                            {
+                                                self_written_sent = true;
+                                            }
+                                        }
+                                        aux {
+                                            if div {
+                                                v5_divergence = true;
+                                            }
+                                            if self_written_sent {
+                                                l4_bcast_bad = true;
+                                            }
+                                            // d ⊆ armed (2-bit mask complement is
+                                            // 3 - armed); j ∈ members by the
+                                            // iteration itself (note A14)
+                                            if (d & (3 - armed)) != 0 {
+                                                l10_bad = true;
+                                            }
+                                        }
+                                        if d != 0 {
+                                            let mval: u64 =
+                                                M_BATCH | (p as u64) << 3 | d << 6;
+                                            // routing via sendTrackingMessage proto
+                                            // variant (tracking.c:355-360)
+                                            let r: usize = g.redirect[j] as usize;
+                                            if r != 0 {
+                                                if !g.alive[r] {
+                                                    g.broken_redir[j] = 1;
+                                                    if j == 1 {
+                                                        g.reply[j * 4 + g.reply_n[j]] = M_REDIR;
+                                                        g.reply_n[j] += 1;
+                                                    }
+                                                } else if r == 1
+                                                    || (g.sub_ch[r] | g.sub_pat[r]) != 0
+                                                {
+                                                    g.reply[r * 4 + g.reply_n[r]] = mval;
+                                                    g.reply_n[r] += 1;
+                                                    aux { bcast_delivered += 1; }
+                                                }
+                                            } else if j == 1 {
+                                                g.reply[j * 4 + g.reply_n[j]] = mval;
+                                                g.reply_n[j] += 1;
+                                                aux { bcast_delivered += 1; }
+                                            }
+                                        }
+                                    }
+                                }
+                                // cycle reset (redis@2c5cf6d tracking.c:714-715)
+                                g.bcast_armed[p] = 0;
+                                g.bcast_writer[p * 2] = 0;
+                                g.bcast_writer[p * 2 + 1] = 0;
+                                g.bcast_wmask[p * 2] = 0;
+                                g.bcast_wmask[p * 2 + 1] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // T13 disconnect(i) — clearClientPubSubState networking.c:2146-2159
+        // (mass unsub pubsub.c:656-677 notify=0) + disableTracking
+        // networking.c:2179 (tracking.c:47-84 — clears BROKEN_REDIR at 77,
+        // repair G0); once per S client (design §4.10).
+        disconnect => {
+            lock g = db {
+                let i: usize = choose(1..3);
+                if g.alive[i] {
+                    for c in 0..3 {
+                        if (g.chan_subs[c] >> i) & 1 == 1 {
+                            g.chan_subs[c] = g.chan_subs[c] & (7 - (1 << i));
+                        }
+                    }
+                    if (g.pat_subs[0] >> i) & 1 == 1 {
+                        g.pat_subs[0] = g.pat_subs[0] & (7 - (1 << i));
+                    }
+                    g.sub_ch[i] = 0;
+                    g.sub_pat[i] = 0;
+                    if g.track[i] >= T_BCAST {
+                        for p in 0..2 {
+                            if (g.my_pfx[i] >> p) & 1 == 1 && (g.bcast_members[p] >> i) & 1 == 1 {
+                                g.bcast_members[p] = g.bcast_members[p] & (7 - (1 << i));
+                                if g.bcast_members[p] == 0 {
+                                    g.bcast_armed[p] = 0;
+                                    g.bcast_writer[p * 2] = 0;
+                                    g.bcast_writer[p * 2 + 1] = 0;
+                                    g.bcast_wmask[p * 2] = 0;
+                                    g.bcast_wmask[p * 2 + 1] = 0;
+                                }
+                            }
+                        }
+                    }
+                    g.track[i] = T_OFF;
+                    g.my_pfx[i] = 0;
+                    g.broken_redir[i] = 0;   // via disableTracking (networking.c:2179
+                                             // -> redis@2c5cf6d tracking.c:77) — repair G0
+                    g.alive[i] = false;
+                    // TrackingTable IDs deliberately left stale (tracking.c:41-46);
+                    // redirect entries of other clients dangle (tracking.c:307-320)
+                }
+            }
+        }
+        // T14 pending_flush — ONLY the v7_late_flush mutant: the deferral drains
+        // at a later step instead of the writer's own afterCommand (design V7;
+        // the base flushes inline per server.c:4614-4619,2085-2089). This arm
+        // appends with no A7-style space guard: it runs only inside the v7 gate
+        // blocks (trkB scale), where the write/flush budgets make overflow
+        // unreachable, so no run is pruned or corrupted by the missing guard
+        // (review nit 9).
+        pending_flush => {
+            lock g = db {
+                if v7_late_flush && g.pending_n > 0 {
+                    let j: usize = g.pending_owner as usize;
+                    for pi in 0..2 {
+                        if pi < g.pending_n {
+                            let mval: u64 = g.pending[pi];
+                            let r: usize = g.redirect[j] as usize;
+                            if r != 0 {
+                                if !g.alive[r] {
+                                    g.broken_redir[j] = 1;
+                                    if j == 1 {
+                                        g.reply[j * 4 + g.reply_n[j]] = M_REDIR;
+                                        g.reply_n[j] += 1;
+                                    }
+                                } else if r == 1 || (g.sub_ch[r] | g.sub_pat[r]) != 0 {
+                                    g.reply[r * 4 + g.reply_n[r]] = mval;
+                                    g.reply_n[r] += 1;
+                                }
+                            } else if j == 1 {
+                                g.reply[j * 4 + g.reply_n[j]] = mval;
+                                g.reply_n[j] += 1;
+                            }
+                        }
+                    }
+                    g.pending = [0; 2];
+                    g.pending_n = 0;
+                }
+            }
+        }
+        }
+    }
+}
+
+// ---- the invariant ladder (design §5; declaration order = proof consumption order) --
+
+// L1 SubMirror (recon C1): the client-side and server-side subscription
+// registries agree — ch ∈ c->pubsub_channels ⟺ c ∈ channel's client dict
+// (joint update pubsub.c:472-507 vs joint unlink pubsub.c:522-547; patterns
+// 603-614 vs 623-644).
+invariant l1_sub_mirror:
+    forall j in 0..3 {
+        (forall c in 0..3 {
+            (((db.sub_ch[j] >> c) & 1) == 1) == (((db.chan_subs[c] >> j) & 1) == 1)
+        })
+        && (((db.sub_pat[j] & 1) == 1) == (((db.pat_subs[0] >> j) & 1) == 1))
+    };
+
+// L1b DeadHoldNoSubs (audit G0b): a freed client holds no subscriptions —
+// freeClient runs clearClientPubSubState (networking.c:2146-2159; mass unsub
+// notify=0 pubsub.c:656-677) and command dispatch never reaches a freed
+// client (the alive guard is the encoding of that, pubsub.c:472/603). The
+// audit showed losing the guard leaves a dead client subscribed with no claim
+// able to see it.
+invariant l1b_dead_hold_no_subs:
+    forall j in 0..3 { db.alive[j] || (db.sub_ch[j] == 0 && db.sub_pat[j] == 0) };
+
+// L2 PendingAfterReply (recon C8, refined per DF1): a self-path INV (bit 4,
+// note A15) is observable in the writer's FIFO only after the write command's
+// reply marker (the defer tracking.c:456-460 exists for exactly this; flush
+// tracking.c:474-498 driven by afterCommand server.c:4614-4619), and the
+// pending list is empty between steps (beforeSleep assert server.c:2085-2089).
+// Redirect-delivered INVs from OTHER clients' tracking entries may
+// legitimately precede the marker (tracking.c:462,307-330 — DF1). Self-INV
+// seqs non-decreasing is covered by l6_publish_fifo.
+invariant l2_pending_after_reply:
+    db.pending_n == 0
+    && forall j in 0..3 { l2_ok(db.reply, j, write_writer) };
+
+// L3 TrackAtMostOncePerWrite (recon C5): per write step, per client, at most
+// one INV append across the direct and deferred routes — a single pass over a
+// set of unique ids with mutually exclusive arms (tracking.c:428-467), then
+// consume (469-471). The BCAST route is disjoint by mode (redis@2c5cf6d
+// 440-445).
+invariant l3_track_at_most_once_per_write:
+    forall j in 0..3 { inv_appends[j] <= 1 };
+
+// L4 NoLoopSelf (recon C7, refined per DF3): exact-key — a write whose writer
+// is NOLOOP never issues an INV for the writer's own tracking entry
+// (tracking.c:449-452; issue-side form, because a NOLOOP writer can still
+// RECEIVE another client's redirect-delivered INV for its own write — DF3);
+// BCAST — no batch delivered to a BCAST_NOLOOP client containing a key whose
+// LAST writer in the cycle is the client itself (tracking.c:394, redis@2c5cf6d
+// 628-629).
+// Last-writer-wins exactly: an earlier self-write overwritten by another
+// writer in the same cycle MAY be delivered (recon I11) — l11 pins that this
+// is the source semantics.
+invariant l4_noloop_self:
+    !l4_bcast_bad
+    && (forall s in 1..5 {
+        !(s as u64 <= db.write_seq)
+            || !(write_noloop[s] == 1
+                && ((issued_mask[s] >> write_writer[s] as usize) & 1) == 1)
+    });
+
+// L5 RespRoute (recon C9): an invalidation is never silently dropped when a
+// route exists, never delivered when none does (RESP3 push tracking.c:337-339,
+// RESP2 pubsub redirect 340-343, designed drop 344-350 — goto done at 350),
+// and a dead redirect flips BROKEN_REDIR + notifies the original (RESP3)
+// instead of dropping silently (307-320). Note A14 on the flags. The second
+// conjunct is audit G4: the flag exists to notify — a RESP3 client with
+// BROKEN_REDIR set has the M_REDIR push queued (309-317; a RESP2 client is
+// notified of nothing by design, the resp>2 gate at 313, hence the j != 1
+// exemption). The push⇒flag direction is send-time only (DF4): l5b.
+invariant l5_resp_route:
+    !silent_drop && !deliver_without_route
+    && forall j in 0..3 {
+        (db.broken_redir[j] == 0 || db.redirect[j] != 0)
+        && (db.broken_redir[j] == 0 || j != 1 || contains(db.reply, j, M_REDIR))
+    };
+
+// L5b RedirPushHasBroken (DF4): a step that queues an M_REDIR push sets the
+// broken-redirect flag in that same step (tracking.c:309-317: the flag and the
+// RESP3 notification are one event). State-level agreement cannot outlive the
+// step — disableTracking/enableTracking clear the flag (tracking.c:77,210)
+// while the queued push stays in the reply buffer.
+transition l5b_redir_push_has_broken:
+    forall j in 0..3 {
+        !contains(db.reply, j, M_REDIR) || contains(old.db.reply, j, M_REDIR)
+            || db.broken_redir[j] == 1
+    };
+
+// L6 PublishFIFO (recon C4, refined per DF2): per client, MSG and PMSG seqs
+// are strictly increasing and INV seqs non-decreasing in FIFO order —
+// append-only FIFOs (pubsub.c:271-285) fed by one atomic step per
+// publish/write (recon §4.4); equal INV seqs arise only from redirect fan-in
+// (DF2).
+invariant l6_publish_fifo:
+    forall j in 0..3 { l6_ok(db.reply, j) };
+
+// L7 PublishAtMostOnce (recon C2): per publish, a client holds at most one MSG
+// per channel (plus at most one PMSG per matching held pattern) — single pass
+// over a client SET (pubsub.c:728-774).
+invariant l7_publish_at_most_once:
+    forall j in 0..3 { l7_ok(db.reply, j) };
+
+// L8 SubPublishAtomicity (recon C3): delivery is exactly the subscriber set at
+// publish-step time — a client whose sub-state change precedes the publish
+// step is delivered per that state: subscribed ⟺ exactly one append,
+// unsubscribed ⟺ none; no torn intermediate (snapshot at step pubsub.c:728;
+// recon I1-I2, §4.4). Stated as a step-pair claim over the publish step
+// itself (pub_evt = the published channel, seq = the new pub_count) so no
+// per-publish history ghosts inflate the state space; the MSG/PMSG values are
+// never in old.reply because the seq is fresh.
+transition l8_sub_publish_atomicity:
+    db.pub_count == old.db.pub_count
+        || forall j in 0..3 {
+            (contains(db.reply, j, M_MSG | (pub_evt << 3) | (db.pub_count << 6))
+                == (((old.db.chan_subs[pub_evt as usize] >> j) & 1) == 1))
+            && (contains(db.reply, j, M_PMSG | (pub_evt << 4) | (db.pub_count << 6))
+                == (if pub_evt == 0 { ((old.db.pat_subs[0] >> j) & 1) == 1 } else { false }))
+        };
+
+// L9 TrackNoMissWhileCached (recon C6, conditional): every client remembered
+// for k at write time that is alive, exact-key tracking, not NOLOOP-self, and
+// has a delivery route gets exactly one INV issued (direct tracking.c:462 or
+// deferred 456-460; the "once" half is l3). The consume half
+// (tracking.c:469-471) is by construction; l9b watches its effect.
+invariant l9_track_no_miss: !miss;
+
+// L9b (the consume's observable, design §5 L9 "and the entry is consumed"):
+// no client is issued two INVs for the same read generation — after a write
+// consumes TrackingTable[k] (tracking.c:469-471), only a re-read
+// (tracking.c:279-290) or a fresh tracking epoch re-arms the client. This is
+// what v4_no_consume breaks (design V4's "stale-cache ghost").
+invariant l9b_delivery_per_read: !stale_delivery;
+
+// L10 BcastPrefixIsolation (recon C10): batches reach only members of their
+// prefix and carry only keys armed under that prefix (prefix gate
+// tracking.c:384-387; per-prefix client set tracking.c:178-204,673-680).
+// Structural in the model (note A14); the flag watches the construction.
+invariant l10_bcast_prefix_isolation: !l10_bad;
+
+// L11 (design V5 pin): the source's BCAST NOLOOP filter is LAST-writer
+// (tracking.c:394, redis@2c5cf6d 628-629), not any-writer-in-cycle — a client
+// that wrote k earlier in the cycle but was overwritten DOES get the
+// invalidation (recon I11). The v5_bcast_anywriter mutant sets the divergence
+// witness.
+invariant l11_bcast_lastwriter_semantics: !v5_divergence;
+
+// L12 BcastNoMiss (audit G1): every batch a bcast_flush owes — prefix member
+// (redis@2c5cf6d tracking.c:673-680), key mask non-empty after the NOLOOP
+// filter (628-629; the empty-proto skip 642-644, guarded by if (proto) at 687,
+// is the only legal no-send), and a sendTrackingMessage route (337-350) — is
+// appended before the cycle reset (714-715). Counted per flush step: the guard
+// pass owes, the delivery pass pays.
+invariant l12_bcast_no_miss: bcast_expected == bcast_delivered;
+
+// L13 FlushNullComplete (audit G2): flushdb owes one NULL invalidation to
+// every tracking client (redis@2c5cf6d tracking.c:521-533) — the caller's own
+// via the pending defer (524-528), each other client's via its route — and the
+// owed count equals the delivered count (direct or via-pending) at step end.
+// The TrackingTable reclaim (534-545) is by construction.
+invariant l13_flush_null_complete: flush_expected == flush_delivered;
+
+// L14 MsgBeforePmsg (audit G3): intra-publish dispatch order is observable —
+// channel subscribers are appended first (pubsub.c:728-745), pattern
+// deliveries second (763-777), and the FIFOs are append-only (271-285).
+invariant l14_msg_before_pmsg:
+    forall j in 0..3 { msg_before_pmsg_ok(db.reply, j) };
+
+// L15 DeadFifoFrozen (audit G5): a freed client's reply FIFO never changes
+// again — lookupClientByID returning NULL is the only thing between a write
+// and a use-after-free append (networking.c:2596-2602; stale-ID skip
+// redis@2c5cf6d tracking.c:440-445; a dead redirect sets the flag instead of
+// appending, 307-320; the pubsub registries are cleaned at free, l1/l1b).
+transition l15_dead_fifo_frozen:
+    forall j in 0..3 {
+        old.db.alive[j] || (db.reply_n[j] == old.db.reply_n[j]
+            && forall s in 0..4 { db.reply[j * 4 + s] == old.db.reply[j * 4 + s] })
+    };
+
+// ---- expectations (design §6) -----------------------------------------------------
+
+expect [] => pass;
+expect [] model audit => pass;
+expect [] model pubonly => pass;
+expect [] model trkonly => pass;
+expect [v1_no_noloop_skip] => violates l4_noloop_self;
+    // V1: the writer receives its own INV (design §6)
+expect [v2_direct_self_inv] => violates l2_pending_after_reply;
+    // V2: the self-INV lands before the command reply marker (design §6)
+expect [v3_half_unsub] => violates l1_sub_mirror;
+    // V3: mirror asymmetry first; l8 falls to the same defect (design §6)
+expect [v4_no_consume] => violates l9b_delivery_per_read;
+    // V4: a second write re-issues an INV to a client that never re-read —
+    // design §6's "L3/L9-shape fails": L3 counts per-step appends (still 1),
+    // the observable break is the per-read-generation one pinned by l9b
+expect [v5_bcast_anywriter] => violates l11_bcast_lastwriter_semantics;
+    // V5: divergence probe — the mutant suppresses a delivery the source makes
+    // (recon I11), documenting that l4's filter is the C semantics
+expect [v6_resp2_deliver] => violates l5_resp_route;
+    // V6: delivering where tracking.c:347-353 drops by design (design §6)
+expect [v7_late_flush] => violates l2_pending_after_reply;
+    // V7: a non-empty pending list is observable between steps, breaking the
+    // beforeSleep emptiness contract (server.c:2085-2089) (design §6)
+expect [v8_silent_drop] => violates l5_resp_route;
+    // V8: a route-exists INV append is skipped; the l5 silent_drop flag must
+    // fire (audit G7 control)
+expect [v9_batch_leak] => violates l10_bcast_prefix_isolation;
+    // V9: unarmed keys leak into a delivered batch; the l10 flag must fire
+    // (audit G7 control)
+
+// Audit break accepts (audit G5 addendum): the A7 guards compute the exact
+// per-step append need; a mutation that TIGHTENS one only prunes reachable
+// states, and no safety claim can see lost reachability — the loss is
+// deliberate (note A7), not a defect.
+accept break_scheduler_bound_db: "the A7 reply-space/budget guards compute the exact per-step need; a tighter guard only prunes reachable states (note A7, audit G5 addendum)";
