@@ -1066,6 +1066,20 @@ lemma my_mirror_eq: forall a in 0..(MASTERS + REPLICAS) {
     my_mirror[a] == 0
     || (!node[a].at("start") && my_mirror[a] == node[a].my_epoch) };
 
+// Epoch bands (prove lane): fa_epoch is stamped from cur_epoch at election start
+// (4748-4749) and cur_epoch never retreats (L1's per-step fact), so fa_epoch <=
+// cur_epoch; my_epoch is written only from fa_epoch (promote 4766-4773) or
+// cur_epoch (collision 1833-1834, takeover 1758-1777), so my_epoch <= cur_epoch.
+// The transition claims need these bands in their inductive pre-state: without
+// them the envelope admits my_epoch > cur_epoch, under which the collision arm's
+// my_epoch = cur_epoch write reads as a decrease (EpochMonotone decline, ladder
+// log rung 3).
+lemma fa_epoch_le_cur: forall a in 0..(MASTERS + REPLICAS) {
+    node[a].at("start") || node[a].fa_epoch <= node[a].cur_epoch };
+
+lemma my_le_cur: forall a in 0..(MASTERS + REPLICAS) {
+    node[a].at("start") || node[a].my_epoch <= node[a].cur_epoch };
+
 // L1: epochs never decrease (adopt-max 3082-3089; bump-only writes 4748, 1764, 1832).
 // Over aux mirrors because a `transition` reads shared/aux only.
 transition EpochMonotone:
