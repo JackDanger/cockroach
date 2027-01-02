@@ -174,6 +174,12 @@
 //     one effective step; the split existed only as a judged mid-position
 //     where the prover lost the ns == next_incr_seq link and invented
 //     unreachable pre-states (aof-try-fdstate-1/2.log). Claims UNCHANGED.
+//     Follow-up in the same lane: the open arms clear their dead `ns` local
+//     after the last use, and CrashHere clears wk_incr_n/reap_new_incr/
+//     reap_new_base (all reassigned before any use after a boot — the reap
+//     context dies with the process), so no stale seq outlives the counter
+//     reload (aof-try-fdstate-3.log: stale-locals-vs-reloaded-counter junk
+//     is a real reachable configuration, not only a prover artifact).
 // D19 Audit-repair additions (repair lane, audit G1-G9): named model blocks
 //     `audit` (the engine's audit tier, docs/audit.md — sized under the
 //     400k break bound so break classes decide), `crashsmall`/`crash2`
@@ -1238,7 +1244,7 @@ machine aof daemon mailbox<Job> {
                             };
                             fsync_clock = LT1S;  // aof.c:1120
                         }
-                        let ns: u64 = fetch next_incr_seq += 1;  // note D20
+                        let mut ns: u64 = fetch next_incr_seq += 1;  // note D20
                         exists_incr[ns as usize] = 1;
                         incr_start[ns as usize] = master_off;  // tempIncAofStartReplOffset (aof.c:1085)
                         file_len[ns as usize] = 0;
@@ -1247,6 +1253,8 @@ machine aof daemon mailbox<Job> {
                         let fgc1: u64 = load crash_gen;
                         store file_synced[ns as usize] = fgc1 * 512 + fg1 * 64;
                         fd_seq = ns;
+                        ns = 0;  // note D20: dead local, cleared so no stale
+                        // seq outlives the counter it was taken from
                         aux { last_reap_ok = 0; }
                         cur_fsync_off = 0;  // aof.c:1126-1130
                         goto RewFork;
@@ -1260,7 +1268,7 @@ machine aof daemon mailbox<Job> {
                         wk_incr_n = mem_incr_n;
                         wk_hist_incr = mem_hist_incr;
                         wk_hist_base = mem_hist_base;
-                        let ns: u64 = fetch next_incr_seq += 1;  // note D20
+                        let mut ns: u64 = fetch next_incr_seq += 1;  // note D20
                         exists_incr[ns as usize] = 1;
                         incr_start[ns as usize] = master_off;
                         file_len[ns as usize] = 0;
@@ -1271,6 +1279,7 @@ machine aof daemon mailbox<Job> {
                         wk_incr[wk_incr_n] = ns;
                         wk_incr_n += 1;
                         reap_new_incr = ns;
+                        ns = 0;  // note D20 (dead-local clear)
                         goto RewOpenPersist;
                     }
                     }
@@ -1779,6 +1788,12 @@ machine aof daemon mailbox<Job> {
             store temp_base_ok = 0;
             store bio_status = 0;
             aux { last_reap_ok = 0; }
+            // note D20: the crash kills the in-flight reap/rotation context —
+            // these are reassigned before any use after a boot, so clearing
+            // them is observationally identical and retires their stale values
+            wk_incr_n = 0;
+            reap_new_incr = 0;
+            reap_new_base = 0;
             for i in 0..WAITERS {
                 w_active[i] = 0;
             }
@@ -1802,7 +1817,7 @@ machine aof daemon mailbox<Job> {
                 if mem_incr_n > 0 {
                     fd_seq = mem_incr[mem_incr_n - 1];
                 } else {
-                    let ns: u64 = fetch next_incr_seq += 1;  // note D20
+                    let mut ns: u64 = fetch next_incr_seq += 1;  // note D20
                     exists_incr[ns as usize] = 1;
                     incr_start[ns as usize] = cov;
                     file_len[ns as usize] = 0;
@@ -1813,6 +1828,7 @@ machine aof daemon mailbox<Job> {
                     mem_incr[0] = ns;
                     mem_incr_n = 1;
                     fd_seq = ns;
+                    ns = 0;  // note D20 (dead-local clear)
                     disk_base = mem_base;
                     disk_base_fork = mem_base_fork;
                     disk_incr = mem_incr;
