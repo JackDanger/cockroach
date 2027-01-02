@@ -22,20 +22,21 @@
 //
 // Transitions and their citations (recon §1-§6 verified each against the tree;
 // all cluster_legacy.c unless noted):
-//   election_tick      4735-4743 wait/expiry; 4665-4684 (re)schedule; 4687-4713 folded (A1)
+//   election_tick      4735-4743 wait/expiry; 4665-~4698 (re)schedule; 4703-4730 folded (A1)
 //   start_election     4622-4632 preconditions; 4746-4758 bump+request; 4256-4271 broadcast;
-//                      FORCEACK 4267-4268; hdr->configEpoch = master's 3886-3887
+//                      FORCEACK 4266-4269; hdr->configEpoch = master's 3886-3887
 //   grant_vote         4297-4402 (dispatch 3533-3535); adopt 3082-3089; deny stale 4315-4323;
-//                      once-per-epoch 4325-4331, set 4392; failed-master/FORCEACK 4335-4361;
+//                      once-per-epoch 4325-4331, set 4392; failed-master/FORCEACK 4333-4356;
 //                      slot-epoch guard 4371-4389; ACK 4395 -> 4275-4283
 //   tally_ack          3536-3548 — NO per-sender dedup at 3544 in redis (load-bearing, C2);
 //                      valkey dedups receiver-side (6204-6220), VK_DEDUP arm below (repair L2)
-//   promote            quorum 4594, 4761; configEpoch 4766-4773;
+//   promote            quorum 4596, 4761; configEpoch 4768-4773;
 //                      clusterFailoverReplaceYourMaster 4549-4570 (4556-4564); reset 4576
 //   handle_pingpong    header 3070-3113; election reset 3095-3108 (skip under mf 3098);
 //                      offset learn 3112-3113; mf offset learn 3116-3127;
 //                      slot update 3427-3428 -> 2441-2515 (import fence 2485, epoch guard
-//                      2491-2492, rebind 2515-2516, demote 2565-2576);
+//                      2491-2492, rebind 2514-2515, replica demote 2565-2576,
+//                      master self-demote 2555-2572 via clusterSetMaster 2570);
 //                      collision 3477-3479 -> 1825-1848
 //   cluster_failover   CLUSTER FAILOVER 6641-6695; MFSTART send 6693 -> 4286-4294;
 //                      FORCE 6688-6691; TAKEOVER 6680-6686 (variant)
@@ -49,11 +50,11 @@
 //   setslot_*          CLUSTER SETSLOT 6398-6549 (MIGRATING 6435-6448, IMPORTING 6450-6465,
 //                      STABLE 6467-6470, NODE 6472-6547)
 //   migrate_replica    clusterHandleSlaveMigration 4809-4895; gates 5241-5243
-//   mark/clear_failed  FAIL message arrival folded to a driver (3485-3505; tested 4337, 4625)
+//   mark/clear_failed  FAIL message arrival folded to a driver (3485-3505; tested 4337, 4623)
 //
 // Named abstractions (deviations from source, each with its reason):
 //  A1 Wall clock -> nondeterministic timer edges (design §0.1): rank delays 4671-4680,
-//     retry windows 4606-4610/4665/4741, re-vote rate limit 4363-4377, migration delay
+//     retry windows 4606-4610/4665/4741, re-vote rate limit 4356-4367, migration delay
 //     4885, MF timeout 4945-4950. Safety never depends on their values.
 //  A2 FAIL detection folded (design §0.2): gossip/PFAIL (recon §7.2) becomes a
 //     nondeterministic per-(viewer, subject) peer_failed driver. A node never marks
@@ -66,7 +67,12 @@
 //     and migration candidacy (4841-4860, folded: any eligible candidate).
 //  A6 Duplicating mailbox kept and load-bearing (design §0.6): the receiver counts
 //     ACKs without dedup (3541-3547); the voter's once-per-epoch gate (4325, 4392) is
-//     what must save it. C2/C2' probe exactly this.
+//     what must save it. C2/C2' probe exactly this. Redis's tally gate has no
+//     failover_auth_sent test (3536-3548: a slot-serving master sender with
+//     senderCurrentEpoch >= failover_auth_epoch suffices); valkey added exactly that
+//     check (6208-6210). The model requires fa_sent in both arms — equivalent in
+//     reachable effect: a count accumulated outside an attempt is zeroed at
+//     reschedule (4667-4668) and promotion requires fa_sent anyway (repair, review m5).
 //  A7 Single-flight election throttle (design §0.7): fa_sent bounds AUTH_REQUESTs to
 //     one per attempt per replica (4747-4754).
 //  A8 Ping throttle: a node re-sends PingPong only when the advertised content
@@ -77,8 +83,12 @@
 //     are master 0's slice of the 16384-slot space; masters 1.. serve unmodeled slots.
 //     Vote eligibility (4309 numslots > 0) is therefore `owns a modeled slot || id >= 1`.
 //     Without this, at SLOTS=1 master 1 could never vote and no election would exist
-//     to check. Symmetrically, start_election's master-serves-slots gate (4628) is
-//     `owns a modeled slot || master id >= 1`.
+//     to check. Symmetrically, start_election's master-serves-slots gate (4624) is
+//     `owns a modeled slot || master id >= 1`. The bus-driven master self-demote
+//     (2555-2572, clusterSetMaster at 2570; repair, review M1) and the SETSLOT-NODE
+//     admin demote (6505-6518) are modeled for master 0 only — the only master that
+//     can reach zero modeled slots; masters 1.. keep their unmodeled slots and stay
+//     masters.
 // A10 ACK sender eligibility (3541: master serving slots) enforced at send time:
 //     AuthAck is only ever sent by grant_vote, which requires 4309. The receiver-side
 //     re-check is folded (a demoted ex-master's stale ACK is the one lost case; noted).
@@ -112,15 +122,23 @@
 //     carries the paused offset, lossy/duplicating covers multiplicity), and
 //     admin SETSLOT (the fence claims are exercised in the MF=0 `fence` model,
 //     where nothing is pruned). Handlers are unaffected: a paused master still
-//     receives and votes (FORCEACK path 4335-4361).
-//     Consequence: paused => role == MASTER (demote-while-paused is pruned).
+//     receives and votes (FORCEACK path 4333-4356).
+//     Consequence: the ADMIN demote (6505-6518, A18-gated) is pruned while paused;
+//     the BUS demote handlers (replica 2565-2576, master self-demote 2555-2572) are
+//     not — a paused master 0 can still be demoted by a pong (handlers unaffected by
+//     the prune). master_write is additionally offered inside the paused branch,
+//     disabled by its own !paused guard, so the write-pause guard stays live code an
+//     audit break can reach (audit G1) without offering fair avoidance.
 // A18 SETSLOT runs only in the `fence` model (FENCE param): the design assigns
 //     C6/C7 to that variant (§5), and the four admin branches' choose fan-out
 //     (~34 state-changing moves per master per state) starved the election chain
 //     in the default model (1M states, no grant reached). The bus-side writers
-//     of the fence claims (rebind 2515-2516, guard 2491-2492) stay enabled in
+//     of the fence claims (rebind 2514-2515, guard 2491-2492) stay enabled in
 //     every model. mark_failed/clear_failed are one toggle driver (same states,
-//     half the branches).
+//     half the branches). The MIGRATING/IMPORTING "Target node is not a master"
+//     refusals (6444-6447, 6459-6462) are folded: the model accepts any node id as
+//     target — over-approximation, the safe direction for the fence claims (repair,
+//     review m3).
 // A19 Replicas do not send PingPong. Their header fields reach no claim path:
 //     membership is static so every node's peer_slaveof starts correct (3873-3875
 //     propagation is a no-op until a migration, and the post-migration election
@@ -150,9 +168,11 @@
 //     plain's refusal when the master is failed or unlinked without FORCE
 //     (6663-6669); the bus-demotion cluster_allow_replica_migration and
 //     "newmaster took curmaster's slot in this message" conditions (2565-2567);
-//     SETSLOT-NODE demote's allow_replica_migration (6501); start_election's
-//     cluster_slave_no_failover (4627); migrate_replica's cluster->state ==
-//     CLUSTER_OK gate (4816). All hold under default config / steady state;
+//     SETSLOT-NODE demote's allow_replica_migration (6508); start_election's
+//     cluster_slave_no_failover (4624); migrate_replica's cluster->state ==
+//     CLUSTER_OK gate (4816); migrate_replica's CLUSTER_MODULE_FLAG_NO_FAILOVER
+//     check (4888) and the clusterCron callsite's cluster_allow_replica_migration
+//     (5242) (repair, review m4). All hold under default config / steady state;
 //     every fold only ADMITS moves the source would refuse (over-approximation,
 //     sound for safety; B1/B2 traces do not depend on them).
 //
@@ -209,8 +229,8 @@
 //     FAILOVER_AUTH_ACK without per-sender dedup (cluster_legacy.c:3541-3547);
 //     the once-per-epoch guarantee is voter-side only (4325-4331, set 4392).
 //     The duplicating bus delivers one voter's single epoch-e ACK twice and
-//     fa_count reaches quorum (4594) from ONE distinct grant — trace: the old
-//     master grants under FORCEACK (4267-4268/4335-4361), the ACK arrives as
+//     fa_count reaches quorum (4596) from ONE distinct grant — trace: the old
+//     master grants under FORCEACK (4266-4269/4333-4356), the ACK arrives as
 //     two copies, fa_count 2 = q with granted[m][e] for one m only. Deployment
 //     note: the real bus is TCP per link — no duplication, and no app-level
 //     retransmit after reconnect (clusterSendFailoverAuth sends once,
@@ -262,7 +282,7 @@
 //   cd ~/danger && nice -n 10 DANGER_PROVE_WORK=1000000000 ./target/release/danger prove \
 //     /home/termag/termag/projects/redis/danger/redis_failover.dg --only VoteOncePerEpoch
 
-param MASTERS: usize = 2;    // voting masters; quorum = MASTERS/2 + 1 (4594)
+param MASTERS: usize = 2;    // voting masters; quorum = MASTERS/2 + 1 (4596)
 param REPLICAS: usize = 2;   // replicas of master 0 at init
 param SLOTS: usize = 1;      // modeled slots, all owned by master 0 at init
 param EPOCH_CAP: u64 = 2;    // max epoch any node may reach
@@ -296,7 +316,7 @@ const REPLICA: u64 = 1;  // CLUSTER_NODE_SLAVE
 #[derive(Clone, Copy)]
 enum Msg {
     AuthReq  { cur_epoch: u64, cfg_epoch: u64, from_id: u64, slots_bm: u64, force: bool },
-    // 4256-4271; header fields cluster_legacy.h:224-260; FORCEACK 4267-4268
+    // 4256-4271; header fields cluster_legacy.h:224-260; FORCEACK 4266-4269
     AuthAck  { cur_epoch: u64, from_id: u64 },   // 4275-4283; counted 3541-3547
     MFStart  { from_id: u64 },                   // 4286-4294; handled 3549-3570 (A12)
     PingPong { cur_epoch: u64, cfg_epoch: u64, from_id: u64, slaveof: u64,
@@ -317,7 +337,7 @@ param VK_DEDUP: u64 = 1;      // 1 = valkey receiver-side ACK dedup (tally_ack 6
                               //     (kept for provenance; expect line B1-b below)
 aux grant_cfg: [[u64; 4]; 4] = [[0; 4]; 4];      // requestConfigEpoch seen at grant (4371-4389)
 aux grant_loser: [[u64; 4]; 4] = [[0; 4]; 4];    // voter's peer_epoch[loser] at grant
-aux promoted_epoch: [u64; 4] = [0; 4];           // election epoch of each node's promotion (4766-4773)
+aux promoted_epoch: [u64; 4] = [0; 4];           // election epoch of each node's promotion (4768-4773)
 aux loser_epoch: [u64; 4] = [0; 4];              // winner's peer_epoch[loser] at promotion
 // mirrors so the `transition` claims can see machine locals (transitions read shared/aux only):
 aux cur_mirror: [u64; 4] = [0; 4];
@@ -333,7 +353,7 @@ aux paused_offset_mirror: [u64; 4] = [0; 4]; // offset+1 advertised under PAUSED
 aux import_fence_broken: bool = false;   // would be set by a bus rebind under importing (2485)
 aux epoch_regress_broken: bool = false;  // would be set by a non-increasing bus rebind (2491-2492)
 aux takeover_epoch: [u64; 4] = [0; 4];         // TAKEOVER promotion epoch (6680-6686); exempt from C1/C3 (1755-1757; repair M2)
-aux grant_failed_or_force: [[bool; 4]; 4] = [[false; 4]; 4]; // failed-master || FORCEACK evaluation at grant (4335-4361; audit G3)
+aux grant_failed_or_force: [[bool; 4]; 4] = [[false; 4]; 4]; // failed-master || FORCEACK evaluation at grant (4333-4356; audit G3)
 aux grant_slots_fresh: [[bool; 4]; 4] = [[false; 4]; 4];     // slot-epoch guard evaluation at grant (4371-4389; audit G3)
 aux collision_cfg: [u64; 4] = [0; 4];          // colliding peer's advertised cfg at our bump (1832-1834; audit G5)
 aux collision_dir_broken: bool = false;        // would be set by a bump at sender id <= ours (1828-1830, D1; audit G5)
@@ -342,7 +362,7 @@ aux mfstart_bypass: bool = false;              // would be set by a pause withou
 machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy, duplicating) {
     // ---- cluster-node view (design §2.1) ---------------------------------------------------
     var role: u64 = if n < MASTERS { MASTER } else { REPLICA };   // flags field h:303 (MASTER define h:59)
-    var slaveof: u64 = if n < MASTERS { 0 } else { 1 };           // 0 = none, else id+1 (h:307-311)
+    var slaveof: u64 = if n < MASTERS { 0 } else { 1 };           // 0 = none, else id+1 (h:311)
     var cur_epoch: u64 = 0;       // clusterState.currentEpoch (h:337)
     var my_epoch: u64 = 0;        // clusterNode.configEpoch of myself (h:304)
     var peer_epoch: [u64; 4] = [0; 4];     // view of each peer's configEpoch (3086-3089)
@@ -400,7 +420,7 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                         if last_vote_epoch != cur_epoch {  // once per epoch 4325-4331
                             let m: u64 = peer_slaveof[cand];  // candidate's master in our view
                             if m >= 1 && m <= MASTERS as u64 {
-                                // candidate a replica of a FAILED master, unless FORCEACK (4335-4361)
+                                // candidate a replica of a FAILED master, unless FORCEACK (4333-4356)
                                 if peer_failed[(m - 1) as usize] || force {
                                     // slot-epoch guard 4371-4389: deny if any claimed slot is
                                     // owned by a higher configEpoch than the request's.
@@ -539,7 +559,7 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                     peer_epoch[s] = pp_cfg;
                     // election reset 3095-3108 (skipped during manual failover, 3098)
                     if pp_slaveof == 0 && fa_sent && !mf_end_armed && pp_cfg >= fa_epoch {
-                        // failover_auth_time = 0: retry promptly (3108; arm folded, A1)
+                        // failover_auth_time = 0: retry promptly (3102; arm folded, A1)
                         fa_sent = false;
                         fa_count = 0;
                     }
@@ -584,7 +604,7 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                             {
                                 // last-epoch guard 2491-2492 reads slots[j]->configEpoch LIVE
                                 // (same node-object field as 4375; A22, repair M1);
-                                // rebind 2515-2516 (del+add)
+                                // rebind 2514-2515 (del+add)
                                 aux {
                                     if importing[j] != 0 {
                                         import_fence_broken = true;   // fence bypassed (C6)
@@ -613,6 +633,25 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                                             slaveof_writer[n] = 2;
                                         }
                                     }
+                                } else if role == MASTER && n == 0 {
+                                    // curmaster == myself lost its last slot in this message
+                                    // to a higher-epoch claimant: demote to a replica of the
+                                    // sender (2555-2572, comment 2559-2561; clusterSetMaster
+                                    // at 2570). Repair, review M1. Scoped by A9: only
+                                    // master 0 can reach zero modeled slots; masters 1..
+                                    // keep their unmodeled slots and stay masters.
+                                    let mut owns: bool = false;
+                                    for k in 0..SLOTS {
+                                        if slot_owner[k] == (n + 1) as u64 { owns = true; }
+                                    }
+                                    if !owns {
+                                        role = REPLICA;
+                                        slaveof = from_id;
+                                        aux {
+                                            slaveof_mirror[n] = slaveof;
+                                            slaveof_writer[n] = 2;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -622,7 +661,7 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                 if role == REPLICA && mf_end_armed && slaveof != 0 && from_id == slaveof
                     && pp_paused && mf_master_offset == 0
                 {
-                    mf_master_offset = pp_offset + 1;   // 0 = unknown (source: -1, 3121)
+                    mf_master_offset = pp_offset + 1;   // 0 = unknown (source: -1, 3120)
                 }
             }
         }
@@ -654,6 +693,17 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                         paused = false;
                         aux { paused_offset_mirror[n] = 0; }
                     }
+                    master_write_paused => {
+                        // The write guard as LIVE code (audit G1): offered inside the
+                        // paused branch so an audit break that drops `!paused` admits the
+                        // write and falsifies WritePauseEnforcement. As written the guard
+                        // is false while paused, so this arm never fires and offers no
+                        // fair avoidance (A17 intact). 3560-3562 write set;
+                        // networking.c:5838-5851; offset fill 3891-3894.
+                        if role == MASTER && !paused && offset < OFFSET_CAP {
+                            offset += 1;
+                        }
+                    }
                 }
             } else {
             choose {
@@ -684,7 +734,7 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                             if slot_owner[j] == slaveof { master_serves = true; }
                         }
                         if (peer_failed[(slaveof - 1) as usize] || manual) && master_serves {
-                            // 4625, 4628
+                            // 4623, 4624
                             cur_epoch += 1;         // 4748
                             aux { cur_mirror[n] = cur_epoch; }
                             fa_epoch = cur_epoch;   // 4749
@@ -699,7 +749,7 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                                 if p != n {
                                     send to node[p]: Msg::AuthReq {
                                         cur_epoch, cfg_epoch: cfg, from_id: (n + 1) as u64,
-                                        slots_bm: bm, force: mf_end_armed,   // FORCEACK 4267-4268
+                                        slots_bm: bm, force: mf_end_armed,   // FORCEACK 4266-4269
                                     };
                                 }
                             }
@@ -709,12 +759,12 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                     }
                 }
                 promote => {
-                    // quorum check 4594/4761 + clusterFailoverReplaceYourMaster 4549-4570
+                    // quorum check 4596/4761 + clusterFailoverReplaceYourMaster 4549-4570
                     if role == REPLICA && fa_sent && slaveof != 0
                         && fa_count >= (MASTERS as u64) / 2 + 1
                     {
                         if my_epoch < fa_epoch {
-                            my_epoch = fa_epoch;   // 4766-4773
+                            my_epoch = fa_epoch;   // 4768-4773
                             aux { my_mirror[n] = my_epoch; }
                         }
                         let m: u64 = slaveof;
@@ -873,7 +923,7 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                 flip_failed => {
                     // FAIL message arrival / flag clear at this viewer, one toggle
                     // driver (A18; folded gossip, A2; set by FAIL msg 3485-3505,
-                    // tested 4337 and 4625). Masters flip masters only (A20).
+                    // tested 4337 and 4623). Masters flip masters only (A20).
                     let s: usize = if role == MASTER {
                         choose(0..MASTERS)
                     } else {
@@ -953,17 +1003,17 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                         if !(slot_owner[j] == (n + 1) as u64 && t != n && has_keys) {
                             // not refused by 6481-6488
                             if !has_keys {
-                                migrating[j] = 0;   // 6490-6492
+                                migrating[j] = 0;   // 6495-6497
                             }
                             if slot_owner[j] == (n + 1) as u64 && t != n {
-                                // giving the slot away, keyless: del+add 6495-6496
+                                // giving the slot away, keyless: del+add 6500-6501
                                 slot_owner[j] = (t + 1) as u64;
                                 slot_epoch[j] = peer_epoch[t];
                                 aux {
                                     slot_owner_mirror[n][j] = slot_owner[j];
                                     slot_epoch_mirror[n][j] = slot_epoch[j];
                                 }
-                                // gave away my last slot: demote to replica of t (6498-6512);
+                                // gave away my last slot: demote to replica of t (6505-6518);
                                 // masters 1.. keep their unmodeled slots (A9) and stay masters
                                 let mut owns: bool = false;
                                 for k in 0..SLOTS {
@@ -977,8 +1027,19 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                                         slaveof_writer[n] = 3;
                                     }
                                 }
+                            } else if t != n {
+                                // third-party rebind (6500-6501): the source's
+                                // clusterDelSlot/clusterAddSlot is unconditional — an
+                                // admin may bind a slot that was never mine to a third
+                                // node (repair, review M2)
+                                slot_owner[j] = (t + 1) as u64;
+                                slot_epoch[j] = peer_epoch[t];
+                                aux {
+                                    slot_owner_mirror[n][j] = slot_owner[j];
+                                    slot_epoch_mirror[n][j] = slot_epoch[j];
+                                }
                             } else if t == n && importing[j] != 0 {
-                                // self-assignment closes the importing fence (6519-6542)
+                                // self-assignment closes the importing fence (6523-6542)
                                 if TAKEOVER == 1 && cur_epoch < EPOCH_CAP {
                                     // bump without consensus 6533 -> 1758-1777 (D4)
                                     cur_epoch += 1;
@@ -988,7 +1049,7 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                                         my_mirror[n] = my_epoch;
                                     }
                                 }
-                                slot_owner[j] = (n + 1) as u64;   // 6495-6496
+                                slot_owner[j] = (n + 1) as u64;   // 6500-6501
                                 slot_epoch[j] = my_epoch;
                                 importing[j] = 0;                 // 6537
                                 aux {
@@ -1027,7 +1088,7 @@ machine node[n in 0..(MASTERS + REPLICAS)] daemon mailbox<Msg>(unordered, lossy,
                                     if slot_owner[j] == (t + 1) as u64 { serves = true; }
                                 }
                                 if orphaned && serves {
-                                    slaveof = (t + 1) as u64;   // clusterSetMaster 4890
+                                    slaveof = (t + 1) as u64;   // clusterSetMaster 4891
                                     aux {
                                         slaveof_mirror[n] = slaveof;
                                         slaveof_writer[n] = 1;
@@ -1068,7 +1129,7 @@ lemma my_mirror_eq: forall a in 0..(MASTERS + REPLICAS) {
 
 // Epoch bands (prove lane): fa_epoch is stamped from cur_epoch at election start
 // (4748-4749) and cur_epoch never retreats (L1's per-step fact), so fa_epoch <=
-// cur_epoch; my_epoch is written only from fa_epoch (promote 4766-4773) or
+// cur_epoch; my_epoch is written only from fa_epoch (promote 4768-4773) or
 // cur_epoch (collision 1833-1834, takeover 1758-1777), so my_epoch <= cur_epoch.
 // The transition claims need these bands in their inductive pre-state: without
 // them the envelope admits my_epoch > cur_epoch, under which the collision arm's
@@ -1173,7 +1234,7 @@ invariant AuthCountIntegrityPrime:
     };
 
 // C3: a promoted replica's epoch exceeds the losing master's configEpoch as known
-// to every voter that granted (design §4.9; 4766-4773, 4371-4389, 3082-3089).
+// to every voter that granted (design §4.9; 4768-4773, 4371-4389, 3082-3089).
 invariant WinnerEpoch:
     forall r in 0..(MASTERS + REPLICAS) {
         forall m in 0..MASTERS {
@@ -1183,7 +1244,7 @@ invariant WinnerEpoch:
     };
 
 // C1: at most one promotion per election epoch (design §4.10; quorum
-// intersection 4594/4761 over L2 and C2'). Scoped to ELECTION-based promotion
+// intersection 4596/4761 over L2 and C2'). Scoped to ELECTION-based promotion
 // (repair M2): CLUSTER FAILOVER TAKEOVER bumps configEpoch without consensus,
 // which "may violate the 'last failover wins' rule, so should only be used with
 // care" (1755-1757) — takeover promotions record takeover_epoch instead and are
@@ -1196,7 +1257,7 @@ invariant ElectionSafe:
         }
     };
 
-// C8: migration guard conformance (4823-4827, 4841-4863, 4890): slaveof changed by
+// C8: migration guard conformance (4823-4827, 4841-4863, 4891): slaveof changed by
 // migrate_replica (writer 1) only with barrier + orphaned + serving all true.
 invariant MigrationSafety:
     forall r in 0..(MASTERS + REPLICAS) {
@@ -1216,7 +1277,7 @@ invariant WritePauseEnforcement:
     };
 
 // G3a: a grant requires the candidate's master FAILED in the voter's view, or
-// FORCEACK (4335-4361). The aux records the evaluation at grant, computed from
+// FORCEACK (4333-4356). The aux records the evaluation at grant, computed from
 // state, so a dropped `nodeFailed(master) || force_ack` test breaks this.
 invariant GrantRequiresFailure:
     forall m in 0..MASTERS {
@@ -1264,7 +1325,7 @@ invariant CollisionBumpCovers:
 invariant CollisionDirection: !collision_dir_broken;
 
 // G6: admin close of an import is symmetric in this node's own tables
-// (6519-6542 vs 6467-6470): never owning j while still importing it — an owner
+// (6523-6542 vs 6467-6470): never owning j while still importing it — an owner
 // still importing j is exactly the stuck mid-move state. Fence-model claim
 // (A18); vacuous where FENCE=0.
 invariant ImportCloseConsistent:
@@ -1333,6 +1394,12 @@ invariant MFStartSenderChecked: !mfstart_bypass;
 //   B1 reproduction (regression check for the L4-generalized C2 sum + M1 guard):
 //     smoke_mf [vk_dedup0], AuthCountIntegrity BROKEN at 506,940 states — identical to
 //     the pre-repair record.
+//   Repair round 2 (review REQUEST-CHANGES, audit G1): modeled the bus-driven master
+//     self-demote (2555-2572; review M1), the SETSLOT NODE unconditional third-party
+//     rebind (6500-6501; review M2), moved master_write's !paused guard into the
+//     paused branch as live code (audit G1), folded-and-named the MIGRATING/IMPORTING
+//     master-target refusals (6444-6447/6459-6462; review m3), extended A23 (4888,
+//     5242; m4), A6 tally-gate precision (m5), and corrected every nit citation.
 //   Trigger probes (/tmp/failover-probe.dg, diagnostic-only twin):
 //     pause entered <= 20k states (default); grant reached <= 5k states (smoke_mf);
 //     importing set <= 20k (fence); promotion edge <= 20k (takeover); promotion and
