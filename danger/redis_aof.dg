@@ -287,7 +287,7 @@
 // Expected-fail controls (design §5): v_buf => BufCoverage, v_skiplast =>
 // SwitchAtomicity, v_rename => CrashConsistency, v_drain => PendingMonotone.
 // Expected-fail ledger rows (real behavior at the pin): always2 => B1
-// (PendingBound/PendingMonotone/RegressBounded), failbio => B2
+// (PendingBound/PendingMonotone), failbio => B2
 // (JustifiedDurable/AofSafety), every crash tier => B3 (CrashAckSurvives),
 // crash2/prove4 => the D12 fold window (BootSucceeds).
 //
@@ -440,6 +440,8 @@ aux crash_mid_switch: u64 = 0;    // audit G7 witness: crash inside the done-han
                                   // switch sequence (aof.c:4096-4108, 4112-4138)
 aux stop_flush_failed: u64 = 0;   // audit G7 witness: stop's forced flush failed to
                                   // write (the O2 window, aof.c:1284-1306)
+aux booting_x: u64 = 0;           // aux mirror of aof.booting (transition claims may
+                                  // read only shared/aux state) — same-step writes
 
 // Is seq s listed in a manifest's incr array? (aofManifestReferencesFile, aof.c:903-922)
 fn listed(incr: [u64; 4], n: usize, s: u64) -> u64 {
@@ -956,15 +958,17 @@ machine aof daemon mailbox<Job> {
                         // (aof.c:1285-1289), and the model injects no stop-path fsync
                         // failure — repair L4 accepted with this reason
                         store fsynced = -1;        // aof.c:1302
-                        aux { epoch += 1; }        // legitimate reset (design L2)
-                        let cg6: u64 = load crash_gen;
-                        store pending = cg6 * 64;  // aof.c:1303
-                        aux { epoch += 1; }
-                        aux {  // legitimate reset: the watermark restarts at OFF
+                        aux {  // legitimate reset (design L2): the watermark
+                            // restarts at OFF — floor BEFORE the pending
+                            // store, so mid-reset states never dip under it
+                            epoch += 1;
                             last_published = 0;
                             regressed_seen = 0;
                             floor_off = 0;
                         }
+                        let cg6: u64 = load crash_gen;
+                        store pending = cg6 * 64;  // aof.c:1303
+                        aux { epoch += 1; }
                         if child_active == 1 {
                             // killAppendOnlyChild: SIGUSR1 + blocking waitpid +
                             // temp cleanup (aof.c:1262-1277, called at aof.c:1304)
@@ -1699,6 +1703,7 @@ machine aof daemon mailbox<Job> {
     state CrashHere {
         else => {
             booting = 1;
+            aux { booting_x = 1; }
             fetch crash_gen += 1;
             let cg7: u64 = load crash_gen;
             store pending = cg7 * 64;
@@ -1815,6 +1820,7 @@ machine aof daemon mailbox<Job> {
                 }
             }
             booting = 0;
+            aux { booting_x = 0; }
             goto Loop;
         }
     }
@@ -2105,13 +2111,18 @@ transition CrashAckSurvives: justified >= old.justified;
 // outstanding, so a dip is bounded by work the worker republishes in order —
 // a bug that made the regression permanent, or one that published below
 // every outstanding job (a zeroing, a garbage offset), breaks this. Holds
-// everywhere, including always2 and vdrain2 (the first formulation —
-// regression <= the un-fsynced span of the current fd — was falsified by
-// both: a stale job can outlive the submit that advanced cur_fsync_off, so
-// the true floor is the outstanding-job offset, not the fsync frontier).
-// The self-heal is the b1_healed cover
-invariant RegressBounded:
-    aof.booting == 1 || pending % 64 >= floor_off;
+// everywhere, including always2 and vdrain2. (First cut, the invariant
+// `pending >= floor_off`, was falsified at 20k states: floor_off tracks
+// OUTSTANDING job offsets, which legitimately exceed the last publish —
+// the floor constrains the NEXT publish, so this is a transition claim.
+// Second cut, regression <= the un-fsynced span of the current fd, was
+// falsified by always2 and vdrain2 alike: a stale job can outlive the
+// submit that advanced cur_fsync_off. The publish-time floor is the form
+// that survives.) The self-heal is the b1_healed cover
+transition RegressBounded:
+    booting_x == 1
+        || pending == old.pending
+        || pending % 64 >= old.floor_off;
 
 // L12 (audit G8): the process exits (aof.c:1599 write error, aof.c:1653
 // fsync error — both inside flushAppendOnlyFile, both ALWAYS-only) only on
