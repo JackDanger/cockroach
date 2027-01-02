@@ -166,6 +166,14 @@
 //     fsynced/acks of their own moment (D15), so the reply-truthfulness
 //     claims carry the same weight; the multi-waiter scan's atomicity was
 //     never claim-tested.
+// D20 Prove-shape refinement (prove lane, fact iteration on FdStateAgree):
+//     the four seq-counter bumps (`let ns = load next_incr_seq; store
+//     next_incr_seq = ns + 1` ×3, same for next_base_seq ×1) are single
+//     `fetch +=` operations. Identical state spaces: only the `aof` machine
+//     ever touches the seq counters, so the load and the store were already
+//     one effective step; the split existed only as a judged mid-position
+//     where the prover lost the ns == next_incr_seq link and invented
+//     unreachable pre-states (aof-try-fdstate-1/2.log). Claims UNCHANGED.
 // D19 Audit-repair additions (repair lane, audit G1-G9): named model blocks
 //     `audit` (the engine's audit tier, docs/audit.md — sized under the
 //     400k break bound so break classes decide), `crashsmall`/`crash2`
@@ -1230,8 +1238,7 @@ machine aof daemon mailbox<Job> {
                             };
                             fsync_clock = LT1S;  // aof.c:1120
                         }
-                        let ns: u64 = load next_incr_seq;
-                        store next_incr_seq = ns + 1;
+                        let ns: u64 = fetch next_incr_seq += 1;  // note D20
                         exists_incr[ns as usize] = 1;
                         incr_start[ns as usize] = master_off;  // tempIncAofStartReplOffset (aof.c:1085)
                         file_len[ns as usize] = 0;
@@ -1253,8 +1260,7 @@ machine aof daemon mailbox<Job> {
                         wk_incr_n = mem_incr_n;
                         wk_hist_incr = mem_hist_incr;
                         wk_hist_base = mem_hist_base;
-                        let ns: u64 = load next_incr_seq;
-                        store next_incr_seq = ns + 1;
+                        let ns: u64 = fetch next_incr_seq += 1;  // note D20
                         exists_incr[ns as usize] = 1;
                         incr_start[ns as usize] = master_off;
                         file_len[ns as usize] = 0;
@@ -1443,8 +1449,7 @@ machine aof daemon mailbox<Job> {
                 cont => {
                     // the name (and its seq) is consumed before the rename
                     // attempt (aof.c:458-459)
-                    let nb: u64 = load next_base_seq;
-                    store next_base_seq = nb + 1;
+                    let nb: u64 = fetch next_base_seq += 1;  // note D20
                     let base_ren_fail: bool = inj_rename_fail == 0 && choose(0..2) == 1;
                     if base_ren_fail {
                         inj_rename_fail = 1;
@@ -1797,8 +1802,7 @@ machine aof daemon mailbox<Job> {
                 if mem_incr_n > 0 {
                     fd_seq = mem_incr[mem_incr_n - 1];
                 } else {
-                    let ns: u64 = load next_incr_seq;
-                    store next_incr_seq = ns + 1;
+                    let ns: u64 = fetch next_incr_seq += 1;  // note D20
                     exists_incr[ns as usize] = 1;
                     incr_start[ns as usize] = cov;
                     file_len[ns as usize] = 0;
