@@ -700,6 +700,15 @@ invariant l5_bc_wellformed by ():
             && (!s.bc_reply_fired[c] || s.bc_stage[c] == ST_FREED)
             && (!s.bc_timeout_fired[c]
                 || (s.bc_stage[c] != ST_IDLE && s.bc_stage[c] != ST_BLOCKED))
+            // proof-strengthening (prove lane, l10 stuck-state class): a queued
+            // bc is undrained — the enqueue fires only for BLOCKED (or
+            // GONE_QUEUED after a timeout/disconnect) bcs
+            // (moduleUnblockClientByHandle on a drained bc is the omitted
+            // double-RM_UnblockClient contract violation, module.c:9132),
+            // and the only move to FREED is the drain, which dequeues
+            // (module.c:9229, 9311-9313)
+            && (!s.bc_queued[c]
+                || (s.bc_stage[c] == ST_BLOCKED || s.bc_stage[c] == ST_GONE_QUEUED))
     };
 
 // L6 (BC-TimeoutXorReply): never both callbacks for the same client — the
