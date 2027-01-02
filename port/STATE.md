@@ -1,11 +1,11 @@
-# Port state (pilot snapshot 2027-01-02T07:58:31Z)
+# Port state (pilot snapshot 2027-01-02T08:09:02Z)
 
 | subsystem | model | strongest tier | review | audit |
 |---|---|---|---|---|
 | replication | redis_replication.dg | PROVE-BLOCKED | APPROVE-WITH-NITS | — |
 | aof | redis_aof.dg | — | REQUEST-CHANGES | — |
 | cluster_bus | redis_cluster_bus.dg | PROVE-BLOCKED | APPROVE-WITH-NITS | — |
-| failover | redis_failover.dg | — | REQUEST-CHANGES | — |
+| failover | redis_failover.dg | PROVE-COMPLETE | REQUEST-CHANGES | — |
 | sentinel | redis_sentinel.dg | — | APPROVE-WITH-NITS | — |
 | bio | redis_bio.dg | — | APPROVE-WITH-NITS | — |
 | iothreads | redis_iothreads.dg | — | REQUEST-CHANGES | — |
@@ -18,4 +18,4 @@
 | module_gil | redis_module_gil.dg | PROVE-COMPLETE | APPROVE-WITH-NITS | — |
 | kvrehash | redis_kvrehash.dg | — | APPROVE-WITH-NITS | — |
 
-fleet: 6 chains; load: 15.07 15.78 13.62
+fleet: 6 chains; load: 12.90 13.57 13.52
