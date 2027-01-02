@@ -180,6 +180,17 @@
 //     context dies with the process), so no stale seq outlives the counter
 //     reload (aof-try-fdstate-3.log: stale-locals-vs-reloaded-counter junk
 //     is a real reachable configuration, not only a prover artifact).
+//     And the startAppendOnly handler window gets its own aof_state value
+//     WAIT_ST (=3): the C value is AOF_WAIT_REWRITE the whole time
+//     (aof.c:1316), so every WAIT_RW test that must see the window names
+//     both; the exits test aof_state == WAIT_ST instead of t5_from_start.
+//     t5_from_start is kept in lockstep (claims UNCHANGED — NoStrand/
+//     AofSafety's first disjunct now covers the window: WAIT_ST != WAIT_RW,
+//     and the t5 disjunct covers the rest, so the claims bite exactly where
+//     they did). Behavior is identical: the window is one event-loop
+//     handler either way; the marker only lets the prover read the
+//     t5 <-> window correlation off local values at judged positions
+//     (aof-try-fdstate-3/4.log: t5==1 junk at Loop positions otherwise).
 // D19 Audit-repair additions (repair lane, audit G1-G9): named model blocks
 //     `audit` (the engine's audit tier, docs/audit.md — sized under the
 //     400k break bound so break classes decide), `crashsmall`/`crash2`
@@ -197,6 +208,22 @@
 //     manifest mutation, D10's no_fsync_on_rewrite=yes arm, D11's end_offset
 //     monotonicity — each already a named fold, safe direction) and G9's
 //     liveness folds (D15; no claim states liveness).
+// D21 Prove-shape refinement (prove lane, fact iteration on FdStateAgree):
+//     in the four manifest-persist blocks (RewOpenPersist, ReapPersist,
+//     ReapPersist2, the CrashHere boot-persist) the disk_next_* counter
+//     snapshots load BEFORE the disk_* field assignments. The loads are the
+//     only judged positions in those blocks; with the old order a judged
+//     mid-persist state paired the NEW incr entries with the OLD persisted
+//     counters (e.g. the first ON rotation: disk_incr == [1] against
+//     disk_next_incr == 1), which falsified the seq_entries domain lemma at
+//     a reachable state. Observationally identical: only the aof machine
+//     writes the counters, so the loads read the same words at either
+//     point of the handler; the Loop-entry configurations are unchanged.
+//     Claims UNCHANGED. Same lane: the domain lemmas below (same role as
+//     replication's schema lemmas) — each rules out a class of unreachable
+//     symbolic states the induction invents at judged mid-positions
+//     (aof-try-fdstate-1..4.log); lemmas are not read by `danger check`
+//     (replication E3), so the exhaust tiers and expects are unchanged.
 // B-series findings (real counterexamples kept, each verified against the
 // pin's sources — none is silently weakened away):
 //  B1 fsynced_reploff_pending regresses when a stale BIO_CLOSE_AOF job
@@ -388,6 +415,11 @@ variant v_drain;     // remove the WAIT_REWRITE bioDrainWorker (aof.c:3389)
 const OFF: u64 = 0;      // AOF_OFF (server.h:387)
 const ON: u64 = 1;       // AOF_ON (server.h:388)
 const WAIT_RW: u64 = 2;  // AOF_WAIT_REWRITE (server.h:389)
+const WAIT_ST: u64 = 3;  // model-internal (note D20): the atomic startAppendOnly
+                         // handler window — the C value is AOF_WAIT_REWRITE the
+                         // whole time (aof.c:1316); the marker keeps t5_from_start
+                         // in lockstep with aof_state so the prover can read the
+                         // correlation off local values at any judged position
 const LT1S: u64 = 0;     // mstime - aof_last_fsync < 1000 (aof.c:1482,1661)
 const GE1S: u64 = 1;     // ... >= 1000
 
@@ -899,7 +931,7 @@ machine aof daemon mailbox<Job> {
                         // startAppendOnly handler window for NoStrand (aof.c:1311-1356
                         // is one event-loop call; the state is judged mid-call at
                         // the shared stores below)
-                        aof_state = WAIT_RW;  // aof.c:1316
+                        aof_state = WAIT_ST;  // aof.c:1316 (AOF_WAIT_REWRITE; note D20)
                         store bio_status = 0;   // stale bio error ignored (aof.c:1340-1346)
                         write_err = 0;          // stale write error ignored (aof.c:1348-1353)
                         fsync_clock = LT1S;     // aof_last_fsync = mstime (aof.c:1338)
@@ -965,6 +997,9 @@ machine aof daemon mailbox<Job> {
                         // locals, so the order cannot be told apart
                         buf_len = 0;
                         rewrite_scheduled = 0;     // aof.c:1299
+                        t5_from_start = 0;         // note D20: stopAppendOnly ends
+                        // any start window (none can be mid-flight when it runs —
+                        // single-threaded event loop — so this is a no-op on runs)
                         cur_fsync_off = 0;         // aof.c:1301
                         fsync_clock = LT1S;        // aof.c:1288; faithful even on the
                         // FAILWRITE arm: stopAppendOnly fsyncs regardless of the write
@@ -1149,7 +1184,7 @@ machine aof daemon mailbox<Job> {
                     if rewrites_left == 0 {
                         // fork budget exhausted: take the pre-open failure exit
                         // (dirCreateIfMissing, aof.c:3346-3351; note D13)
-                        if t5_from_start == 1 {
+                        if aof_state == WAIT_ST {
                             aof_state = OFF;  // aof.c:1331-1335
                         }
                         t5_from_start = 0;
@@ -1217,14 +1252,14 @@ machine aof daemon mailbox<Job> {
                         // buffered commands are in the child's snapshot already:
                         // rotating now would replay them twice or split one
                         // across files — refuse (aof.c:3361-3375). V-buf deletes this.
-                        if t5_from_start == 1 {
+                        if aof_state == WAIT_ST {
                             aof_state = OFF;  // aof.c:1331-1335
                         }
                         t5_from_start = 0;
                         goto Loop;
                     } else {
                     // openNewIncrAofForAppend (aof.c:3377 -> 1073-1139)
-                    if aof_state == WAIT_RW {
+                    if aof_state == WAIT_RW || aof_state == WAIT_ST {
                         // temp INCR branch (aof.c:1082-1090; note D4); fsync+close
                         // the old fd first if one is bound (aof.c:1119-1123 — this
                         // is what cleans up the failed-start window, note D2)
@@ -1308,14 +1343,20 @@ machine aof daemon mailbox<Job> {
                     // window). Clearing it later (RewOpenSwap) let a second rewrite's
                     // rotation persist break SwitchAtomicity's window (repair, found
                     // by the always2 run)
+                    // note D21: the counter snapshots load FIRST (the loads
+                    // are judged positions; the assignments are not) — a
+                    // mid-persist judged state then never pairs new entries
+                    // with the old counters. Observationally identical: only
+                    // the aof machine ever writes the counters, so the loads
+                    // read the same words at either point in this handler.
+                    disk_next_base = load next_base_seq;
+                    disk_next_incr = load next_incr_seq;
                     disk_base = wk_base;
                     disk_base_fork = wk_base_fork;
                     disk_incr = wk_incr;
                     disk_incr_n = wk_incr_n;
                     disk_hist_incr = wk_hist_incr;
                     disk_hist_base = wk_hist_base;
-                    disk_next_base = load next_base_seq;
-                    disk_next_incr = load next_incr_seq;
                     goto RewOpenSwap;
                 }
                 fail => {
@@ -1386,7 +1427,7 @@ machine aof daemon mailbox<Job> {
                     }
                 }
                 cont => {
-                    if aof_state == WAIT_RW && !v_drain && load q_fsync + load q_close > 0 {
+                    if (aof_state == WAIT_RW || aof_state == WAIT_ST) && !v_drain && load q_fsync + load q_close > 0 {
                         // bioDrainWorker(BIO_AOF_FSYNC) still waiting (aof.c:3389;
                         // note D3). The real drain waits for the whole worker
                         // queue (bio.c:398-406) and both job types map to
@@ -1396,7 +1437,7 @@ machine aof daemon mailbox<Job> {
                         // after the reset below (the race aof.c:3378-3388
                         // documents).
                     } else {
-                        if aof_state == WAIT_RW {
+                        if aof_state == WAIT_RW || aof_state == WAIT_ST {
                             let cg5: u64 = load crash_gen;
                             store pending = cg5 * 64 + master_off;  // aof.c:3393
                             store fsynced = 0;                      // aof.c:3394
@@ -1413,7 +1454,7 @@ machine aof daemon mailbox<Job> {
                             if fork_fail {
                                 inj_fork_fail = 1;
                             }
-                            if t5_from_start == 1 {
+                            if aof_state == WAIT_ST {
                                 // startAppendOnly failure: OFF with the fd still
                                 // bound to the temp INCR (aof.c:1331-1335; note D2)
                                 aof_state = OFF;
@@ -1429,6 +1470,10 @@ machine aof daemon mailbox<Job> {
                         store temp_base_ok = 0;
                         store child_gen = g;
                         rewrite_scheduled = 0;  // aof.c:3423
+                        if aof_state == WAIT_ST {
+                            aof_state = WAIT_RW;  // the start window ends at the
+                            // fork (aof.c:1316 already set AOF_WAIT_REWRITE; D20)
+                        }
                         t5_from_start = 0;
                         aux {
                             if buf_len > 0 {
@@ -1619,14 +1664,14 @@ machine aof daemon mailbox<Job> {
                         disk_torn = 1;
                         goto ReapPersist2;
                     }
+                    disk_next_base = load next_base_seq;  // note D21 (loads first)
+                    disk_next_incr = load next_incr_seq;
                     disk_base = wk_base;
                     disk_base_fork = wk_base_fork;
                     disk_incr = wk_incr;
                     disk_incr_n = wk_incr_n;
                     disk_hist_incr = wk_hist_incr;
                     disk_hist_base = wk_hist_base;
-                    disk_next_base = load next_base_seq;
-                    disk_next_incr = load next_incr_seq;
                     goto ReapFinal;
                     }
                 }
@@ -1645,14 +1690,14 @@ machine aof daemon mailbox<Job> {
                     }
                 }
                 cont => {
+                    disk_next_base = load next_base_seq;  // note D21 (loads first)
+                    disk_next_incr = load next_incr_seq;
                     disk_base = wk_base;
                     disk_base_fork = wk_base_fork;
                     disk_incr = wk_incr;
                     disk_incr_n = wk_incr_n;
                     disk_hist_incr = wk_hist_incr;
                     disk_hist_base = wk_hist_base;
-                    disk_next_base = load next_base_seq;
-                    disk_next_incr = load next_incr_seq;
                     disk_torn = 0;
                     goto ReapFinal;
                 }
@@ -1829,14 +1874,14 @@ machine aof daemon mailbox<Job> {
                     mem_incr_n = 1;
                     fd_seq = ns;
                     ns = 0;  // note D20 (dead-local clear)
+                    disk_next_base = load next_base_seq;  // note D21 (loads first)
+                    disk_next_incr = load next_incr_seq;
                     disk_base = mem_base;
                     disk_base_fork = mem_base_fork;
                     disk_incr = mem_incr;
                     disk_incr_n = mem_incr_n;
                     disk_hist_incr = mem_hist_incr;
                     disk_hist_base = mem_hist_base;
-                    disk_next_base = load next_base_seq;
-                    disk_next_incr = load next_incr_seq;
                 }
             }
             booting = 0;
@@ -1950,6 +1995,46 @@ proc child daemon {
 
 
 // ---- lemma ladder (design §4; declaration order is consumption order) -------------
+
+// Prove-tier domain lemmas (note D21; declaration order is consumption
+// order). `danger check` does not evaluate lemmas (replication E3), so the
+// exhaust tier is unaffected; the prove ladder consumes them via --assume
+// (port/logs/aof-prove-ladder.sh, findings F17/F18).
+// aof_state is the server.h:387-389 enum plus the model-internal WAIT_ST
+// marker (note D20).
+lemma aof_state_domain: aof.aof_state <= 3;
+// the startAppendOnly handler window (aof.c:1313-1355; note D20): t5 set
+// implies aof_state == WAIT_ST — they are assigned inside the same
+// judged-position-free local segments at every window entry and exit.
+lemma t5_window: aof.t5_from_start == 0 || aof.aof_state == WAIT_ST;
+// the seq counters start at 1 and only grow within a process lifetime
+// (curr_*_file_seq, aof.c:458-484); a boot restores the persisted copies,
+// so the disk counters are >= 1 too — the at("start") disjunct covers the
+// pre-initializer position, where unassigned locals read 0 (findings F19).
+lemma seq_counters_lo: next_incr_seq >= 1 && next_base_seq >= 1
+    && (aof.at("start") || (aof.disk_next_incr >= 1 && aof.disk_next_base >= 1));
+// a persist snapshots the live counters, a boot restores them (aof.c:458-484,
+// 1103-1108, 4096-4108) — the persisted counters never lead the live ones.
+lemma seq_disk_le: aof.at("start")
+    || (aof.disk_next_incr <= next_incr_seq && aof.disk_next_base <= next_base_seq);
+// every seq a manifest, fd or reap context can name was handed out by its
+// counter (getNewIncrAofName aof.c:474-490,
+// getNewBaseFileNameAndMarkPreAsHistory aof.c:446-470); the disk manifest's
+// entries are bounded by the persisted counters (D21 keeps that true at the
+// mid-persist judged positions).
+lemma seq_entries:
+    (aof.fd_seq == 0 || aof.fd_seq < next_incr_seq)
+    && (aof.reap_new_incr == 0 || aof.reap_new_incr < next_incr_seq)
+    && (aof.reap_new_base == 0 || aof.reap_new_base < next_base_seq)
+    && aof.mem_base < next_base_seq && aof.wk_base < next_base_seq
+    && (forall i in 0..4 { !(i < aof.mem_incr_n) || aof.mem_incr[i] < next_incr_seq })
+    && (forall i in 0..4 { !(i < aof.wk_incr_n) || aof.wk_incr[i] < next_incr_seq })
+    && (aof.at("start") || (aof.disk_base < aof.disk_next_base
+        && (forall i in 0..4 { !(i < aof.disk_incr_n) || aof.disk_incr[i] < aof.disk_next_incr })));
+// the feed guard (aof.c:1755-1760, server.c:5561-5582): control reaches the
+// bio_status load only past the aof_state != OFF conjuncts; the judged
+// mid-guard position does not carry the prefix (aof-try-fdstate-1.log).
+lemma feed_guard_pos: !aof.at("load bio_status") || aof.aof_state != OFF;
 
 // L1 fd/state agreement, corrected form (note D2): OFF => empty buf and no
 // MANIFEST-LISTED fd; a listed fd means AOF is on.

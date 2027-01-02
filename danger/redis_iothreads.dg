@@ -59,11 +59,11 @@
 //      Danger atomics (atomicGet/SetWithSync, atomicvar.h:111-115 — redis@2c5cf6d line;
 //      valkey REMOVED atomicvar.h and uses C11 <stdatomic.h> directly). The relaxed metrics
 //      counters (atomicIncr, networking.c:2973/:4085) are modeled away (recon 7.10).
-//   2. `paused_w[t]` packs PausedIOThreads[t] (io_threads.c:420, main-only plain memory) and
+//   2. `paused_w[t]` packs PausedIOThreads[t] (io_threads.c:422, main-only plain memory) and
 //      IOThread.paused (server.h:1816, seq_cst atomic) into ONE atomic word
 //      (count * 4 + state): the C updates the plain count and the atomic state in program
 //      order on main, and no other thread reads the count — the packed word is exactly the
-//      observable content of both, and keeps the nesting gate (:432-434/:465-467) atomic
+//      observable content of both, and keeps the nesting gate (:434-436/:466-467) atomic
 //      with the signal store it gates.
 //   3. `proto` (one Mutex) holds every owner-only piece of protocol state: the ring lists,
 //      cstate/flags/run_tid/home_tid/has_replies/bound per client. The C's two mutexes
@@ -201,7 +201,7 @@ fn sthr(s: usize) -> u64 { ((s % 16) / 4) as u64 }
 const CS_NEW: u64 = 0;        // created in main, not yet assigned
 const CS_RING: u64 = 1;       // on exactly one ring list (conservation counts the ring)
 const CS_MAIN_HELD: u64 = 2;  // replica waiting in main (:717; replication.c:153-198 returns it)
-const CS_MAIN_KEPT: u64 = 3;  // keepClientInMainThread (:708-711, :222-244), terminal
+const CS_MAIN_KEPT: u64 = 3;  // keepClientInMainThread (:708-711, :222-241), terminal
 const CS_FREE: u64 = 4;       // freeClient (:677), terminal
 
 // paused_w packing (header 2): word = pause_count * 4 + pause_state
@@ -313,7 +313,7 @@ proc main {
                         let w: u64 = load paused_w[tt];
                         if pstate(w) == P_UNPAUSED {
                             store paused_w[tt] = w + 4 - P_UNPAUSED + P_PAUSING;
-                            store notif_io[tt] = true;              // :446
+                            store notif_io[tt] = true;              // :445
                         } else {
                             store paused_w[tt] = w + 4;             // nested: count++ only
                         }
@@ -484,7 +484,7 @@ proc main {
                                 p.flags[0] = fl & !0b100;
                                 p.cstate[0] = CS_MAIN_HELD;
                             } else if keep {
-                                // keepClientInMainThread (:711, :222-244); terminal here.
+                                // keepClientInMainThread (:711, :222-241); terminal here.
                                 // The pending command was CONSUMED by main's own processing
                                 // before the keep (:687-695 precedes :711) — consumption,
                                 // not erasure (review M5/audit G7); keep re-enables
@@ -928,7 +928,7 @@ proc io[t0 in 0..IOT] daemon {
                             p.ring[ri(K_MAN, t, p.ring_len[rlen_i(K_MAN, t)])] = hc;
                             p.ring_len[rlen_i(K_MAN, t)] += 1;
                             // enable read and write, clear PENDING_COMMAND (:834-835); bind
-                            // the conn once (:837-841); write pending replies (:854)
+                            // the conn once (:837-841); write pending replies (:853-855)
                             p.flags[hc as usize] = (hf | 0b11) & !0b100;
                             p.bound[hc as usize] = true;
                             if wc == 1 && p.has_replies[hc as usize] {
@@ -1174,7 +1174,7 @@ invariant round_closure:
             && (0..CLIENTS).filter(|c| proto.cstate[*c] == CS_NEW).count() == 0);
 
 // C3 liveness: main's pause barrier always completes (the io thread reaches
-// handlePauseAndResume every IOThreadBeforeSleep, :902, and :446 wakes a polling thread)
+// handlePauseAndResume every IOThreadBeforeSleep, :902, and :445 wakes a polling thread)
 property pause_completes for t in 1..(IOT + 1):
     (main.at(pause_wait) && main.pause_target == t as u64) leads_to main.at(pause_done);
 

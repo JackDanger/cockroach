@@ -157,6 +157,9 @@
 //       scenario is lost.
 //   D15. The fifo ghost keeps only (ok, last_deq_seq) with MAXJOBS as the
 //       no-dequeue-yet sentinel; the deq_count dimension was redundant.
+//   D16b. Prove-tier ghosts (B-3): in_flight marks the worker between take and
+//       finish, and the fifo aux update moved inside the take lock (one step
+//       earlier, same values). Aux-only; no transition behavior changes.
 //   D16. Smoke params reduced from the design's smoke block (OBJS 3 -> 2,
 //       QCAP 3 -> 2; design §1 caps both, pins neither): design §7.1 projected
 //       10-30k states but the design's own params measure ~1.5M (safety only) —
@@ -173,15 +176,22 @@
 //        domains but not the schedule multiplier of ~36 interleaving points
 //        per run across 4 procs. Recorded for the next subsystem's sizing:
 //        measure the audit-model state count BEFORE fixing the smoke block.
-//   B-2  Engine hand-off (prove tier): `danger prove --only fifo` and `--only
-//        drain_release` (DANGER_PROVE_WORK=1000000000) decline: "line 302: a
-//        loop that can repeat without an interleaving point" — the producer
-//        round loop has arms that can be no-ops (submit_comp before did_free,
-//        drain_wait after the one permitted drain, free_obj on a dead object).
-//        The engine's own `next` says to rely on `danger check`; both claims
-//        settle exhaustively (2,307,565 states). Repair-phase options: give
-//        every arm an interleaving statement, or restructure rounds so the
-//        loop cannot iterate without one.
+//   B-2  Engine hand-off (prove tier): `danger prove` declined three spots:
+//        the producer round loop ("a loop that can repeat without an
+//        interleaving point": submit_comp before did_free and drain_wait
+//        after the one permitted drain are no-op arms) and the symbolic-bound
+//        whiles in ring_kind_count and comp_reader ("a loop without an
+//        interleaving point ... bound has to be a literal"). REPAIRED
+//        2027-01-02 per the recorded options: `label round` gives every round
+//        a step boundary, and the whiles are fors over the literal QMAX with
+//        index guards (semantics unchanged; exhaust re-verified 13/13).
+//   B-3  Prove tier after B-2: every claim goes to the solver but the raw
+//        claims are not inductive — the stuck pre-states ride words outside
+//        their reachable domains (queue.len > QCAP, garbage buf kinds,
+//        seq_next past MAXJOBS, executed set for unsubmitted seqs, in_flight
+//        violations). The structural-glue fact ladder lives in
+//        danger/redis_bio.proof (seeded, partial); status and the remaining
+//        gaps are in port/logs/bio-prove-summary.md.
 //
 // Engine commands:
 //   bash port/run-model.sh bio -- --max-states 250000
@@ -322,6 +332,7 @@ aux callback_fired: [usize; MAXJOBS] = [0; MAXJOBS];      // per-comp-rq callbac
 aux submitted_units_total: usize = 0;                     // Sum n over all submissions
 aux fifo_ok: bool = true;                                 // dequeue seqs strictly increase
 aux last_deq_seq: usize = MAXJOBS;                        // sentinel: nothing dequeued yet
+aux in_flight: bool = false;   // ghost: worker between take and finish (prove-tier facts)
 // drain snapshot (drain_release's witness): FIFO order makes the ring's seqs a
 // contiguous interval, so the snapshot is its maximum (the tail's seq), not a set
 aux blocked_max: [usize; PRODUCERS] = [0; PRODUCERS];
@@ -331,11 +342,11 @@ aux drain_released: [bool; PRODUCERS] = [false; PRODUCERS];
 // count of ring jobs of one counter class, for counter_consistent
 fn ring_kind_count(g: &Queue, want_comp: bool) -> usize {
     let mut c: usize = 0;
-    let mut i: usize = 0;
-    while i < g.len {
-        let is_comp: bool = g.buf[(g.head + i) % QCAP].kind == KIND_COMP;
-        if is_comp == want_comp { c += 1; }
-        i += 1;
+    for i in 0..QMAX {   // literal bound (B-2 repair); g.len <= QCAP <= QMAX
+        if i < g.len {
+            let is_comp: bool = g.buf[(g.head + i) % QCAP].kind == KIND_COMP;
+            if is_comp == want_comp { c += 1; }
+        }
     }
     c
 }
@@ -349,6 +360,8 @@ proc producer[p in 0..PRODUCERS] {
     let mut did_free: bool = false;   // this producer has a FREE/KVS submission queued
     let mut drained: bool = false;    // one drain per producer (deviation D14)
     for _round in 0..JOBS_EACH {
+        label round;   // step boundary: keeps the rounds loop from repeating
+                       // within one step when an arm is a no-op (B-2 repair)
         choose {
             free_obj => {
                 // freeObjAsync (lazyfree.c:213-226) + the caller-side unlink
@@ -492,10 +505,11 @@ proc worker daemon {
         // take (bio.c:288-298)
         lock q = queue until q.len > 0 {
             job = q.buf[q.head];
-        }
-        aux {
-            fifo_ok = fifo_ok && (last_deq_seq == MAXJOBS || job.seq > last_deq_seq);
-            last_deq_seq = job.seq;
+            aux {
+                fifo_ok = fifo_ok && (last_deq_seq == MAXJOBS || job.seq > last_deq_seq);
+                last_deq_seq = job.seq;
+                in_flight = true;
+            }
         }
         if early_pop_bug {
             // variant: listDelNode + counter-- (bio.c:369-370) BEFORE processing
@@ -504,6 +518,7 @@ proc worker daemon {
                 q.head = (q.head + 1) % QCAP;
                 q.len -= 1;
                 if job.kind == KIND_COMP { q.counter_comp -= 1; } else { q.counter_free -= 1; }
+                aux { in_flight = false; }
             }
         }
         // process, lock-free (bio.c:302-362)
@@ -560,6 +575,7 @@ proc worker daemon {
                     q.len -= 1;
                 }
                 if job.kind == KIND_COMP { q.counter_comp -= 1; } else { q.counter_free -= 1; }
+                aux { in_flight = false; }
             }
         }
     }
@@ -574,18 +590,18 @@ proc comp_reader daemon {
         let mut snap: [usize; QMAX] = [0; QMAX];
         lock c = comp until c.len > 0 {
             n = c.len;
-            let mut i: usize = 0;
-            while i < c.len {
-                snap[i] = c.list[i];
-                c.list[i] = 0;   // canonicalize drained slots
-                i += 1;
+            for i in 0..QMAX {   // literal bound: a provable while needs one (B-2 repair)
+                if i < c.len {
+                    snap[i] = c.list[i];
+                    c.list[i] = 0;   // canonicalize drained slots
+                }
             }
             c.len = 0;
         }
-        let mut i: usize = 0;
-        while i < n {
-            aux { callback_fired[snap[i]] += 1; }
-            i += 1;
+        for i in 0..QMAX {   // literal bound (B-2 repair); n <= QCAP <= QMAX
+            if i < n {
+                aux { callback_fired[snap[i]] += 1; }
+            }
         }
     }
 }
