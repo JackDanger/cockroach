@@ -245,7 +245,17 @@
 //     restarts from the persisted manifest, which never references the temp
 //     file (it becomes manifest-visible only at the done-handler rename,
 //     aof.c:4058-4086), so the loader (aof.c:2183-2292) recovers without
-//     them: an acknowledged write is lost. Ledgered, not weakened:
+//     them: an acknowledged write is lost. Second chain (the crashsmall
+//     counterexample, 68 steps): a write fed during WAIT_REWRITE is still in
+//     aof_buf when the rewrite FAILS — the done-handler failure branch frees
+//     the buffer and deletes the temp INCR (aof.c:4166-4172, note O3) — and
+//     the empty-buffer fast path then lifts fsynced_reploff_pending to
+//     master_repl_offset checking only last_incr_fsync_offset ==
+//     last_incr_size and bioHasPendingAofFsyncJobs (aof.c:1464-1475),
+//     acknowledging an offset that is in NO AOF file; a crash loses it.
+//     Both chains are the same claim: the fast path/lift equates "nothing
+//     outstanding" with "everything durable" across windows where fed data
+//     lives outside the persisted manifest. Ledgered, not weakened:
 //     CrashAckSurvives stays strong and the violation is the expected-fail
 //     row on the crash/crashsmall/crash2 tiers.
 //  O3 Writes fed during the initial WAIT_REWRITE live only in the temp INCR;
