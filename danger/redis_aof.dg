@@ -166,6 +166,23 @@
 //     fsynced/acks of their own moment (D15), so the reply-truthfulness
 //     claims carry the same weight; the multi-waiter scan's atomicity was
 //     never claim-tested.
+// D19 Audit-repair additions (repair lane, audit G1-G9): named model blocks
+//     `audit` (the engine's audit tier, docs/audit.md — sized under the
+//     400k break bound so break classes decide), `crashsmall`/`crash2`
+//     (crash tiers small enough to settle per claim; crash2 is the smallest
+//     tier reaching the D12 fold window), `everysec2` (the B1-under-everysec
+//     control) and `deadctl` (witnesses exit(1), aof.c:1599); new claims
+//     BootSucceeds (G3), CrashAckSurvives (G4, finding B3), RegressBounded
+//     (G6, with aux last_published/regressed_seen) and DeadOnlyOnWriteError
+//     (G8, aux dead_write_err); cover witnesses for the previously unpinned
+//     windows (G7). The stop/rewrite-start forced-flush write-error arms
+//     now exit under ALWAYS like the beforeSleep flush (aof.c:1284 ->
+//     1596-1599, aof.c:3358 -> 1596-1599) — reachable only where FAILWRITE
+//     meets FSYNC=always (deadctl), so no settled model's space changes.
+//     Accepted without a claim: G8's residue (D17(ii) BGREWRITEAOF-while-OFF
+//     manifest mutation, D10's no_fsync_on_rewrite=yes arm, D11's end_offset
+//     monotonicity — each already a named fold, safe direction) and G9's
+//     liveness folds (D15; no claim states liveness).
 // B-series findings (real counterexamples kept, each verified against the
 // pin's sources — none is silently weakened away):
 //  B1 fsynced_reploff_pending regresses when a stale BIO_CLOSE_AOF job
@@ -216,6 +233,21 @@
 //     Detected by JustifiedDurable (the voucher chain bottoms out in
 //     physical durability); the design's failbio expectation ("safety: no
 //     false acks") is falsified at the pin.
+//  B3 Offsets fsync-acknowledged out of the WAIT_REWRITE temp INCR are lost
+//     at a crash (audit G4; claim CrashAckSurvives, expected-fail on every
+//     crash tier). Chain, all at the pin: writes fed during AOF_WAIT_REWRITE
+//     go only to the temp INCR (aof.c:1755-1760 feeding the fd opened at
+//     aof.c:1082-1090 — the pin has no child-accumulation pipe, review
+//     INFO); the everysec fsync of that fd completes and publishes
+//     fsynced_reploff_pending (bio.c:332-333), the beforeSleep apply gate
+//     lifts fsynced_reploff (server.c:2115-2118), and WAITAOF can report
+//     acklocal = 1 for those offsets (replication.c:5021). A crash then
+//     restarts from the persisted manifest, which never references the temp
+//     file (it becomes manifest-visible only at the done-handler rename,
+//     aof.c:4058-4086), so the loader (aof.c:2183-2292) recovers without
+//     them: an acknowledged write is lost. Ledgered, not weakened:
+//     CrashAckSurvives stays strong and the violation is the expected-fail
+//     row on the crash/crashsmall/crash2 tiers.
 //  O3 Writes fed during the initial WAIT_REWRITE live only in the temp INCR;
 //     when the rewrite then fails, the done handler drops the buffer AND
 //     deletes the temp INCR (aof.c:4166-4172) — those writes leave the AOF
@@ -238,9 +270,16 @@
 //   FdStateAgree L1 (corrected, note D2) · PendingBound/PendingMonotone L2 ·
 //   ManifestShape L3 · SingleWriter L4 · BufCoverage L5 · SwitchAtomicity L6 ·
 //   NoStrand L7 · StopDurability L8 · NoFalseLocalAck L9 · JustifiedDurable L9b ·
-//   NoFalseReplicaAck L10 · CrashConsistency L11 · AofSafety (top)
+//   NoFalseReplicaAck L10 · CrashConsistency L11 · BootSucceeds L11b ·
+//   CrashAckSurvives L11c · RegressBounded L2b · DeadOnlyOnWriteError L12 ·
+//   AofSafety (top) — L11b/L11c/L2b/L12 and the cover block are the
+//   audit-repair additions (G3/G4/G6/G7/G8, note D19)
 // Expected-fail controls (design §5): v_buf => BufCoverage, v_skiplast =>
 // SwitchAtomicity, v_rename => CrashConsistency, v_drain => PendingMonotone.
+// Expected-fail ledger rows (real behavior at the pin): always2 => B1
+// (PendingBound/PendingMonotone/RegressBounded), failbio => B2
+// (JustifiedDurable/AofSafety), every crash tier => B3 (CrashAckSurvives),
+// crash2/prove4 => the D12 fold window (BootSucceeds).
 //
 // Verify (smoke exhaust):
 //   bash port/run-model.sh aof -- --max-states 250000
@@ -286,6 +325,29 @@ model vdrain2 { WRITES = 3; REWRITES = 2; REPLICAS = 2; WAITERS = 2; FSYNC = 2; 
     constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
     constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
 model always2 { WRITES = 3; REWRITES = 2; REPLICAS = 2; WAITERS = 2; FSYNC = 1; CRASH = 0;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+// audit G5: the B1 ON-rotation race under everysec (expected: no sibling —
+// the fast path gates on close jobs, aof.c:1464-1475)
+model everysec2 { WRITES = 3; REWRITES = 2; REPLICAS = 2; WAITERS = 2; FSYNC = 2; CRASH = 0;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+// audit G2: crash tier shrunk to fit an exhaust per claim
+model crashsmall { WRITES = 2; REWRITES = 1; REPLICAS = 1; WAITERS = 1; FSYNC = 2; CRASH = 1;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+// audit G3: smallest tier that reaches the D12 fold window (the ON-rotation
+// two-INCR disk manifest needs a second rewrite start => REWRITES=2)
+model crash2 { WRITES = 1; REWRITES = 2; REPLICAS = 1; WAITERS = 1; FSYNC = 2; CRASH = 1;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+// audit G8: witnesses the exit(1) path (write error under ALWAYS, aof.c:1599)
+model deadctl { WRITES = 2; REWRITES = 1; REPLICAS = 1; WAITERS = 1; FSYNC = 1; CRASH = 0; FAILWRITE = 1;
+    constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
+    constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
+// audit G1: the engine's audit tier (danger audit reads `model audit`,
+// docs/audit.md) — sized under the 400k break bound so break classes decide
+model audit { WRITES = 2; REWRITES = 1; REPLICAS = 1; WAITERS = 1; FSYNC = 2; CRASH = 0;
     constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
     constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
 model prove4 { WRITES = 4; REWRITES = 2; REPLICAS = 2; WAITERS = 2; FSYNC = 2; CRASH = 1;
@@ -343,8 +405,25 @@ aux cov_broken: u64 = 0;       // buffered writes were dropped unwritten (note O
 aux boot_would_fail: u64 = 0;  // repair M2 witness: a crash restart truncated/dropped a
                                // NON-LAST manifest-referenced INCR, where the real loader
                                // dies (aof.c:2229-2233, 2262-2266). Diagnostic only; the
-                               // loader's fatal path is folded by note D12, so this fires
-                               // in the `crash` model by design.
+                               // loader's fatal path is folded by note D12. Fires only in
+                               // REWRITES=2 crash tiers (crash2, prove4): the window is the
+                               // ON-rotation two-INCR disk manifest (aof.c:1103-1108 vs the
+                               // old fd's fsync-close, aof.c:1119-1121), which needs a
+                               // second rewrite start — repair G3 corrects the earlier
+                               // "fires in the `crash` model" wording (REWRITES=1 cannot
+                               // reach it). BootSucceeds below ledgers it as a claim.
+aux last_published: u64 = 0; // audit G6: highest offset published to pending this epoch
+aux regressed_seen: u64 = 0; // audit G6: a stale job published below last_published (B1)
+aux dead_write_err: u64 = 0; // audit G8 witness: exit(1) reached (aof.c:1599 write error;
+                             // aof.c:1653 fsync error — the latter has no failure injection)
+aux rewrite_failed: u64 = 0; // audit G7 witness: a done-handler failure branch ran
+                             // (aof.c:4143-4161, 4042-4053, 4068-4083, 4097-4108)
+aux stop_killed_child: u64 = 0;   // audit G7 witness: killAppendOnlyChild at stop
+                                  // (aof.c:1262-1277, called at aof.c:1304)
+aux crash_mid_switch: u64 = 0;    // audit G7 witness: crash inside the done-handler
+                                  // switch sequence (aof.c:4096-4108, 4112-4138)
+aux stop_flush_failed: u64 = 0;   // audit G7 witness: stop's forced flush failed to
+                                  // write (the O2 window, aof.c:1284-1306)
 
 // Is seq s listed in a manifest's incr array? (aofManifestReferencesFile, aof.c:903-922)
 fn listed(incr: [u64; 4], n: usize, s: u64) -> u64 {
@@ -556,6 +635,9 @@ machine aof daemon mailbox<Job> {
                                         if master_off > justified {
                                             justified = master_off;
                                         }
+                                        if master_off > last_published {
+                                            last_published = master_off;
+                                        }
                                     }
                                 }
                             } else if (FSYNC == 2 && fsync_clock == GE1S && load q_fsync == 0)
@@ -574,6 +656,9 @@ machine aof daemon mailbox<Job> {
                                     aux {
                                         if master_off > justified {
                                             justified = master_off;
+                                        }
+                                        if master_off > last_published {
+                                            last_published = master_off;
                                         }
                                     }
                                 } else if FSYNC == 2 && fsync_clock == GE1S {
@@ -613,6 +698,7 @@ machine aof daemon mailbox<Job> {
                                     write_err = 1;
                                     if FSYNC == 1 {
                                         // exit(1) under ALWAYS (aof.c:1599)
+                                        aux { dead_write_err = 1; }  // audit G8 witness
                                         goto Dead;
                                     }
                                 } else {
@@ -633,6 +719,9 @@ machine aof daemon mailbox<Job> {
                                         aux {
                                             if master_off > justified {
                                                 justified = master_off;
+                                            }
+                                            if master_off > last_published {
+                                                last_published = master_off;
                                             }
                                         }
                                     } else if FSYNC == 2 && fsync_clock == GE1S {
@@ -716,6 +805,7 @@ machine aof daemon mailbox<Job> {
                             // child failed (aof.c:4143-4161); DONE_KILLED never
                             // reaches here — the kill path reaps synchronously
                             // (aof.c:1262-1277,1304; note D5)
+                            aux { rewrite_failed = 1; }  // audit G7 witness
                             store temp_base_ok = 0;  // aofRemoveTempFile (aof.c:4167)
                             if aof_state == WAIT_RW {
                                 if buf_len > 0 {
@@ -782,6 +872,14 @@ machine aof daemon mailbox<Job> {
                                 let fail: u64 = if FAILWRITE == 1 { choose(0..2) } else { 0 };
                                 if fail == 1 {
                                     write_err = 1;  // buffer kept; freed below (note O2)
+                                    aux { stop_flush_failed = 1; }  // audit G7 witness (O2 arm)
+                                    if FSYNC == 1 {
+                                        // stopAppendOnly's forced flush (aof.c:1284)
+                                        // is flushAppendOnlyFile: a write error
+                                        // under ALWAYS exits (aof.c:1596-1599)
+                                        aux { dead_write_err = 1; }  // audit G8 witness
+                                        goto Dead;
+                                    }
                                 } else {
                                     file_len[fd_seq as usize] += buf_len;
                                     buf_len = 0;
@@ -832,9 +930,14 @@ machine aof daemon mailbox<Job> {
                         let cg6: u64 = load crash_gen;
                         store pending = cg6 * 64;  // aof.c:1303
                         aux { epoch += 1; }
+                        aux {  // legitimate reset: the watermark restarts at OFF
+                            last_published = 0;
+                            regressed_seen = 0;
+                        }
                         if child_active == 1 {
                             // killAppendOnlyChild: SIGUSR1 + blocking waitpid +
                             // temp cleanup (aof.c:1262-1277, called at aof.c:1304)
+                            aux { stop_killed_child = 1; }  // audit G7 witness
                             let w: u64 = load child_outcome;
                             if w % 4 == 0 {
                                 let _ = cas child_outcome: w => w + 3;
@@ -1011,6 +1114,13 @@ machine aof daemon mailbox<Job> {
                         let fail: u64 = if FAILWRITE == 1 { choose(0..2) } else { 0 };
                         if fail == 1 {
                             write_err = 1;  // buffer kept (aof.c:1576-1604)
+                            if FSYNC == 1 {
+                                // the force flush (aof.c:3358) is
+                                // flushAppendOnlyFile: a write error under
+                                // ALWAYS exits here too (aof.c:1596-1599)
+                                aux { dead_write_err = 1; }  // audit G8 witness
+                                goto Dead;
+                            }
                         } else {
                             file_len[fd_seq as usize] += buf_len;
                             buf_len = 0;
@@ -1028,6 +1138,9 @@ machine aof daemon mailbox<Job> {
                                 aux {
                                     if master_off > justified {
                                         justified = master_off;
+                                    }
+                                    if master_off > last_published {
+                                        last_published = master_off;
                                     }
                                 }
                             } else if FSYNC == 2 && fsync_clock == GE1S {
@@ -1220,6 +1333,11 @@ machine aof daemon mailbox<Job> {
                             store pending = cg5 * 64 + master_off;  // aof.c:3393
                             store fsynced = 0;                      // aof.c:3394
                             aux { epoch += 1; }  // re-initialization marker (design L2)
+                            aux {  // aof.c:3393 is a publish of master_off, not a clear
+                                if master_off > last_published {
+                                    last_published = master_off;
+                                }
+                            }
                         }
                         let fork_fail: bool = rewrites_left > 0 && inj_fork_fail == 0 && choose(0..2) == 1;
                         if rewrites_left == 0 || fork_fail {
@@ -1279,6 +1397,7 @@ machine aof daemon mailbox<Job> {
                         inj_rename_fail = 1;
                         // rename failed (aof.c:4042-4053): manifest dup freed,
                         // failure counted; shared cleanup below
+                        aux { rewrite_failed = 1; }  // audit G7 witness
                         store temp_base_ok = 0;
                         if aof_state == WAIT_RW {
                             if buf_len > 0 {
@@ -1334,6 +1453,7 @@ machine aof daemon mailbox<Job> {
                             inj_rename_fail = 1;
                             // temp-INCR rename failed: unlink the new base and
                             // abort (aof.c:4068-4083)
+                            aux { rewrite_failed = 1; }  // audit G7 witness
                             exists_base[reap_new_base as usize] = 0;
                             store temp_base_ok = 0;
                             if buf_len > 0 {
@@ -1394,6 +1514,7 @@ machine aof daemon mailbox<Job> {
                 crash => {
                     if crashes_left > 0 {
                         crashes_left -= 1;
+                        aux { crash_mid_switch = 1; }  // audit G7 witness
                         goto CrashHere;
                     }
                 }
@@ -1403,6 +1524,7 @@ machine aof daemon mailbox<Job> {
                         inj_persist_fail = 1;
                         // persist failed: unlink the new artifacts, keep the old
                         // manifest (aof.c:4097-4108)
+                        aux { rewrite_failed = 1; }  // audit G7 witness
                         exists_base[reap_new_base as usize] = 0;
                         if aof_state == WAIT_RW {
                             if file_len[fd_seq as usize] > 0 {
@@ -1479,6 +1601,7 @@ machine aof daemon mailbox<Job> {
                 crash => {
                     if crashes_left > 0 {
                         crashes_left -= 1;
+                        aux { crash_mid_switch = 1; }  // audit G7 witness
                         goto CrashHere;
                     }
                 }
@@ -1531,6 +1654,10 @@ machine aof daemon mailbox<Job> {
             let cg7: u64 = load crash_gen;
             store pending = cg7 * 64;
             aux { epoch += 1; }
+            aux {  // legitimate reset: the watermark restarts after a boot
+                last_published = 0;
+                regressed_seen = 0;
+            }
             for rs in 1usize..8 {
                 let fg9: u64 = load file_gen[rs];
                 let sv9: u64 = (load file_synced[rs]) % 64;
@@ -1669,6 +1796,12 @@ machine bio daemon mailbox<Job> {
                                 if off > justified {
                                     justified = off;
                                 }
+                                if off > last_published {
+                                    last_published = off;
+                                }
+                                if off < last_published {
+                                    regressed_seen = 1;  // stale publish below the watermark
+                                }
                             }
                             break;
                         }
@@ -1698,6 +1831,12 @@ machine bio daemon mailbox<Job> {
                             aux {
                                 if off > justified {
                                     justified = off;
+                                }
+                                if off > last_published {
+                                    last_published = off;
+                                }
+                                if off < last_published {
+                                    regressed_seen = 1;  // the B1 regression (bio.c:332-333)
                                 }
                             }
                             break;
@@ -1881,6 +2020,64 @@ invariant CrashConsistency:
             !(i < aof.disk_incr_n) || aof.exists_incr[aof.disk_incr[i] as usize] == 1
         });
 
+// L11b (audit G3): the loader's fatal path, ledgered as a claim — the real
+// loader dies on a truncated NON-LAST referenced file (aof.c:2229-2233,
+// 2262-2266: "the truncated file is not the last file" -> AOF_FAILED). Note
+// D12 folds that path, so this claim is EXPECTED to fail exactly where the
+// fold window is reachable (crash2, prove4 — REWRITES=2: between the
+// ON-rotation persist aof.c:1103-1108 and the old fd's fsync-close
+// aof.c:1119-1121 -> bio.c:317-344, the disk manifest lists two INCRs and
+// the non-last one can hold an unsynced tail)
+invariant BootSucceeds: boot_would_fail == 0;
+
+// L11c (audit G4): no fsync-ACKNOWLEDGED write is lost across a crash — the
+// post-crash voucher (the loaded coverage, loadAppendOnlyFiles
+// aof.c:2183-2292) reaches every offset a fsync completion published before
+// the crash (publish chain bio.c:332-333 + apply gate server.c:2115-2118).
+// justified is monotone except at the crash body's `justified = cov` step,
+// so this transition claim isolates exactly the crash-loss moment. EXPECTED
+// to fail on every crash tier (finding B3, header): offsets acknowledged out
+// of files the persisted manifest does not reference at crash time — the
+// WAIT_REWRITE temp INCR (aof.c:1082-1090, unlisted until the done-handler
+// rename aof.c:4058-4086) — are not reloaded
+transition CrashAckSurvives: justified >= old.justified;
+
+// L2b (audit G6): a pending regression never exceeds the not-yet-fsynced
+// span of the current fd — so the watermark can only dip across data a later
+// flush must republish (the self-heal, cover b1_healed). EXPECTED to fail
+// where B1 is reachable (always2): there the drop equals the span written
+// since the rotation, ALL of it already fsynced on the new fd
+// (appendfsync=always), so the bound is tight to zero and the stale
+// close-job publish (bio.c:332-333, unconditional) breaks it. The v_drain
+// race (aof.c:3378-3388) sits exactly AT the bound (the stale offset is the
+// current fd's fsynced frontier) and holds — the vdrain2 run below pins
+// that boundary
+invariant RegressBounded:
+    aof.booting == 1
+        || pending % 64 + (if aof.fd_seq == 0 { aof.master_off } else {
+            aof.master_off - (aof.incr_start[aof.fd_seq as usize] + aof.cur_fsync_off) })
+            >= last_published;
+
+// L12 (audit G8): the process exits (aof.c:1599 write error, aof.c:1653
+// fsync error — both inside flushAppendOnlyFile, both ALWAYS-only) only on
+// an injected write error under appendfsync=always; a spurious Dead (wrong
+// error routing in a future edit) breaks this. Witnessed by `deadctl`
+invariant DeadOnlyOnWriteError:
+    dead_write_err == 0 || (FAILWRITE == 1 && FSYNC == 1);
+
+// ---- coverage witnesses (audit G7; covers never fail a run — an UNCOVERED
+// line after a future edit means the edit silently closed a window) --------
+cover rewrite_ok: last_reap_ok == 1;          // done-handler success (aof.c:4112-4138)
+cover rewrite_fail: rewrite_failed == 1;      // done-handler failure branch (aof.c:4143-4161)
+cover fork_fail: aof.inj_fork_fail == 1;      // fork-failure exit (aof.c:3414-3420)
+cover stop_with_child: stop_killed_child == 1;  // killAppendOnlyChild at stop (aof.c:1262-1277,1304)
+cover crash_mid_switch: crash_mid_switch == 1;  // crash inside the switch (aof.c:4096-4108,4112-4138)
+cover stop_failwrite: stop_flush_failed == 1;   // O2 stop-with-failed-flush window (aof.c:1284-1306)
+cover b1_regressed: regressed_seen == 1;        // a stale publish below the watermark (bio.c:332-333)
+cover b1_healed: regressed_seen == 1 && pending % 64 == last_published && pending % 64 > 0;
+                                              // audit G6 self-heal: a later flush restores the watermark
+cover dead_reached: dead_write_err == 1;        // exit(1) path (aof.c:1599), witnessed in deadctl
+
 // Top (design §4): acknowledged writes survive, no write replays twice at a
 // switch, every WAIT_REWRITE epoch ends
 invariant AofSafety:
@@ -1902,7 +2099,23 @@ expect [] => pass;
 // apply gate (server.c:2115-2118) has run. `always` and `crash` passed the
 // same claims once the drain was corrected to the pin's semantics (repair
 // H1: bio.c:398-406 + bio.c:60-63).
-expect [] model always2 => violates PendingBound, PendingMonotone;
+expect [] model always2 => violates PendingBound, PendingMonotone, RegressBounded;
+// `everysec2` is the audit-G5 control: under everysec the fast path gates on
+// the close jobs (aof.c:1464-1475, bioHasPendingAofFsyncJobs bio.c:388-396)
+// and the worker publishes FIFO (bio.c:358-363), so B1 has no everysec
+// sibling — a violation here would be B1's sibling, to record, not weaken
+expect [] model everysec2 => pass;
+// `deadctl` witnesses the exit(1) path (audit G8): write error under ALWAYS
+// (aof.c:1599); DeadOnlyOnWriteError guards the routing
+expect [] model deadctl => pass;
+// Crash tiers (audit G3/G4): CrashAckSurvives fails wherever a crash can
+// follow a fsync-acknowledged publish the persisted manifest cannot reload
+// (finding B3, header); BootSucceeds fails only where the D12 fold window is
+// reachable — REWRITES=2 (crash2, prove4), the ON-rotation two-INCR disk
+// manifest (aof.c:1103-1108 vs aof.c:1119-1121)
+expect [] model crash => violates CrashAckSurvives;
+expect [] model crashsmall => violates CrashAckSurvives;
+expect [] model crash2 => violates BootSucceeds, CrashAckSurvives;
 // `failbio` violates JustifiedDurable (and AofSafety with it) on purpose:
 // the B2 race (header) is real behavior at the pin
 expect [] model failbio => violates JustifiedDurable, AofSafety;
@@ -1914,8 +2127,10 @@ expect [v_buf] model vbuf2 => violates BufCoverage;
 expect [v_skiplast] => violates SwitchAtomicity;
 expect [v_rename] model crash => violates CrashConsistency;
 expect [v_drain] model vdrain2 => violates PendingMonotone;
+// prove4 inherits the crash-tier expected failures (B3 + the D12 fold
+// window); its other claims are the prove ladder's (aof-prove-summary.md)
 #[slow]
-expect [] model prove4 => pass;
+expect [] model prove4 => violates BootSucceeds, CrashAckSurvives;
 
 // ---- author-lane report ----------------------------------------------------------
 // Full write-up: port/logs/aof-prove-summary.md (+ repair addendum there and
