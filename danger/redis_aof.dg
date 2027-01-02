@@ -152,6 +152,20 @@
 //     timeout blocked.c:256-260); aux asserts at each reply site re-check it,
 //     and the real weight sits on the fsynced/justified chain (L2/L9/L9b/L10).
 //
+// D18 Prove-shape refinement (prove lane): the T9 Loop crash routes through
+//     the shared CrashHere state (identical body; the inline copy multiplied
+//     the Loop step past the prover's 4096-path cap — engine steps.rs — with
+//     its nested per-slot conditionals), the WAITAOF slot is any free slot
+//     instead of first-free, and the wake/timeout scans handle ONE waiter per
+//     turn instead of the whole list in one pass. All three are refinements
+//     in the safe direction: every original trace is still reachable (the
+//     crash body runs as the very next aof step; first-free is one of the
+//     slot choices; a full scan is a run of consecutive per-waiter turns),
+//     and the added interleaving points sit between steps the event loop
+//     could already interleave between. Replies are still checked against the
+//     fsynced/acks of their own moment (D15), so the reply-truthfulness
+//     claims carry the same weight; the multi-waiter scan's atomicity was
+//     never claim-tested.
 // B-series findings (real counterexamples kept, each verified against the
 // pin's sources — none is silently weakened away):
 //  B1 fsynced_reploff_pending regresses when a stale BIO_CLOSE_AOF job
@@ -833,15 +847,14 @@ machine aof daemon mailbox<Job> {
                 }
                 // T10 WAITAOF (replication.c:4998-5035; blockForAofFsync
                 // blocked.c:690-696). woff ranges over all client write
-                // snapshots (server.c:4543-4545).
+                // snapshots (server.c:4543-4545). The blocked slot is CHOSEN
+                // (any free slot), not first-free: every slot assignment is
+                // reachable and no claim names an order (note D18 — keeps the
+                // Loop step under the prover's per-step path cap, like the
+                // per-waiter wake below)
                 waitaof => {
-                    let mut slot: usize = WAITERS;
-                    for i in 0..WAITERS {
-                        if w_active[i] == 0 && slot == WAITERS {
-                            slot = i;
-                        }
-                    }
-                    if slot < WAITERS {
+                    let slot: usize = choose(0..WAITERS);
+                    if w_active[slot] == 0 {
                         // woff: 0 or the current tail; every mid offset k is
                         // reached by issuing when master_off == k (client woff
                         // = offset after its last write, server.c:4543-4545)
@@ -879,53 +892,57 @@ machine aof daemon mailbox<Job> {
                 // T11 wake scan (processClientsWaitingReplicas
                 // replication.c:5051-5114) + timeout replies (blocked.c:256-260);
                 // the memoized counting (replication.c:5073-5092) is
-                // observation-equivalent and folded.
+                // observation-equivalent and folded. One waiter per turn
+                // (note D18): the real handler scans the whole list in one
+                // pass; consecutive per-waiter turns reach every scan outcome
+                // and each reply is still checked against the fsynced/acks of
+                // its own moment, so the reply-truthfulness weight is unchanged
+                // — what is added is an interleaving point BETWEEN two
+                // waiters' checks (a superset refinement), and what is dropped
+                // is the atomicity of the multi-waiter scan, which no claim
+                // states. Each blocked waiter's (woff, numlocal, numreplicas)
+                // is chosen at reply time (note D15).
                 wake => {
-                    // gate evaluation over the whole list in one scan
-                    // (replication.c:5051-5114); timeouts are a separate branch.
-                    // Each blocked waiter's (woff, numlocal, numreplicas) is
-                    // chosen here, at reply time (note D15).
-                    for i in 0..WAITERS {
-                        if w_active[i] == 1 {
-                            let woff: u64 = choose(0..2) * master_off;
-                            let needl: u64 = choose(0..2);
-                            let needr: u64 = choose(0..(REPLICAS as u64 + 1));
-                            if aof_state == OFF && needl == 1 {
-                                w_active[i] = 0;  // errored: appendonly turned off (replication.c:5066-5070)
-                            } else {
-                                let fs: i64 = load fsynced;
-                                let ackl: u64 = if fs >= woff as i64 { 1 } else { 0 };
-                                let mut ackr: u64 = 0;
-                                for r in 0..REPLICAS {
-                                    if replica_ack[r] >= woff {
-                                        ackr += 1;
-                                    }
+                    let i: usize = choose(0..WAITERS);
+                    if w_active[i] == 1 {
+                        let woff: u64 = choose(0..2) * master_off;
+                        let needl: u64 = choose(0..2);
+                        let needr: u64 = choose(0..(REPLICAS as u64 + 1));
+                        if aof_state == OFF && needl == 1 {
+                            w_active[i] = 0;  // errored: appendonly turned off (replication.c:5066-5070)
+                        } else {
+                            let fs: i64 = load fsynced;
+                            let ackl: u64 = if fs >= woff as i64 { 1 } else { 0 };
+                            let mut ackr: u64 = 0;
+                            for r in 0..REPLICAS {
+                                if replica_ack[r] >= woff {
+                                    ackr += 1;
                                 }
-                                if ackr >= needr && ackl >= needl {
-                                    // both gates pass in the same scan
-                                    // (replication.c:5094-5110)
-                                    w_active[i] = 0;
-                                    aux {
-                                        assert!(ackl == 0 || fs >= woff as i64,
-                                            "WAITAOF wake success claims local ack past fsynced_reploff");
-                                    }
+                            }
+                            if ackr >= needr && ackl >= needl {
+                                // both gates pass in the same scan
+                                // (replication.c:5094-5110)
+                                w_active[i] = 0;
+                                aux {
+                                    assert!(ackl == 0 || fs >= woff as i64,
+                                        "WAITAOF wake success claims local ack past fsynced_reploff");
                                 }
                             }
                         }
                     }
                 }
-                // timeout: replies the current truth (blocked.c:256-260)
+                // timeout: replies the current truth (blocked.c:256-260);
+                // one waiter per turn (note D18, same argument as wake)
                 wake_timeout => {
-                    let fs: i64 = load fsynced;
-                    for i in 0..WAITERS {
-                        if w_active[i] == 1 {
-                            let woff: u64 = choose(0..2) * master_off;
-                            let ackl: u64 = if fs >= woff as i64 { 1 } else { 0 };
-                            w_active[i] = 0;
-                            aux {
-                                assert!(ackl == 0 || fs >= woff as i64,
-                                    "WAITAOF timeout reply claims local ack past fsynced_reploff");
-                            }
+                    let i: usize = choose(0..WAITERS);
+                    if w_active[i] == 1 {
+                        let woff: u64 = choose(0..2) * master_off;
+                        let fs: i64 = load fsynced;
+                        let ackl: u64 = if fs >= woff as i64 { 1 } else { 0 };
+                        w_active[i] = 0;
+                        aux {
+                            assert!(ackl == 0 || fs >= woff as i64,
+                                "WAITAOF timeout reply claims local ack past fsynced_reploff");
                         }
                     }
                 }
@@ -950,143 +967,16 @@ machine aof daemon mailbox<Job> {
                         }
                     }
                 }
-                // T9 crash + restart (note D12; design §0.6)
+                // T9 crash + restart (note D12; design §0.6): routed through
+                // the shared CrashHere body (identical code, used by every
+                // phase-state crash point) so the Loop step stays under the
+                // prover's per-step path cap (4096, engine steps.rs) — the
+                // inline body's nested per-slot conditionals multiplied past
+                // it (prove decline "a step with too many paths")
                 crash => {
                     if crashes_left > 0 {
                         crashes_left -= 1;
-                        booting = 1;
-                        // process death kills in-flight jobs/advances first:
-                        // the pending word's generation invalidates at once
-                        fetch crash_gen += 1;
-                        let cg7: u64 = load crash_gen;
-                        store pending = cg7 * 64;
-                        aux { epoch += 1; }
-                        // re-embed every slot's synced word into the new
-                        // generation: jobs in flight at the crash die here
-                        for rs in 1usize..8 {
-                            let fg9: u64 = load file_gen[rs];
-                            let sv9: u64 = (load file_synced[rs]) % 64;
-                            store file_synced[rs] = cg7 * 512 + fg9 * 64 + sv9;
-                        }
-                        // loaded offset: contiguous durable prefix over files the
-                        // PERSISTED manifest references (aof.c:2183-2292
-                        // loadAppendOnlyFiles; recon §6)
-                        let mut cov: u64 = 0;
-                        if disk_base != 0 && exists_base[disk_base as usize] == 1 {
-                            cov = base_fork[disk_base as usize];
-                        }
-                        for ci in 0u64..4 {
-                            if ci < disk_incr_n as u64 {
-                                let s: usize = disk_incr[ci as usize] as usize;
-                                let synced_s: u64 = (load file_synced[s]) % 64;
-                                if incr_start[s] <= cov && incr_start[s] + synced_s > cov {
-                                    cov = incr_start[s] + synced_s;
-                                }
-                            }
-                        }
-                        // torn-tail tolerance only for the last file
-                        // (aof.c:2224-2237,2259-2272); references beyond the
-                        // contiguous prefix are dropped (note D12)
-                        let mut keep: usize = 0;
-                        let mut kept: [u64; 4] = [0; 4];
-                        for ci in 0u64..4 {
-                            if ci < disk_incr_n as u64 && incr_start[disk_incr[ci as usize] as usize] <= cov {
-                                let s: usize = disk_incr[ci as usize] as usize;
-                                kept[keep] = disk_incr[ci as usize];
-                                keep += 1;
-                                let synced_s: u64 = (load file_synced[s]) % 64;
-                                if file_len[s] > synced_s {
-                                    file_len[s] = synced_s;  // truncated tail lost
-                                }
-                                if incr_start[s] + file_len[s] > cov {
-                                    file_len[s] = cov - incr_start[s];
-                                }
-                            }
-                        }
-                        // repair M2 witness: a dropped reference means an
-                        // earlier referenced file's durable prefix stopped
-                        // short of it (truncated non-last file) — the real
-                        // loader dies here (aof.c:2229-2233, 2262-2266)
-                        aux { if keep < disk_incr_n { boot_would_fail = 1; } }
-                        // volatile reset: buffer, fd, in-memory manifest, child
-                        mem_base = disk_base;
-                        mem_base_fork = disk_base_fork;
-                        mem_incr = disk_incr;
-                        mem_incr_n = disk_incr_n;
-                        mem_hist_incr = disk_hist_incr;
-                        mem_hist_base = disk_hist_base;
-                        mem_incr = kept;
-                        mem_incr_n = keep;
-                        store next_base_seq = disk_next_base;
-                        aux { epoch += 1; }  // seq counters may regress to the persisted copy
-                        store next_incr_seq = disk_next_incr;
-                        aux { epoch += 1; }
-                        buf_len = 0;
-                        master_off = cov;
-                        write_err = 0;
-                        postponed = 0;
-                        fsync_clock = LT1S;
-                        cur_fsync_off = 0;
-                        rewrite_scheduled = 0;
-                        child_active = 0;
-                        store child_outcome = 0;
-                        store temp_base_ok = 0;
-                        store bio_status = 0;
-                        aux { last_reap_ok = 0; }
-                        for i in 0..WAITERS {
-                            w_active[i] = 0;
-                        }
-                        for r in 0..REPLICAS {
-                            replica_ack[r] = 0;  // replicas reconnect empty after a restart
-                        }
-                        aux {
-                            justified = cov;
-                            if cov_broken == 1 {
-                                cov_broken = 0;
-                            }
-                        }
-                        aux { epoch += 1; }
-                        t5_from_start = 0;
-                        if aof_state == OFF {
-                            store fsynced = -1;  // appendonly no at boot (server.c:3103)
-                            aux { epoch += 1; }
-                            fd_seq = 0;
-                        } else {
-                            // boot comes up AOF_ON, never AOF_WAIT_REWRITE
-                            // (server.c:3101-3102)
-                            aof_state = ON;
-                            store fsynced = 0;  // aof_enabled at boot (server.c:3103)
-                            aux { epoch += 1; }
-                            // startup open (aof.c:742-807)
-                            if mem_incr_n > 0 {
-                                fd_seq = mem_incr[mem_incr_n - 1];
-                            } else {
-                                // fresh INCR: O_TRUNC + fsync BEFORE the manifest
-                                // naming it is persisted (aof.c:783-799; C-MF4)
-                                let ns: u64 = load next_incr_seq;
-                                store next_incr_seq = ns + 1;
-                                exists_incr[ns as usize] = 1;
-                                incr_start[ns as usize] = cov;
-                                file_len[ns as usize] = 0;
-                                let fg3: u64 = load file_gen[ns as usize] + 1;
-                                store file_gen[ns as usize] = fg3;
-                                let fgc3: u64 = load crash_gen;
-                                store file_synced[ns as usize] = fgc3 * 512 + fg3 * 64;
-                                mem_incr[0] = ns;
-                                mem_incr_n = 1;
-                                fd_seq = ns;
-                                // persist after the fsync (ordering aof.c:783-799)
-                                disk_base = mem_base;
-                                disk_base_fork = mem_base_fork;
-                                disk_incr = mem_incr;
-                                disk_incr_n = mem_incr_n;
-                                disk_hist_incr = mem_hist_incr;
-                                disk_hist_base = mem_hist_base;
-                                disk_next_base = load next_base_seq;
-                                disk_next_incr = load next_incr_seq;
-                            }
-                        }
-                        booting = 0;
+                        goto CrashHere;
                     }
                 }
             }
