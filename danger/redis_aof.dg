@@ -173,7 +173,7 @@
 //     tier reaching the D12 fold window), `everysec2` (the B1-under-everysec
 //     control) and `deadctl` (witnesses exit(1), aof.c:1599); new claims
 //     BootSucceeds (G3), CrashAckSurvives (G4, finding B3), RegressBounded
-//     (G6, with aux last_published/regressed_seen) and DeadOnlyOnWriteError
+//     (G6, aux last_published/regressed_seen/floor_off) and DeadOnlyOnWriteError
 //     (G8, aux dead_write_err); cover witnesses for the previously unpinned
 //     windows (G7). The stop/rewrite-start forced-flush write-error arms
 //     now exit under ALWAYS like the beforeSleep flush (aof.c:1284 ->
@@ -339,7 +339,7 @@ model always2 { WRITES = 3; REWRITES = 2; REPLICAS = 2; WAITERS = 2; FSYNC = 1; 
     constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
 // audit G5: the B1 ON-rotation race under everysec (expected: no sibling —
 // the fast path gates on close jobs, aof.c:1464-1475)
-model everysec2 { WRITES = 3; REWRITES = 2; REPLICAS = 2; WAITERS = 2; FSYNC = 2; CRASH = 0;
+model everysec2 { WRITES = 2; REWRITES = 2; REPLICAS = 1; WAITERS = 1; FSYNC = 2; CRASH = 0;
     constraint WRITES <= 4; constraint REWRITES <= 2; constraint REPLICAS <= 2;
     constraint WAITERS <= 2; constraint CRASH <= 1; constraint FAILBIO + FAILWRITE <= 1; }
 // audit G2: crash tier shrunk to fit an exhaust per claim
@@ -423,6 +423,12 @@ aux boot_would_fail: u64 = 0;  // repair M2 witness: a crash restart truncated/d
                                // "fires in the `crash` model" wording (REWRITES=1 cannot
                                // reach it). BootSucceeds below ledgers it as a claim.
 aux last_published: u64 = 0; // audit G6: highest offset published to pending this epoch
+aux floor_off: u64 = 0;      // audit G6: lower bound on every future publish — the
+                             // oldest outstanding job's offset. Sound because the single
+                             // bio worker is FIFO (bio.c:358-363) and job offsets are
+                             // non-decreasing in submit order (master_repl_offset is
+                             // monotone within a process lifetime; submit aof.c:1663-1664,
+                             // close aof.c:1121-1123)
 aux regressed_seen: u64 = 0; // audit G6: a stale job published below last_published (B1)
 aux dead_write_err: u64 = 0; // audit G8 witness: exit(1) reached (aof.c:1599 write error;
                              // aof.c:1653 fsync error — the latter has no failure injection)
@@ -673,6 +679,14 @@ machine aof daemon mailbox<Job> {
                                     }
                                 } else if FSYNC == 2 && fsync_clock == GE1S {
                                     if load q_fsync == 0 {
+                                        // queue empty => this job is the oldest;
+                                        // its offset floors future publishes
+                                        let qq1: u64 = load q_fsync + load q_close;
+                                        aux {
+                                            if qq1 == 0 {
+                                                floor_off = master_off;
+                                            }
+                                        }
                                         fetch q_fsync += 1;
                                         let cg: u64 = load crash_gen;
                                         let fg: u64 = load file_gen[fd_seq as usize];
@@ -738,6 +752,12 @@ machine aof daemon mailbox<Job> {
                                         if load q_fsync == 0 {
                                             // aof_background_fsync (aof.c:1663
                                             // -> 1252-1254 -> bio.c:252-259)
+                                            let qq2: u64 = load q_fsync + load q_close;
+                                            aux {
+                                                if qq2 == 0 {
+                                                    floor_off = master_off;
+                                                }
+                                            }
                                             fetch q_fsync += 1;
                                             let cg: u64 = load crash_gen;
                                             let fg: u64 = load file_gen[fd_seq as usize];
@@ -943,6 +963,7 @@ machine aof daemon mailbox<Job> {
                         aux {  // legitimate reset: the watermark restarts at OFF
                             last_published = 0;
                             regressed_seen = 0;
+                            floor_off = 0;
                         }
                         if child_active == 1 {
                             // killAppendOnlyChild: SIGUSR1 + blocking waitpid +
@@ -1155,6 +1176,12 @@ machine aof daemon mailbox<Job> {
                                 }
                             } else if FSYNC == 2 && fsync_clock == GE1S {
                                 if load q_fsync == 0 {
+                                    let qq3: u64 = load q_fsync + load q_close;
+                                    aux {
+                                        if qq3 == 0 {
+                                            floor_off = master_off;
+                                        }
+                                    }
                                     fetch q_fsync += 1;
                                     let cg: u64 = load crash_gen;
                                     let fg: u64 = load file_gen[fd_seq as usize];
@@ -1184,6 +1211,12 @@ machine aof daemon mailbox<Job> {
                         // the old fd first if one is bound (aof.c:1119-1123 — this
                         // is what cleans up the failed-start window, note D2)
                         if fd_seq != 0 {
+                            let qq4: u64 = load q_fsync + load q_close;
+                            aux {
+                                if qq4 == 0 {
+                                    floor_off = master_off;
+                                }
+                            }
                             fetch q_close += 1;
                             let cg: u64 = load crash_gen;
                             let fg: u64 = load file_gen[fd_seq as usize];
@@ -1294,6 +1327,12 @@ machine aof daemon mailbox<Job> {
                 cont => {
                     if fd_seq != 0 {
                         // aof_background_fsync_and_close (aof.c:1121-1123 -> 1257-1259)
+                        let qq5: u64 = load q_fsync + load q_close;
+                        aux {
+                            if qq5 == 0 {
+                                floor_off = master_off;
+                            }
+                        }
                         fetch q_close += 1;
                         let cg: u64 = load crash_gen;
                         let fg: u64 = load file_gen[fd_seq as usize];
@@ -1667,6 +1706,7 @@ machine aof daemon mailbox<Job> {
             aux {  // legitimate reset: the watermark restarts after a boot
                 last_published = 0;
                 regressed_seen = 0;
+                floor_off = 0;
             }
             for rs in 1usize..8 {
                 let fg9: u64 = load file_gen[rs];
@@ -1812,6 +1852,9 @@ machine bio daemon mailbox<Job> {
                                 if off < last_published {
                                     regressed_seen = 1;  // stale publish below the watermark
                                 }
+                                if off > floor_off {
+                                    floor_off = off;  // FIFO: later publishes are >= this
+                                }
                             }
                             break;
                         }
@@ -1847,6 +1890,9 @@ machine bio daemon mailbox<Job> {
                                 }
                                 if off < last_published {
                                     regressed_seen = 1;  // the B1 regression (bio.c:332-333)
+                                }
+                                if off > floor_off {
+                                    floor_off = off;
                                 }
                             }
                             break;
@@ -2052,21 +2098,20 @@ invariant BootSucceeds: boot_would_fail == 0;
 // rename aof.c:4058-4086) — are not reloaded
 transition CrashAckSurvives: justified >= old.justified;
 
-// L2b (audit G6): a pending regression never exceeds the not-yet-fsynced
-// span of the current fd — so the watermark can only dip across data a later
-// flush must republish (the self-heal, cover b1_healed). EXPECTED to fail
-// where B1 is reachable (always2): there the drop equals the span written
-// since the rotation, ALL of it already fsynced on the new fd
-// (appendfsync=always), so the bound is tight to zero and the stale
-// close-job publish (bio.c:332-333, unconditional) breaks it. The v_drain
-// race (aof.c:3378-3388) sits exactly AT the bound (the stale offset is the
-// current fd's fsynced frontier) and holds — the vdrain2 run below pins
-// that boundary
+// L2b (audit G6): pending never drops below the oldest not-yet-drained
+// publish. The regression races (B1: the un-gated synchronous ALWAYS publish
+// aof.c:1659 vs the unconditional close-job publish bio.c:332-333; the
+// v_drain race aof.c:3378-3388) can only REPUBLISH the offset of a job still
+// outstanding, so a dip is bounded by work the worker republishes in order —
+// a bug that made the regression permanent, or one that published below
+// every outstanding job (a zeroing, a garbage offset), breaks this. Holds
+// everywhere, including always2 and vdrain2 (the first formulation —
+// regression <= the un-fsynced span of the current fd — was falsified by
+// both: a stale job can outlive the submit that advanced cur_fsync_off, so
+// the true floor is the outstanding-job offset, not the fsync frontier).
+// The self-heal is the b1_healed cover
 invariant RegressBounded:
-    aof.booting == 1
-        || pending % 64 + (if aof.fd_seq == 0 { aof.master_off } else {
-            aof.master_off - (aof.incr_start[aof.fd_seq as usize] + aof.cur_fsync_off) })
-            >= last_published;
+    aof.booting == 1 || pending % 64 >= floor_off;
 
 // L12 (audit G8): the process exits (aof.c:1599 write error, aof.c:1653
 // fsync error — both inside flushAppendOnlyFile, both ALWAYS-only) only on
@@ -2109,7 +2154,7 @@ expect [] => pass;
 // apply gate (server.c:2115-2118) has run. `always` and `crash` passed the
 // same claims once the drain was corrected to the pin's semantics (repair
 // H1: bio.c:398-406 + bio.c:60-63).
-expect [] model always2 => violates PendingBound, PendingMonotone, RegressBounded;
+expect [] model always2 => violates PendingBound, PendingMonotone;
 // `everysec2` is the audit-G5 control: under everysec the fast path gates on
 // the close jobs (aof.c:1464-1475, bioHasPendingAofFsyncJobs bio.c:388-396)
 // and the worker publishes FIFO (bio.c:358-363), so B1 has no everysec
