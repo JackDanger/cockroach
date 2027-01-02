@@ -2121,6 +2121,10 @@ transition CrashAckSurvives: justified >= old.justified;
 // that survives.) The self-heal is the b1_healed cover
 transition RegressBounded:
     booting_x == 1
+        || old.epoch != epoch  // legitimate reset boundary (design L2): stop
+        // drops pending to 0 while a job is still in flight — its publish
+        // lands between the floor reset and the pending store (aof.c:1302-1303
+        // vs bio.c:333; stopAppendOnly runs no drain)
         || pending == old.pending
         || pending % 64 >= old.floor_off;
 
